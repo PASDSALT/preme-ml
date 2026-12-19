@@ -1,0 +1,32 @@
+defmodule PremeMl.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :preme_ml,
+      version: "0.1.0",
+      elixir: "~> 1.20",
+      start_permanent: Mix.env() == :prod,
+      deps: deps()
+    ]
+  end
+
+  def application do
+    [
+      extra_applications: [:logger, :crypto]
+    ]
+  end
+
+  defp deps do
+    [
+      {:preme_agents, path: "../preme-agents"},
+      {:nx, ">= 0.9.0"},
+      {:exla, ">= 0.9.0"},
+      {:axon, ">= 0.7.0"},
+      {:polaris, ">= 0.1.0"},
+      {:scholar, ">= 0.3.0"},
+      {:bumblebee, ">= 0.6.0"},
+      {:jason, "~> 1.4"}
+    ]
+  end
+end

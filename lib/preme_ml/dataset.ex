@@ -1,0 +1,401 @@
+defmodule PremeMl.Dataset do
+  @moduledoc """
+  Parallel dataset extractor turning recorded `PremeAgents.Replay` `.json.gz`
+  files into training/validation datasets for:
+    * Value models (`state_vec -> win_prob`)
+    * Policy / action-ranking models (`(state_vec, opt_vecs) -> soft teacher probs`)
+    * Binary `noul` models (`noul_vec -> yes_prob`)
+    * Bumblebee text-scoring models (`obs_text, opt_texts -> soft teacher probs`)
+
+  Splits strictly by game ID hash so no game leaks across train and validation.
+  """
+
+  alias PremeAgents.Replay
+  alias PremeMl.Features
+
+  @doc """
+  Extracts examples in parallel from all `.json.gz` files matching `run_dirs`.
+
+  Options:
+    * `:max_replays` — optional cap (default `:all`)
+    * `:collect_text?` — include compact text pairs for Bumblebee (default `false`)
+    * `:teacher_only?` — only keep decisions from non-heuristic models (default `true`)
+    * `:val_mod` — hash modulo for validation split (default `10`, i.e. 10% val)
+  """
+  def extract(run_dirs, opts \\ []) when is_list(run_dirs) do
+    max_replays = Keyword.get(opts, :max_replays, :all)
+    collect_text? = Keyword.get(opts, :collect_text?, false)
+    teacher_only? = Keyword.get(opts, :teacher_only?, true)
+    val_mod = Keyword.get(opts, :val_mod, 10)
+
+    paths =
+      run_dirs
+      |> Enum.flat_map(fn dir ->
+        Path.wildcard(Path.join([dir, "replays", "*.json.gz"]))
+      end)
+      |> Enum.sort()
+      |> then(fn ps ->
+        if is_integer(max_replays), do: Enum.take(ps, max_replays), else: ps
+      end)
+
+    concurrency = min(System.schedulers_online(), 16)
+
+    per_game =
+      paths
+      |> Task.async_stream(
+        &extract_replay(&1, collect_text?, teacher_only?, val_mod),
+        max_concurrency: concurrency,
+        ordered: false,
+        timeout: 60_000
+      )
+      |> Enum.reduce(
+        %{
+          games: 0,
+          value_train: [],
+          value_val: [],
+          policy_train: [],
+          policy_val: [],
+          noul_train: [],
+          noul_val: [],
+          text_train: [],
+          text_val: []
+        },
+        fn
+          {:ok, {:ok, g}}, acc ->
+            split = g.split
+            v_key = if split == :val, do: :value_val, else: :value_train
+            p_key = if split == :val, do: :policy_val, else: :policy_train
+            n_key = if split == :val, do: :noul_val, else: :noul_train
+            t_key = if split == :val, do: :text_val, else: :text_train
+
+            acc
+            |> Map.put(:games, acc.games + 1)
+            |> Map.update!(v_key, &(g.values ++ &1))
+            |> Map.update!(p_key, &(g.policies ++ &1))
+            |> Map.update!(n_key, &(g.nouls ++ &1))
+            |> Map.update!(t_key, &(g.texts ++ &1))
+
+          _, acc ->
+            acc
+        end
+      )
+
+    per_game
+  end
+
+  def save!(dataset, path) do
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, :erlang.term_to_binary(dataset, [:compressed]))
+    :ok
+  end
+
+  def load!(path) do
+    path |> File.read!() |> :erlang.binary_to_term()
+  end
+
+  # --- Per-Replay Extraction ---
+
+  defp extract_replay(path, collect_text?, teacher_only?, val_mod) do
+    case Replay.load(path) do
+      {:ok, replay} ->
+        winner = get_in(replay, [:result, :winner_player_id])
+        outcome = get_in(replay, [:result, :outcome])
+
+        if outcome not in [:win, "win"] or not is_binary(winner) do
+          :skip
+        else
+          game_key = "#{replay.matchup_id}:#{replay.id}:#{replay.seed}"
+          split = if :erlang.phash2(game_key, val_mod) == 0, do: :val, else: :train
+
+          {_last_proj, values, policies, nouls, texts} =
+            Enum.reduce(
+              replay.beats,
+              {replay.initial_projection, [], [], [], []},
+              fn beat, {prev_proj, vs, ps, ns, ts} ->
+                {vs2, ps2, ns2, ts2} =
+                  extract_beat(
+                    beat,
+                    prev_proj,
+                    winner,
+                    collect_text?,
+                    teacher_only?,
+                    {vs, ps, ns, ts}
+                  )
+
+                next_proj = Map.get(beat, :projection) || prev_proj
+                {next_proj, vs2, ps2, ns2, ts2}
+              end
+            )
+
+          {:ok,
+           %{
+             split: split,
+             values: values,
+             policies: policies,
+             nouls: nouls,
+             texts: texts
+           }}
+        end
+
+      _ ->
+        :skip
+    end
+  end
+
+  defp extract_beat(beat, pre_proj, winner, collect_text?, teacher_only?, {vs, ps, ns, ts}) do
+    dec = Map.get(beat, :decision)
+    proj = pre_proj
+
+    cond do
+      not is_map(dec) or not is_map(proj) ->
+        {vs, ps, ns, ts}
+
+      Map.get(dec, :fallback?, false) == true ->
+        {vs, ps, ns, ts}
+
+      teacher_only? and Map.get(dec, :backend) == :heuristic ->
+        {vs, ps, ns, ts}
+
+      true ->
+        pid = Map.get(dec, :player_id)
+        kind = Map.get(dec, :kind)
+        metric = Map.get(dec, :metric)
+        won? = pid == winner
+        y_win = if won?, do: 1.0, else: 0.0
+        turn = Map.get(proj, :turn_number, 0)
+
+        # Value example from every non-trivial turn>=1 decision beat
+        vs =
+          if turn >= 1 and kind not in [:play_draw, :mulligan, :mulligan_bottom] do
+            s_vec = Features.state_features(proj, pid)
+            [{s_vec, y_win} | vs]
+          else
+            vs
+          end
+
+        case metric do
+          :probability ->
+            case extract_choice_example(proj, pid, dec, won?, collect_text?) do
+              {:ok, pol_ex, txt_ex} ->
+                ts2 = if txt_ex, do: [txt_ex | ts], else: ts
+                {vs, [pol_ex | ps], ns, ts2}
+
+              :skip ->
+                {vs, ps, ns, ts}
+            end
+
+          :yes_no ->
+            case extract_noul_example(proj, pid, dec, won?) do
+              {:ok, noul_ex} -> {vs, ps, [noul_ex | ns], ts}
+              :skip -> {vs, ps, ns, ts}
+            end
+
+          _ ->
+            {vs, ps, ns, ts}
+        end
+    end
+  end
+
+  defp extract_choice_example(proj, pid, dec, won?, collect_text?) do
+    kind = Map.get(dec, :kind)
+    opts = Map.get(dec, :options, []) || []
+    prs = Map.get(dec, :prompt_requests, []) || []
+
+    with true <- kind != :play_draw and length(opts) >= 2 and length(opts) <= 20,
+         [%{questions: qs, observation: obs} | _] when is_map(qs) <- prs,
+         [{_qkey, qobj}] <- Map.to_list(qs),
+         crit when is_map(crit) and map_size(crit) == length(opts) <-
+           Map.get(qobj, "criteria") || Map.get(qobj, :criteria),
+         {:ok, aligned} <- align_criteria_with_probs(crit, opts) do
+      opt_texts = Enum.map(aligned, &elem(&1, 0))
+      probs = normalize_probs(Enum.map(aligned, &elem(&1, 1)))
+      {_s_vec, combined_rows} = Features.featurize_options(proj, pid, kind, opt_texts)
+
+      pol_ex = %{
+        kind: kind,
+        rows: combined_rows,
+        probs: probs,
+        won?: won?
+      }
+
+      txt_ex =
+        if collect_text? do
+          %{
+            kind: kind,
+            obs: compact_obs(obs),
+            opt_texts: opt_texts,
+            rows: combined_rows,
+            probs: probs,
+            won?: won?
+          }
+        else
+          nil
+        end
+
+      {:ok, pol_ex, txt_ex}
+    else
+      _ -> :skip
+    end
+  end
+
+  defp extract_noul_example(proj, pid, dec, won?) do
+    opts = Map.get(dec, :options, []) || []
+    kind = Map.get(dec, :kind)
+    question = Map.get(dec, :question, "")
+
+    yes_opt =
+      Enum.find(opts, fn o ->
+        lbl = String.downcase(to_string(Map.get(o, :label, "")))
+
+        String.starts_with?(lbl, "keep") or lbl == "yes" or String.starts_with?(lbl, "pay") or
+          lbl == "top"
+      end)
+
+    case yes_opt do
+      %{prob: p} when is_number(p) ->
+        vec = Features.noul_features(proj, pid, kind, question)
+        {:ok, %{kind: kind, vec: vec, prob: p * 1.0, won?: won?}}
+
+      _ ->
+        :skip
+    end
+  end
+
+  # Align prompt criteria texts with dec.options probabilities accurately.
+  # Both lists have identical length K; we match via normalized label/card-name overlap.
+  defp align_criteria_with_probs(crit, opts) do
+    crit_vals =
+      crit
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.map(&elem(&1, 1))
+
+    # Build remaining pool of opts {idx, label, prob}
+    pool =
+      opts
+      |> Enum.with_index()
+      |> Enum.map(fn {o, i} -> {i, to_string(Map.get(o, :label, "")), Map.get(o, :prob, 0.0)} end)
+
+    if Enum.any?(pool, fn {_, _, p} -> not is_number(p) end) do
+      :skip
+    else
+      # Greedy best-match bipartite matching from criteria strings to option labels
+      {matched, _rem} =
+        Enum.reduce(crit_vals, {[], pool}, fn ctext, {acc, rem_pool} ->
+          case Enum.max_by(rem_pool, fn {_, lbl, _} -> match_score(ctext, lbl) end, fn -> nil end) do
+            nil ->
+              {acc, rem_pool}
+
+            {idx, _lbl, prob} = best ->
+              if match_score(ctext, elem(best, 1)) > 0 do
+                {[{ctext, prob * 1.0} | acc], Enum.reject(rem_pool, &(elem(&1, 0) == idx))}
+              else
+                {acc, rem_pool}
+              end
+          end
+        end)
+
+      if length(matched) == length(crit_vals) do
+        {:ok, Enum.reverse(matched)}
+      else
+        :skip
+      end
+    end
+  end
+
+  defp match_score(ctext, lbl) do
+    c = String.downcase(ctext)
+    l = String.downcase(lbl)
+
+    cond do
+      c == l ->
+        1000
+
+      l == "pass priority" and String.starts_with?(c, "pass priority") ->
+        950
+
+      String.starts_with?(l, "hold back") and String.starts_with?(c, "do not attack") ->
+        950
+
+      String.starts_with?(l, "no blocks") and String.starts_with?(c, "do not block") ->
+        950
+
+      String.starts_with?(l, "play ") and String.starts_with?(c, "play land:") ->
+        name = String.trim_leading(l, "play ")
+        if String.contains?(c, name), do: 900 + String.length(name), else: 0
+
+      String.starts_with?(l, "bottom ") ->
+        name = String.trim_leading(l, "bottom ")
+        if String.contains?(c, name), do: 850 + String.length(name), else: 0
+
+      String.starts_with?(l, "choose ") ->
+        name = String.trim_leading(l, "choose ")
+        if String.contains?(c, name), do: 850 + String.length(name), else: 0
+
+      String.starts_with?(l, "cast ") and
+          (String.starts_with?(c, "cast:") or String.starts_with?(c, "cast ")) ->
+        name =
+          l
+          |> String.trim_leading("cast ")
+          |> String.replace(~r/\s*\(\d+\/\d+\).*$/, "")
+          |> String.replace(~r/\s*\[.*$/, "")
+          |> String.trim()
+
+        if name != "" and String.contains?(c, name), do: 880 + String.length(name), else: 0
+
+      String.starts_with?(l, "activate ") and
+          (String.starts_with?(c, "activate ") or String.starts_with?(c, "activate:")) ->
+        name =
+          l
+          |> String.trim_leading("activate ")
+          |> String.split(":")
+          |> hd()
+          |> String.trim()
+
+        if name != "" and String.contains?(c, name),
+          do: 820 + String.length(name),
+          else: token_overlap(c, l)
+
+      String.contains?(c, l) and String.length(l) >= 3 ->
+        700 + String.length(l)
+
+      true ->
+        token_overlap(c, l)
+    end
+  end
+
+  defp token_overlap(c, l) do
+    l_toks =
+      l
+      |> String.replace(~r/[^a-z0-9\s]/, " ")
+      |> String.split()
+      |> Enum.filter(&(String.length(&1) >= 2))
+      |> MapSet.new()
+
+    if MapSet.size(l_toks) == 0 do
+      0
+    else
+      c_toks =
+        c
+        |> String.replace(~r/[^a-z0-9\s]/, " ")
+        |> String.split()
+        |> MapSet.new()
+
+      hits = MapSet.size(MapSet.intersection(l_toks, c_toks))
+      if hits == 0, do: 0, else: round(hits * 100 / MapSet.size(l_toks))
+    end
+  end
+
+  defp normalize_probs(probs) do
+    sum = Enum.sum(probs)
+
+    if sum > 1.0e-8,
+      do: Enum.map(probs, &(&1 / sum)),
+      else: List.duplicate(1.0 / length(probs), length(probs))
+  end
+
+  defp compact_obs(obs) when is_binary(obs) do
+    PremeMl.BumblebeeBot.compact_obs(obs, :role)
+  end
+
+  defp compact_obs(_), do: ""
+end

@@ -1,0 +1,6 @@
+/_build/
+/deps/
+/models/
+/tmp/
+*.ez
+erl_crash.dump
