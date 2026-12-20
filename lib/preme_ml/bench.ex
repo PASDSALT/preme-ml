@@ -8,8 +8,13 @@ defmodule PremeMl.Bench do
 
   alias PremeAgents.Replay
 
-  @preme_root "/home/patrickm/Projects/pasdsalt/apps/preme"
-  @decks_root "/home/patrickm/Projects/pasdsalt/apps/preme_tv/priv/decks"
+  defp default_preme_root do
+    System.get_env("PREME_ROOT") || Path.expand("../preme", File.cwd!())
+  end
+
+  defp default_decks_root do
+    System.get_env("PREME_DECKS_ROOT") || Path.expand("../preme_tv/priv/decks", File.cwd!())
+  end
 
   @classics [
     {"1998-draw-go-vs-white-weenie", "classics/1998-white-weenie.yaml",
@@ -49,15 +54,17 @@ defmodule PremeMl.Bench do
   Loads card store, card pool, and parsed decks once for a suite so hundreds of
   games run with zero repeated card-load overhead.
   """
-  def load_suite(suite \\ :all11) do
+  def load_suite(suite \\ :all11, opts \\ []) do
+    preme_root = Keyword.get_lazy(opts, :preme_root, &default_preme_root/0)
+    decks_root = Keyword.get_lazy(opts, :decks_root, &default_decks_root/0)
     ms = matchups(suite)
     {first_id, d1_rel, d2_rel} = hd(ms)
 
     {:ok, {d1, d2, setup}} =
       PremeAgents.load(
-        @preme_root,
-        Path.join(@decks_root, d1_rel),
-        Path.join(@decks_root, d2_rel)
+        preme_root,
+        Path.join(decks_root, d1_rel),
+        Path.join(decks_root, d2_rel)
       )
 
     pool = Keyword.fetch!(setup, :pool)
@@ -65,8 +72,8 @@ defmodule PremeMl.Bench do
 
     {loaded_ms, _cache} =
       Enum.map_reduce(ms, deck_cache, fn {id, r1, r2}, cache ->
-        {deck1, cache} = load_deck_cached(cache, r1, pool)
-        {deck2, cache} = load_deck_cached(cache, r2, pool)
+        {deck1, cache} = load_deck_cached(cache, r1, pool, decks_root)
+        {deck2, cache} = load_deck_cached(cache, r2, pool, decks_root)
         {{id, deck1, deck2}, cache}
       end)
 
@@ -74,13 +81,13 @@ defmodule PremeMl.Bench do
     {loaded_ms, setup}
   end
 
-  defp load_deck_cached(cache, rel, pool) do
+  defp load_deck_cached(cache, rel, pool, decks_root) do
     case Map.fetch(cache, rel) do
       {:ok, d} ->
         {d, cache}
 
       :error ->
-        {:ok, d} = PremeAgents.Decks.resolve_file(Path.join(@decks_root, rel), pool)
+        {:ok, d} = PremeAgents.Decks.resolve_file(Path.join(decks_root, rel), pool)
         {d, Map.put(cache, rel, d)}
     end
   end
