@@ -28,6 +28,7 @@ defmodule PremeMl.Dataset do
     max_replays = Keyword.get(opts, :max_replays, :all)
     collect_text? = Keyword.get(opts, :collect_text?, false)
     collect_entities? = Keyword.get(opts, :collect_entities?, false)
+    entity_version = Keyword.get(opts, :entity_version, :v1)
     entities_only? = Keyword.get(opts, :entities_only?, false)
     teacher_only? = Keyword.get(opts, :teacher_only?, true)
     policy_backends = Keyword.get(opts, :policy_backends)
@@ -52,6 +53,7 @@ defmodule PremeMl.Dataset do
           &1,
           collect_text?,
           collect_entities?,
+          entity_version,
           entities_only?,
           teacher_only?,
           policy_backends,
@@ -120,6 +122,7 @@ defmodule PremeMl.Dataset do
          path,
          collect_text?,
          collect_entities?,
+         entity_version,
          entities_only?,
          teacher_only?,
          policy_backends,
@@ -148,6 +151,7 @@ defmodule PremeMl.Dataset do
                     winner,
                     collect_text?,
                     collect_entities?,
+                    entity_version,
                     entities_only?,
                     teacher_only?,
                     policy_backends,
@@ -182,6 +186,7 @@ defmodule PremeMl.Dataset do
          winner,
          collect_text?,
          collect_entities?,
+         entity_version,
          entities_only?,
          teacher_only?,
          policy_backends,
@@ -211,9 +216,11 @@ defmodule PremeMl.Dataset do
         allow_policy? = is_nil(policy_backends) or backend in policy_backends
 
         entities =
-          if collect_entities?,
-            do: EntityFeatures.extract_entities(proj, pid),
-            else: nil
+          cond do
+            not collect_entities? -> nil
+            entity_version == :v2 -> EntityFeatures.extract_entities_v2(proj, pid)
+            true -> EntityFeatures.extract_entities(proj, pid)
+          end
 
         # Value example from every non-trivial turn>=1 decision beat (includes both seats for coverage!)
         {vs, evs} =
@@ -221,11 +228,21 @@ defmodule PremeMl.Dataset do
             s_vec = Features.state_features(proj, pid)
 
             evs2 =
-              if collect_entities? do
-                {e_stats, e_texts} = entities
-                [%{s_vec: s_vec, e_stats: e_stats, e_texts: e_texts, y: y_win, weight: 1.0} | evs]
-              else
-                evs
+              case entities do
+                {e_stats, e_texts} ->
+                  [
+                    %{s_vec: s_vec, e_stats: e_stats, e_texts: e_texts, y: y_win, weight: 1.0}
+                    | evs
+                  ]
+
+                {e_stats, e_texts, _names, _ztags} ->
+                  [
+                    %{s_vec: s_vec, e_stats: e_stats, e_texts: e_texts, y: y_win, weight: 1.0}
+                    | evs
+                  ]
+
+                nil ->
+                  evs
               end
 
             vs2 = if entities_only?, do: vs, else: [{s_vec, y_win} | vs]
@@ -305,6 +322,23 @@ defmodule PremeMl.Dataset do
               e_texts: e_texts,
               opt_rows: combined_rows,
               opt_texts: opt_texts,
+              probs: probs,
+              won?: won?,
+              weight: if(won?, do: 1.25, else: 0.85)
+            }
+
+          {e_stats, e_texts, safe_names, zone_tags} ->
+            opt_links =
+              EntityFeatures.compute_option_entity_links_sparse(opt_texts, safe_names, zone_tags)
+
+            %{
+              kind: kind,
+              s_vec: s_vec,
+              e_stats: e_stats,
+              e_texts: e_texts,
+              opt_rows: combined_rows,
+              opt_texts: opt_texts,
+              opt_links: opt_links,
               probs: probs,
               won?: won?,
               weight: if(won?, do: 1.25, else: 0.85)

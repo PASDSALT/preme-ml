@@ -22,7 +22,10 @@ defmodule PremeMl.IsmctsBot do
   alias Preme.PaymentPlanner
   alias Preme.Playtest.Policy.Heuristic
   alias Preme.Projection
+  alias PremeAgents.ActionDedup
+  alias PremeAgents.CoordinatedDecision
   alias PremeAgents.SmartPass
+  alias PremeMl.AxonBot
   alias PremeMl.Features
 
   @doc """
@@ -55,7 +58,10 @@ defmodule PremeMl.IsmctsBot do
       prior_weight: Keyword.get(opts, :prior_weight, 1.0),
       value_weight: Keyword.get(opts, :value_weight, 0.85),
       proj_batch?: Keyword.get(opts, :proj_batch?, false),
-      low_life_main?: Keyword.get(opts, :low_life_main?, true)
+      low_life_main?: Keyword.get(opts, :low_life_main?, true),
+      combat_minimax?: Keyword.get(opts, :combat_minimax?, false),
+      minimax_blocks: Keyword.get(opts, :minimax_blocks, 4),
+      opp_axon_rt: Keyword.get(opts, :opp_axon_rt, nil)
     }
 
     fn req ->
@@ -168,27 +174,30 @@ defmodule PremeMl.IsmctsBot do
       end)
 
     # Simulate all (candidate, world) rollouts to get leaf GameStates, then batch-evaluate!
+    # In :combat_minimax mode on :attackers, each (k, w_idx) expands across up to minimax_blocks
+    # distinct legal opponent blocker plans so Q(k, w) = min_b V(leaf(k, w, b))!
     sim_leaves =
       for k <- cand_keys,
           val = Map.get(items_by_key, k),
-          gs <- worlds do
-        {k, simulate_to_leaf(gs, viewer_id, req.kind, val, card_store, cfg)}
+          {gs, w_idx} <- Enum.with_index(worlds),
+          leaf <- simulate_to_leaves(gs, viewer_id, req.kind, val, card_store, cfg) do
+        {k, w_idx, leaf}
       end
 
     # Split terminal leaves vs non-terminal leaves for 1 single batched neural evaluation!
     {term_vals, non_term} =
       Enum.reduce(sim_leaves, {[], []}, fn
-        {_k, nil}, acc ->
+        {_k, _w, nil}, acc ->
           acc
 
-        {k, %{status: :finished, outcome: {:win, w}}}, {tv, nt} ->
-          {[{k, if(w == viewer_id, do: 1.0, else: 0.0)} | tv], nt}
+        {k, w, %{status: :finished, outcome: {:win, winner}}}, {tv, nt} ->
+          {[{k, w, if(winner == viewer_id, do: 1.0, else: 0.0)} | tv], nt}
 
-        {k, %{status: :finished}}, {tv, nt} ->
-          {[{k, 0.5} | tv], nt}
+        {k, w, %{status: :finished}}, {tv, nt} ->
+          {[{k, w, 0.5} | tv], nt}
 
-        {k, leaf_gs}, {tv, nt} ->
-          {tv, [{k, Projection.for_player(leaf_gs, viewer_id)} | nt]}
+        {k, w, leaf_gs}, {tv, nt} ->
+          {tv, [{k, w, Projection.for_player(leaf_gs, viewer_id)} | nt]}
       end)
 
     non_term_vals =
@@ -196,27 +205,32 @@ defmodule PremeMl.IsmctsBot do
         [] ->
           []
 
-        pairs ->
+        triples ->
           cond do
             is_function(value_fn, 1) and cfg.proj_batch? ->
-              proj_pairs = Enum.map(pairs, fn {_k, p} -> {p, viewer_id} end)
+              proj_pairs = Enum.map(triples, fn {_k, _w, p} -> {p, viewer_id} end)
               scores = value_fn.(proj_pairs)
-              Enum.zip(Enum.map(pairs, &elem(&1, 0)), scores)
+              Enum.zip_with(triples, scores, fn {k, w, _p}, sc -> {k, w, sc} end)
 
             is_function(value_fn, 1) ->
-              vecs = Enum.map(pairs, fn {_k, p} -> Features.state_features(p, viewer_id) end)
+              vecs =
+                Enum.map(triples, fn {_k, _w, p} -> Features.state_features(p, viewer_id) end)
+
               scores = value_fn.(vecs)
-              Enum.zip(Enum.map(pairs, &elem(&1, 0)), scores)
+              Enum.zip_with(triples, scores, fn {k, w, _p}, sc -> {k, w, sc} end)
 
             true ->
-              Enum.map(pairs, fn {k, p} -> {k, value_fn.(p, viewer_id)} end)
+              Enum.map(triples, fn {k, w, p} -> {k, w, value_fn.(p, viewer_id)} end)
           end
       end
 
+    # Minimax across opponent blocker branches within each (k, w), then average across worlds w!
     q_by_key =
       (term_vals ++ non_term_vals)
+      |> Enum.group_by(fn {k, w, _v} -> {k, w} end, &elem(&1, 2))
+      |> Enum.map(fn {{k, _w}, vs} -> {k, Enum.min(vs)} end)
       |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
-      |> Map.new(fn {k, vs} -> {k, Enum.sum(vs) / length(vs)} end)
+      |> Map.new(fn {k, w_vals} -> {k, Enum.sum(w_vals) / length(w_vals)} end)
 
     valid_qs = q_by_key |> Map.values() |> Enum.reject(&is_nil/1)
 
@@ -253,11 +267,11 @@ defmodule PremeMl.IsmctsBot do
     end
   end
 
-  defp simulate_to_leaf(%Preme.GameState{} = gs, viewer_id, kind, item_val, card_store, cfg) do
+  defp simulate_to_leaves(%Preme.GameState{} = gs, viewer_id, kind, item_val, card_store, cfg) do
     action = build_engine_action(gs, kind, item_val)
 
     if is_nil(action) do
-      nil
+      []
     else
       stop_rule =
         cond do
@@ -268,14 +282,150 @@ defmodule PremeMl.IsmctsBot do
 
       case step_engine(gs, viewer_id, action, card_store) do
         {:ok, gs1} ->
-          rollout(gs1, viewer_id, card_store, cfg.rollout_steps, gs.turn_number, stop_rule)
+          if cfg.combat_minimax? and kind == :attackers and map_size(item_val) > 0 do
+            simulate_minimax_blockers(
+              gs1,
+              viewer_id,
+              card_store,
+              cfg.rollout_steps,
+              gs.turn_number,
+              stop_rule,
+              cfg
+            )
+          else
+            [
+              rollout(
+                gs1,
+                viewer_id,
+                card_store,
+                cfg.rollout_steps,
+                gs.turn_number,
+                stop_rule,
+                cfg
+              )
+            ]
+          end
 
         :error ->
-          nil
+          []
       end
     end
   rescue
-    _ -> nil
+    _ -> []
+  end
+
+  # Advance until opponent's :declare_blockers prompt (if reached), then branch across
+  # up to `cfg.minimax_blocks` distinct smart legal blocker assignments so attacker
+  # evaluation computes exact min_b V(post_combat)!
+  defp simulate_minimax_blockers(gs, viewer, store, rem, start_turn, stop_rule, cfg) do
+    case advance_to_opp_blockers(gs, viewer, store, rem, start_turn, cfg) do
+      {:blockers, gs_blk, %{id: prompt_id, player_id: opp_id, options: opts} = prompt, rem_left} ->
+        opp_proj = Projection.for_player(gs_blk, opp_id)
+        {heur_blk, _} = Heuristic.answer_prompt(opp_proj, prompt, [], %{})
+
+        cands = Map.get(opts, :blockers) || Map.get(opts, :candidates) || []
+        atks = Map.get(opts, :attackers, []) || []
+
+        planned =
+          case CoordinatedDecision.plan_blockers(opp_proj, cands, atks) do
+            {:joint, list} -> Enum.map(list, &elem(&1, 0))
+            {:auto, m} -> [m]
+            _ -> []
+          end
+
+        blk_options =
+          ([heur_blk] ++ planned ++ [%{}])
+          |> Enum.filter(&is_map/1)
+          |> Enum.uniq()
+          |> Enum.take(cfg.minimax_blocks)
+
+        leaves =
+          Enum.flat_map(blk_options, fn blk_map ->
+            case step_engine(gs_blk, opp_id, {:respond, prompt_id, blk_map}, store) do
+              {:ok, gs2} ->
+                [rollout(gs2, viewer, store, max(rem_left - 1, 1), start_turn, stop_rule, cfg)]
+
+              :error ->
+                []
+            end
+          end)
+
+        if leaves == [] do
+          [rollout(gs_blk, viewer, store, rem_left, start_turn, stop_rule, cfg)]
+        else
+          leaves
+        end
+
+      {:done, leaf_gs} ->
+        [leaf_gs]
+    end
+  end
+
+  defp advance_to_opp_blockers(%Preme.GameState{status: :finished} = gs, _, _, _, _, _),
+    do: {:done, gs}
+
+  defp advance_to_opp_blockers(%Preme.GameState{} = gs, _, _, 0, _, _), do: {:done, gs}
+
+  defp advance_to_opp_blockers(gs, viewer, store, rem, start_turn, cfg) do
+    cond do
+      stack_empty?(gs) and gs.pending_prompt == nil and
+          (gs.phase != :combat or gs.turn_number > start_turn) ->
+        {:done, gs}
+
+      match?(%{kind: :declare_blockers, player_id: p} when p != viewer, gs.pending_prompt) ->
+        {:blockers, gs, gs.pending_prompt, rem}
+
+      match?(%{kind: :pay_mana}, gs.pending_prompt) ->
+        {:ok, gs2} = drain_pay_mana(gs, store, 10)
+
+        if gs2 == gs,
+          do: {:done, gs},
+          else: advance_to_opp_blockers(gs2, viewer, store, rem - 1, start_turn, cfg)
+
+      is_map(gs.pending_prompt) ->
+        %{id: prompt_id, player_id: pid} = prompt = gs.pending_prompt
+
+        ans =
+          case SmartPass.trivial_prompt_answer(prompt) do
+            {:ok, a} ->
+              a
+
+            :none ->
+              proj = Projection.for_player(gs, pid)
+              {a, _} = Heuristic.answer_prompt(proj, prompt, [], %{})
+              a
+          end
+
+        case step_engine(gs, pid, {:respond, prompt_id, ans}, store) do
+          {:ok, gs2} -> advance_to_opp_blockers(gs2, viewer, store, rem - 1, start_turn, cfg)
+          :error -> {:done, gs}
+        end
+
+      is_binary(gs.priority_player_id) ->
+        pid = gs.priority_player_id
+        act = choose_rollout_priority(gs, pid, viewer, rem, cfg)
+
+        if is_nil(act) do
+          {:done, gs}
+        else
+          case step_engine(gs, pid, act, store) do
+            {:ok, gs2} ->
+              advance_to_opp_blockers(gs2, viewer, store, rem - 1, start_turn, cfg)
+
+            :error ->
+              case step_engine(gs, pid, :pass_priority, store) do
+                {:ok, gs2} ->
+                  advance_to_opp_blockers(gs2, viewer, store, rem - 1, start_turn, cfg)
+
+                :error ->
+                  {:done, gs}
+              end
+          end
+        end
+
+      true ->
+        {:done, gs}
+    end
   end
 
   defp stack_empty?(%Preme.GameState{zones: zones}), do: Map.get(zones, :stack, []) == []
@@ -312,11 +462,13 @@ defmodule PremeMl.IsmctsBot do
        do: {:respond, pid, blk_map}
 
   defp build_engine_action(
-         %{pending_prompt: %{id: pid, options: %{min_targets: 1, max_targets: 1}}},
+         %{pending_prompt: %{id: pid, options: %{min_targets: min_t, max_targets: 1}}},
          :targets,
          tgt
-       ),
-       do: {:respond, pid, [tgt]}
+       )
+       when min_t in [0, 1] do
+    if tgt in [nil, :none, []], do: {:respond, pid, []}, else: {:respond, pid, [tgt]}
+  end
 
   defp build_engine_action(_, _, _), do: nil
 
@@ -361,13 +513,14 @@ defmodule PremeMl.IsmctsBot do
          _store,
          _rem,
          _start_turn,
-         _stop_rule
+         _stop_rule,
+         _cfg
        ),
        do: gs
 
-  defp rollout(%Preme.GameState{} = gs, _viewer, _store, 0, _start_turn, _stop_rule), do: gs
+  defp rollout(%Preme.GameState{} = gs, _viewer, _store, 0, _start_turn, _stop_rule, _cfg), do: gs
 
-  defp rollout(%Preme.GameState{} = gs, viewer, store, rem, start_turn, stop_rule) do
+  defp rollout(%Preme.GameState{} = gs, viewer, store, rem, start_turn, stop_rule, cfg) do
     settled? =
       stack_empty?(gs) and gs.pending_prompt == nil and
         case stop_rule do
@@ -385,7 +538,7 @@ defmodule PremeMl.IsmctsBot do
 
           if gs2 == gs,
             do: gs,
-            else: rollout(gs2, viewer, store, rem - 1, start_turn, stop_rule)
+            else: rollout(gs2, viewer, store, rem - 1, start_turn, stop_rule, cfg)
 
         %{id: prompt_id, player_id: pid} = prompt ->
           ans =
@@ -400,7 +553,7 @@ defmodule PremeMl.IsmctsBot do
             end
 
           case step_engine(gs, pid, {:respond, prompt_id, ans}, store) do
-            {:ok, gs2} -> rollout(gs2, viewer, store, rem - 1, start_turn, stop_rule)
+            {:ok, gs2} -> rollout(gs2, viewer, store, rem - 1, start_turn, stop_rule, cfg)
             :error -> gs
           end
 
@@ -408,40 +561,18 @@ defmodule PremeMl.IsmctsBot do
           pid = gs.priority_player_id
 
           if is_binary(pid) do
-            # Viewer passes during tactical resolution so Heuristic never rescues a skipped main-phase spell
-            act =
-              if pid == viewer do
-                :pass_priority
-              else
-                legal = Engine.legal_actions(gs, pid)
-
-                cond do
-                  legal == [] ->
-                    nil
-
-                  legal == [:pass_priority] or legal == [:pass_priority, :concede] ->
-                    :pass_priority
-
-                  true ->
-                    proj = Projection.for_player(gs, pid)
-
-                    {a, _} =
-                      Heuristic.choose_action(proj, legal, [], %{steps_this_turn: 12 - rem})
-
-                    a
-                end
-              end
+            act = choose_rollout_priority(gs, pid, viewer, rem, cfg)
 
             if is_nil(act) do
               gs
             else
               case step_engine(gs, pid, act, store) do
                 {:ok, gs2} ->
-                  rollout(gs2, viewer, store, rem - 1, start_turn, stop_rule)
+                  rollout(gs2, viewer, store, rem - 1, start_turn, stop_rule, cfg)
 
                 :error ->
                   case step_engine(gs, pid, :pass_priority, store) do
-                    {:ok, gs2} -> rollout(gs2, viewer, store, rem - 1, start_turn, stop_rule)
+                    {:ok, gs2} -> rollout(gs2, viewer, store, rem - 1, start_turn, stop_rule, cfg)
                     :error -> gs
                   end
               end
@@ -452,4 +583,88 @@ defmodule PremeMl.IsmctsBot do
       end
     end
   end
+
+  defp choose_rollout_priority(gs, pid, viewer, rem, cfg) do
+    # Viewer passes during tactical resolution so Heuristic never rescues a skipped main-phase spell
+    if pid == viewer do
+      :pass_priority
+    else
+      legal = Engine.legal_actions(gs, pid)
+
+      cond do
+        legal == [] ->
+          nil
+
+        legal == [:pass_priority] or legal == [:pass_priority, :concede] ->
+          :pass_priority
+
+        cfg.opp_axon_rt != nil ->
+          choose_neural_opp_action(gs, pid, legal, rem, cfg.opp_axon_rt)
+
+        true ->
+          proj = Projection.for_player(gs, pid)
+          {a, _} = Heuristic.choose_action(proj, legal, [], %{steps_this_turn: 12 - rem})
+          a
+      end
+    end
+  end
+
+  defp choose_neural_opp_action(gs, pid, legal, rem, axon_rt) do
+    proj = Projection.for_player(gs, pid)
+    clean_legal = Enum.reject(legal, &(&1 == :concede))
+    by_id = index_proj_objects(proj)
+
+    case ActionDedup.dedup_legal_actions(clean_legal, proj, fn act, _p ->
+           pretty_opp_action(act, by_id)
+         end) do
+      [{only_act, _label}] ->
+        only_act
+
+      items when is_list(items) and length(items) >= 2 ->
+        limited = Enum.take(items, 16)
+        texts = Enum.map(limited, fn {_act, label} -> to_string(label) end)
+        probs = AxonBot.score_choice(axon_rt, proj, pid, :priority, texts)
+
+        limited
+        |> Enum.zip(probs)
+        |> Enum.max_by(&elem(&1, 1))
+        |> elem(0)
+        |> elem(0)
+
+      _ ->
+        {a, _} = Heuristic.choose_action(proj, legal, [], %{steps_this_turn: 12 - rem})
+        a
+    end
+  rescue
+    _ ->
+      proj = Projection.for_player(gs, pid)
+      {a, _} = Heuristic.choose_action(proj, legal, [], %{steps_this_turn: 12 - rem})
+      a
+  end
+
+  defp index_proj_objects(proj) do
+    bf = Map.get(proj, :battlefield, []) || []
+    stack = Map.get(proj, :stack, []) || []
+    vid = Map.get(proj, :viewer_id)
+    hand = get_in(proj, [:players, vid, :hand]) || []
+    gy = get_in(proj, [:players, vid, :graveyard]) || []
+
+    (bf ++ stack ++ hand ++ gy)
+    |> Enum.reduce(%{}, fn obj, acc ->
+      case Map.get(obj, :object_id) do
+        oid when is_integer(oid) -> Map.put(acc, oid, Map.get(obj, :name, "##{oid}"))
+        _ -> acc
+      end
+    end)
+  end
+
+  defp pretty_opp_action(:pass_priority, _by_id), do: "Pass priority"
+  defp pretty_opp_action({:play_land, oid}, by_id), do: "Play #{Map.get(by_id, oid, "land")}"
+  defp pretty_opp_action({:cast_spell, oid}, by_id), do: "Cast #{Map.get(by_id, oid, "spell")}"
+  defp pretty_opp_action({:cast_spell, oid, _}, by_id), do: "Cast #{Map.get(by_id, oid, "spell")}"
+
+  defp pretty_opp_action({:activate_ability, oid, _}, by_id),
+    do: "Activate #{Map.get(by_id, oid, "ability")}"
+
+  defp pretty_opp_action(other, _by_id), do: inspect(other)
 end

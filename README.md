@@ -1,8 +1,8 @@
 # PREME ML
 
-**PREME ML** is a set of local, pure-Elixir machine learning bots that play *Magic: The Gathering* on [PREME](https://github.com/PASDSALT/preme) (Pat's Really Excellent Magic Engine), plugging directly into [PREME Agents](https://github.com/PASDSALT/preme-agents). Built with Elixir's numerical and ML stack (**Nx**, **EXLA**, **Scholar**, **Axon**, **Polaris**, and **Bumblebee**), the bots train via both replay distillation (from hosted TypeSafe Jev and Google Gemini Decisions) and **zero-imitation tabula rasa reinforcement learning**, then run **100% locally** on CPU or CUDA GPU with zero API calls and `$0` per game.
+**PREME ML** is a set of local, pure-Elixir machine learning bots and automated deck-playtesting tools for *Magic: The Gathering* on [PREME](https://github.com/PASDSALT/preme) (Pat's Really Excellent Magic Engine), plugging directly into [PREME Agents](https://github.com/PASDSALT/preme-agents). Built with Elixir's numerical and ML stack (**Nx**, **EXLA**, **Scholar**, **Axon**, **Polaris**, and **Bumblebee**), the bots train via Super-Teacher distillation and **zero-imitation tabula rasa reinforcement learning**, run **100% locally** on CPU or CUDA GPU at `$0` per game, and power an automated deck-tuning harness (`PremeMl.DeckLab` / `mix preme_ml.playtest`).
 
-> **Note:** PREME ML is a training, inference, and benchmarking library—it does not include pre-trained model weights, recorded replay datasets, card databases, or a web UI. The test suite runs offline using synthetic data and PREME Agents' built-in demo decks; training supervised models requires recorded `.json.gz` replays from PREME Agents, and benchmarking with real cards requires a locally prepared PREME checkout and deck files.
+> **Note:** PREME ML is a training, inference, benchmarking, and playtesting library—it does not include pre-trained model weights, recorded replay datasets, card databases, or a web UI. The test suite runs offline using synthetic data and PREME Agents' built-in demo decks; training supervised models requires recorded `.json.gz` replays from PREME Agents, and benchmarking or playtesting with real cards requires a locally prepared PREME checkout and deck files.
 
 ## Why this exists
 
@@ -11,71 +11,70 @@ In [PREME Agents](https://github.com/PASDSALT/preme-agents), there is a wide gap
 - **The hand-written heuristic bot** runs locally for free in under a millisecond, but makes rigid, predictable mistakes on tricky boards.
 - **Hosted decision models** (like TypeSafe Jev and Google Gemini Decisions) play much stronger Magic, but require API keys, network requests, and per-game spend.
 
-PREME ML investigates four direct questions:
+PREME ML investigates five direct questions:
 1. **Can a purely local, Elixir-native ML player—with zero cloud calls—actually beat frontier hosted `Jev v18`?**
 2. **Can a local Elixir neural value network + rules-engine search make hosted `Jev v18` play stronger at `$0` extra API cost—and can we distill that hybrid Super-Teacher back into a purely local bot?**
-3. **Do these local models genuinely generalize to brand-new, never-seen MTG cards and archetypes, or are they memorizing training decks?**
+3. **Can a structurally-grounded Transformer generalize zero-shot to brand-new, never-seen MTG cards and archetypes without memorizing card names?**
 4. **How strong can a 100% zero-imitation pure-RL Elixir bot get completely from scratch (`z ∈ {0, 1}` win/loss only, zero Jev/Gemini/Heuristic data)?**
+5. **Can `$0` local ML playtesting (`PremeMl.DeckLab`) automatically tune a 60-card MTG deck so it wins dramatically more games even under an independent cloud LLM pilot?**
 
-Instead of jumping straight to one black-box model, PREME ML climbs a six-rung supervised/search ladder plus a zero-imitation pure-RL track—testing every step head-to-head against the previous rung, the built-in heuristic, full-strength hosted **Jev v18**, and brand-new unseen decks.
-
-## How it works — the 6-rung ladder + Zero-Imitation Pure RL
+## How it works — the 7-rung ladder, Pure RL & DeckLab
 
 Each bot learns the same three kinds of Magic choices: estimating *who is winning* from the current board (a value model), ranking *which legal move to take* (a policy model), and answering *yes-or-no questions* such as mulligans, optional triggers, and extra costs. Every rung plugs into PREME Agents through its `:local` scorer callback:
 
-1. **Rung 1 — Classical linear models ([`PremeMl.ScholarBot`](lib/preme_ml/scholar_bot.ex)).** Built with Scholar and Nx on top of hand-crafted board and move numbers (life totals, creatures, mana, card types, and combat cues—with no card names). Fits in **3.7 KB**, runs in **<1 ms**, and beats the built-in heuristic bot (`53.5%`).
-2. **Rung 2 — Small neural networks ([`PremeMl.AxonBot`](lib/preme_ml/axon_bot.ex)).** Built with Axon and Polaris. Replaces the linear models with a residual value network and a set-context move ranker that compares all legal options together on that exact turn. Fits in **767 KB**, runs in **~1 ms/decision**, and climbs to **`58.6%`** against the heuristic.
-3. **Rung 3 — Reading card text locally ([`PremeMl.BumblebeeBot`](lib/preme_ml/bumblebee_bot.ex)).** Loads `sentence-transformers/all-MiniLM-L6-v2` locally via Bumblebee (with ETS caching) so the bot can read board summaries and candidate move rules text (counterspells, board wipes, combat tricks). Supports both `:text_only` and `:hybrid` modes, lifting play to **`60.9%`** against the heuristic and swinging text-heavy control matchups.
-4. **Rung 4 — Tactical lookahead on the real rules engine ([`PremeMl.IsmctsBot`](lib/preme_ml/ismcts_bot.ex)).** On contested combat, targeting, stack, and low-life decisions, samples hidden-information-safe determinized worlds, simulates candidate moves directly on `Preme.Engine` until combat/stack settles, and scores the resulting boards with a batched neural value network. Paired with Rung 3's hybrid ranker, reaches **`67.4%`** vs. the heuristic and **`43.5%`** over 224 games against full-strength `Jev v18`.
-5. **Rung 5 — Entity-Attention Transformers ([`PremeMl.EntityFeatures`](lib/preme_ml/entity_features.ex) & [`PremeMl.EntityBot`](lib/preme_ml/entity_bot.ex)).** Rung 3–4 pooled the board into flat aggregates, missing multi-card synergies like *Cranial Plating + artifacts*, *Zombify + graveyard threats*, or *Cat lords + tokens*. Rung 5 represents up to **24 individual visible game objects** (stack, battlefield, viewer hand, top graveyard synergy targets) with 24 live stats + card-name-free rules text, passes them through multi-head **Self-Attention** (Value) and **Option-to-Entity Cross-Attention** (Policy) Transformers trained via a low-RAM streaming trainer (`EntityBot.train_from_chunks/4`), breaking **`80.56%`** held-out Value accuracy (`0.4049` LogLoss) and **`80.02%`** held-out Policy top-1 match (`0.0836` KL).
-6. **Rung 6 — Deep Cross-Paradigm Search & Super-Teacher Distillation ([`PremeMl.MctsBot`](lib/preme_ml/mcts_bot.ex), [`PremeMl.SelfPlay`](lib/preme_ml/self_play.ex), & `EntityBot.blend_scorers/1`).** First wrapped cloud `Jev v18` with our local RTX 3070 Entity-Attention Value ensemble + 12-world tactical ISMCTS to create a **`55.4%`-vs-`Jev v18` Super-Teacher** (`97–78–1`, `$0` extra API calls). Then distilled those 175 Super-Teacher games + 223 DAgger games into `ST-M` (`80.56%` Value acc), `ST-L` (`0.0840` Policy KL + from-scratch pure-`v18` **`93.57%`** Noul accuracy fixing mulligan leaks), and `Bumblebee-Hybrid-v4` (`0.0992` KL), paired with 16-world deep tactical ISMCTS (`Ultimate-ST-v2`). **Breaks `50%+` purely locally against frontier cloud `Jev v18`: `125–99–0` (`55.80%`, `23–10` mirror sweeps, `p = 0.035`) across 224 fresh games at `$0` inference—and plays dead even (`36–36`, `50.0%`) on 85 brand-new never-seen cards.**
-7. **Zero-Imitation Pure RL ([`PremeMl.PureRl`](lib/preme_ml/pure_rl.ex)).** Trains an `AxonBot`-architecture neural agent completely from scratch using **only binary win/loss `z ∈ {0, 1}` from `Preme.Engine`**—zero Jev replays, zero Gemini replays, zero Heuristic demonstrations, and zero Heuristic rollouts—combining strict game-split Value training, 60/40 historical league self-play, counterfactual Advantage-Weighted Regression (AWR), and tactical-only pure-neural lookahead. Climbs from **`14.3%`** (Gen 0 Random) to **`47.7%`** (44g) / **`46.0%`** (88g) vs. `Heuristic` and **beats supervised `Scholar-v2` `54.5%` (`24–20–0`)** completely tabula rasa.
+1. **Rung 1 — Classical linear models ([`PremeMl.ScholarBot`](lib/preme_ml/scholar_bot.ex)).** Built with Scholar and Nx on top of hand-crafted board and move numbers (no card names). Fits in **3.7 KB**, runs in **<1 ms**, and beats the built-in heuristic bot (`53.5%`).
+2. **Rung 2 — Small neural networks ([`PremeMl.AxonBot`](lib/preme_ml/axon_bot.ex)).** Built with Axon and Polaris. Residual value network + masked mean/max Set-Context move ranker. Fits in **767 KB**, runs in **~1 ms/decision**, and climbs to **`58.6%`** against the heuristic.
+3. **Rung 3 — Reading card text locally ([`PremeMl.BumblebeeBot`](lib/preme_ml/bumblebee_bot.ex)).** Loads `sentence-transformers/all-MiniLM-L6-v2` locally via Bumblebee (with ETS caching) for `:text_only` and `:hybrid` card-text scoring (`60.9%` vs. heuristic; upgraded low-VRAM trainer scaled to `90,000` diverse decisions / **`0.0965` KL**).
+4. **Rung 4 — Tactical lookahead on the real rules engine ([`PremeMl.IsmctsBot`](lib/preme_ml/ismcts_bot.ex)).** Hidden-information-safe determinized lookahead directly on `Preme.Engine` until combat/stack settles, batch-scored with a neural value network (plus optional 1-ply combat minimax and neural opponent rollouts). Reaches **`67.4%`** vs. heuristic and **`43.5%`** over 224g vs. `Jev v18`.
+5. **Rung 5 — Entity-Attention Transformers ([`PremeMl.EntityFeatures`](lib/preme_ml/entity_features.ex) & [`PremeMl.EntityBot`](lib/preme_ml/entity_bot.ex)).** Encodes up to **24 individual visible game objects** (stack, battlefield, viewer hand, graveyard synergy targets) with 24 live stats + card-name-free rules text through multi-head Self-Attention (Value) and Cross-Attention (Policy), hitting **`80.56%`** Value accuracy (`0.4049` LogLoss) and **`80.02%`** Policy top-1 (`0.0836` KL).
+6. **Rung 6 — Deep Cross-Paradigm Search & Super-Teacher Distillation ([`PremeMl.MctsBot`](lib/preme_ml/mcts_bot.ex), [`PremeMl.SelfPlay`](lib/preme_ml/self_play.ex), & `EntityBot.blend_scorers/1`).** Wrapping cloud `Jev v18` with our local `0.4049` LL Entity Value ensemble + tactical ISMCTS created a **`55.2%`-vs-`Jev v18` Super-Teacher** across 456 games (`251–204–1`, `33–10` sweeps, `$0` extra API calls). Distilling those Super-Teacher + DAgger games into `Ultimate-ST-v2` **beat full-strength cloud `Jev v18` purely locally: `125–99–0` (`55.80%`, `23–10` sweeps, `p = 0.035`) over 224 fresh games at `$0` inference** (and **`348–322–2` / `51.94%`, `50–37` sweeps** pooled across 672 ALL-14 games!).
+7. **Rung 7 — Structurally-Grounded Option-to-Entity Link Transformers ([`PremeMl.EntityLinkBot`](lib/preme_ml/entity_link_bot.ex)).** Expands entity context to **32 objects × 28 stats** (adding opponent graveyard, `+1/+1` counters, summoning sickness, and legendary flags) and computes a card-name-free runtime structural link matrix (`[mentioned?, is_source?, is_target?, is_hand_cast?]`, stored as 1-byte `:u8` bitmasks) injected directly as Cross-Attention logit bias + explicit Source/Target entity gather. Slashes Policy KL **`-19.4%`** (`0.0840 -> 0.0677`), hits **`81.40%` Value accuracy** and **`93.75%` / `0.0895` Brier Noul**, beats Rung 6b **`42–30` (`58.3%`, `8–2` sweeps)** single-pass on 85 locked never-seen OOD cards, and lifts `Ultimate-Link-v4` **`+14.6 pp`** (`37.5% -> 52.1%`) on the hardest unseen targeting matchup (`ood-izzet-vs-selesnya`) to **`71–73` (`49.31%`)** across 144 games vs. cloud `Jev v18`!
+8. **Zero-Imitation Pure RL ([`PremeMl.PureRl`](lib/preme_ml/pure_rl.ex)).** Trains completely from scratch using **only binary win/loss `z ∈ {0, 1}`** (zero Jev/Gemini/Heuristic data), climbing from **`14.3%`** (Gen 0 Random) to **`47.7%`** (44g) / **`46.0%`** (88g) vs. `Heuristic` and **beating supervised `Scholar-v2` `54.5%` (`24–20–0`)**.
+9. **Automated Deck-Brewing & Playtesting Harness ([`PremeMl.DeckLab`](lib/preme_ml/deck_lab.ex) & [`mix preme_ml.playtest`](lib/mix/tasks/preme_ml.playtest.ex)).** Runs `$0` paired-seed A/B card swaps with exact McNemar binomial `p`-values, 17Lands-style per-card win-rate attribution (`OH WR`, `GIH WR`, `GND WR`, `IWD`, `Play%`), and a two-stage greedy deck tuner. In a live test on `OOD Simic Flash Ramp`, `DeckLab` tuned 4 card swaps locally at `$0` and **doubled win rate under an independent cloud `Jev v18` pilot (`22.9% -> 45.8%`, `+12/-1` paired flips, `p = 0.0034`)**!
 
 ## Fair play and evaluation
 
-Machine learning game bots are easy to fool accidentally—by peeking at hidden cards, memorizing specific decks, or overfitting to lucky shuffles. PREME ML guards against all three:
-
-- **No peeking at hidden cards ([`PremeMl.Features`](lib/preme_ml/features.ex), [`PremeMl.EntityFeatures`](lib/preme_ml/entity_features.ex)).** Extractors inspect only public zones (battlefield, stack, graveyards, exile, life totals, and opponent hand *count*) plus the viewer's own hand, and mask face-down morph permanents as generic `2/2`s. Automated tests swap the opponent's hidden hand and morph identities and assert bit-for-bit identical tensors and texts.
-- **No card-name memorization or data leakage ([`PremeMl.Dataset`](lib/preme_ml/dataset.ex)).** Entity rules-text signatures strip all card names so bots transfer cleanly to unseen *Foundations* decks and brand-new 85-card OOD decks. Training and validation splits are separated strictly by whole game ID hash, and features are extracted from the board state *before* each decision executes.
-- **Mirror-paired matches ([`PremeMl.Bench`](lib/preme_ml/bench.ex)).** Bots are evaluated like duplicate bridge: every matchup and shuffle seed is played twice with seats swapped so deck advantage and draw luck cancel out.
+- **No peeking at hidden cards ([`PremeMl.Features`](lib/preme_ml/features.ex), [`PremeMl.EntityFeatures`](lib/preme_ml/entity_features.ex)).** Extractors inspect only public zones + the viewer's own hand, masking opponent face-down morph permanents as generic `2/2`s (including sort-order priority and structural link names). Automated tests swap opponent hidden hands and morph identities and assert bit-for-bit identical outputs.
+- **No card-name memorization or data leakage ([`PremeMl.Dataset`](lib/preme_ml/dataset.ex)).** Entity rules-text signatures strip card names, structural option-to-entity links emit only 4 binary relation bits, splits are strictly game-level, and our 85-card OOD test suite is programmatically verified to have `0%` overlap with all 31 training decks across all three waves.
+- **Mirror-paired matches ([`PremeMl.Bench`](lib/preme_ml/bench.ex)).** Every matchup and shuffle seed is played twice with seats swapped so deck advantage and draw luck cancel out.
 
 ## Headline results
 
 ### Pure-Elixir local ladder (`$0` inference)
 
-| Track / Rung | Bot | What it adds | vs. Heuristic (`1.6M` ladder) | vs. `Jev v18` (pooled) |
+| Track / Rung | Bot | What it adds | vs. Heuristic (`1.6M` ladder) | vs. `Jev v18` (ALL 14) |
 | --- | --- | --- | ---: | ---: |
 | Pure RL (0 data) | `PureRL-G7-SP` | Tabula rasa League AWR + tactical search (`<1 ms`, 0 imitation) | `46.0%` *(88g; `47.7%` 44g)* | `31.8%` *(44g)* |
 | 1 | `ScholarBot` | 3.7 KB linear models (`<1 ms`) | `53.5%` | `43.2%` *(44g)* |
 | 2 | `AxonBot` | 767 KB ResNet value + set-context ranker (`~1 ms`) | `58.6%` | `36.4%` *(44g)* |
 | 3 | `BumblebeeBot` (`:hybrid`) | Local MiniLM text embeddings + structured features | `60.9%` | `45.5%` *(44g)* |
-| 4a | `AxonBot` + `IsmctsBot` | Tactical lookahead on `Preme.Engine` + neural value | `63.6%` | `45.5%` *(44g)* |
 | 4b | `Bumblebee-ISMCTS-v3` | Text-aware ranker + 6-world tactical ISMCTS | `67.4%` (`16–1` swp) | `43.5%` *(224g, `97–126–1`)* |
 | 5 | `EntityBot-v1` (0 search) | Single-pass 3-layer Entity-Attention Transformer | `63.6%` (`8–2` swp) | — *(beat Rung 3 `56.8%`)* |
 | 6a | `Ultimate-Cross-ISMCTS` | 5-layer `Mega-M/L-v18` + `BB-v3` + `0.4049 LL` Value + 12w ISMCTS | **`69.8%`** (`9–1` swp) | `47.1%` *(224g, `105–118–1`)* |
 | **6b** | **`Ultimate-ST-v2`** | **Super-Teacher distillation (`ST-L/M` + `BB-v4` + `93.6%` Noul) + 16w ISMCTS** | `67.4%` (`8–1` swp) | **`55.80%` *(224g, `125–99–0`, `23–10` swp, `p=0.035`)*** |
+| **7** | **`Ultimate-Link-v4`** | **`EntityLinkBot-L/M` (`0.0677` KL, 32 ent, structural links) + `BB-v6` + 16w** | — *(beat R6b `58.3%` OOD SP)* | `49.55%` *(224g; **672g R6b–R7 pooled: `348–322–2` / `51.94%`, `50–37` swp**)* |
 
-Across all 14 matchups in the 224-game rematch (`8M + 9M`, replicated `54.5%` in Batch 1 and `57.1%` in Batch 2), **`Ultimate-ST-v2`** finished `>= 50%` on **12 of 14 matchups** (9 wins, 3 ties, 2 losses), went **`37–27` (`57.8%`)** on unseen *Foundations* decks, and surged **`+29.6 pp`** over Rung 4 on the 4 multi-card synergy matchups (`31.3% -> 60.9%`, including `11–5` in `2004 Affinity`, `11–5` in `Unseen Reanimator vs Tempo`, and `11–5` in `Classic Goblins vs Elves`).
+### True zero-shot generalization on 85 locked never-seen cards (`0%` overlap with all 31 training decks)
 
-### True zero-shot generalization on 85 brand-new never-seen cards (`0%` overlap with all 19 training decks)
+Evaluated on 6 brand-new 60-card decks across 3 never-seen archetypes (**Izzet Spellslinger vs. Selesnya Tokens**, **Mono-Black Devotion vs. Boros Humans**, **Golgari Rock vs. Simic Flash Ramp**; 85 unique non-basic cards):
 
-To verify that `Ultimate-ST-v2` plays general Magic rather than memorizing training decks, we built 6 brand-new 60-card decks across 3 never-seen archetypes (**Izzet Spellslinger vs. Selesnya Tokens**, **Mono-Black Devotion vs. Boros Humans**, **Golgari Rock vs. Simic Flash Ramp**; 85 unique non-basic cards, `0` overlap with all 19 training decks) and ran 72 mirror-paired games each:
-
-| Evaluation on 85 Brand-New Never-Seen Cards (72g each) | `Izzet vs Selesnya` | `Mono-B vs Boros` | `Golgari vs Simic` | **Pooled (72g)** | **Sweeps** |
+| Evaluation on 85 Locked Never-Seen Cards | `Izzet vs Selesnya` | `Mono-B vs Boros` | `Golgari vs Simic` | **Pooled** | **Sweeps** |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **`Ultimate-ST-v2` (Local, `$0`) vs. Cloud `Jev v18`** | **`13–11` (`54.2%`)** | **`12–12` (`50.0%`)** | `11–13` (`45.8%`) | **`36–36–0` (`50.0%`)** | **`5–5`** |
-| **`Ultimate-ST-v2` (Local, `$0`) vs. `Heuristic`** | `10–14` (`41.7%`) | **`17–7` (`70.8%`)** | **`16–8` (`66.7%`)** | **`43–29–0` (`59.7%`)** | **`12–5`** |
-| **`PureRL-G7-SP` (0 Imitation, `<1 ms`) vs. `Heuristic`** | `7–17` (`29.2%`) | `7–17` (`29.2%`) | **`13–11` (`54.2%`)** | `27–45–0` (`37.5%`) | `5–14` |
+| **`EntityLink-L` (Rung 7, 0 search) vs. `ST-L` (Rung 6b, 0 search)** *(72g)* | **`13–11` (`54.2%`)** | **`12–12` (`50.0%`)** | **`17–7` (`70.8%`)** | **`42–30–0` (`58.3%`)** | **`8–2`** |
+| **`Ultimate-Link-v4` (Rung 7, `$0`) vs. Cloud `Jev v18`** *(144g)* | **`25–23` (`52.1%`)** | **`24–24` (`50.0%`)** | `22–26` (`45.8%`) | **`71–73–0` (`49.31%`)** | **`11–12`** |
+| `Ultimate-ST-v3` (Rung 6b, `$0`) vs. Cloud `Jev v18` *(144g)* | `18–30` (`37.5%`) | `22–26` (`45.8%`) | **`27–21` (`56.3%`)** | `67–77–0` (`46.53%`) | `8–13` |
+| **`Ultimate-ST-v3` (Local, `$0`) vs. `Heuristic`** *(72g)* | **`12–12` (`50.0%`)** | **`16–8` (`66.7%`)** | **`17–7` (`70.8%`)** | **`45–27–0` (`62.5%`)** | **`12–3`** |
 
-### Hybrid Super-Teacher: boosting cloud `Jev v18` with local Elixir search (`$0` extra API calls)
+### Automated deck tuning (`PremeMl.DeckLab`) — live `$0` tuning verified by Cloud `Jev v18`
 
-Wrapping vanilla cloud `Jev v18` with our local RTX 3070 Entity-Attention Value ensemble (`0.4049` LogLoss) + 12-world tactical ISMCTS—making the **exact same number of Jev API calls**—beat vanilla `Jev v18` across **176 fresh mirror-paired games** (`6M` + `7M` seed blocks):
+Starting from `OOD Simic Flash Ramp` against `OOD Golgari Rock + OOD Izzet Spellslinger`, `DeckLab` identified the two lowest-IWD cards (`Merfolk Trickster` `-15.0 pp`, `Trygon Predator` `-11.1 pp`), screened 8 card swaps at `$0` on fast `Axon-v3` (432 games), composed 4 non-conflicting upgrades, and verified on fresh holdout seeds:
 
-| Matchup | Batch 1 (`6M`, 88g) | Batch 2 (`7M`, 88g) | **Pooled (176g)** | **Mirror Sweeps** |
+| Verification Pilot (48 fresh paired games each) | Base Deck | DeckLab-Tuned (4 swaps) | Delta | Paired Flips (McNemar `p`) |
 | --- | ---: | ---: | ---: | ---: |
-| **`Jev v18 + Local Entity-ISMCTS` vs. `Jev v18`** | **`49–38–1` (`56.3%`)** | **`48–40–0` (`54.5%`)** | **`97–78–1` (`55.43%`)** | **`11–2` (`p = 0.0225`)** |
+| **Local Rung 7 `Ultimate-Link-v4` (`$0`)** | `15–30` (`33.3%`) | **`20–24` (`45.5%`)** | **`+12.2 pp`** | `+9 / -4` (`p = 0.2668`) |
+| **Independent Cloud `Jev v18`** | `11–37` (`22.9%`) | **`22–26` (`45.8%`)** | **`+22.9 pp`** | **`+12 / -1` (`p = 0.0034`)** |
 
-See [docs/ELIXIR_ML_RESULTS.md](docs/ELIXIR_ML_RESULTS.md) for the complete technical report across 5,500+ games—including validation curves, Super-Teacher distillation details, the full 10-generation Zero-Imitation Pure RL learning curve, OOD generalization analysis, and EXLA GPU/CPU memory engineering lessons.
+See [docs/ELIXIR_ML_RESULTS.md](docs/ELIXIR_ML_RESULTS.md) for the complete technical report across **7,500+ games**—including Rung 1–7 validation curves, self-distillation drift vs. Jev-grounded Super-Teacher findings, the full 10-gen Zero-Imitation Pure RL learning curve, OOD generalization analysis, and `DeckLab` telemetry tables.
 
 ## Try it
 
@@ -89,24 +88,40 @@ mix format --check-formatted
 mix test --warnings-as-errors
 ```
 
-This runs 12 tests across 5 files: verifying hidden-information legality (including face-down morph masking), compiling and running Scholar, Axon, Bumblebee, and Entity-Attention Transformer models, testing weight save/load portability and `blend_scorers/1` ensembling, playing full zero-fallback demo games for `IsmctsBot` and `MctsBot`, and running a full tabula rasa self-play + Gen 1 training + pure-neural search cycle in `PureRl`.
+This runs **17 tests across 6 files**: verifying hidden-information legality (including face-down morph masking and sort-order invariance), compiling and running Scholar, Axon, Bumblebee, EntityBot, and Rung 7 `EntityLinkBot` models, testing `IsmctsBot` (including `combat_minimax?: true`), `MctsBot`, tabula rasa `PureRl`, and end-to-end `DeckLab` playtesting, 17Lands card-impact telemetry, and greedy tuning.
+
+### Run the local playtesting & A/B swap CLI (`mix preme_ml.playtest`)
+
+```sh
+# Instant offline smoke test with 17Lands-style OH WR / GIH WR / IWD card attribution
+mix preme_ml.playtest --demo --pairs 4 --card-report
+
+# Compare paired-seed card swaps on real decks against an opponent gauntlet ($0)
+mix preme_ml.playtest \
+  --deck path/to/deck.yaml \
+  --against path/to/opp1.yaml --against path/to/opp2.yaml \
+  --swap "Merfolk Trickster:3 -> Strangleroot Geist:3" \
+  --pilot axon --model models/axon_v3.etf \
+  --pairs 20 --card-report
+```
 
 ### Train a bot and run a match
 
 To train on your own recorded `.json.gz` replays from PREME Agents (for example, in `iex -S mix`):
 
 ```elixir
-# 1. Extract pre-decision training & validation datasets from recorded replay directories
-ds = PremeMl.Dataset.extract(["path/to/run_dir"], collect_entities?: true)
+# 1. Extract pre-decision v2 datasets (32 entities + opp GY + structural option-to-entity links)
+ds = PremeMl.Dataset.extract(["path/to/run_dir"], collect_entities?: true, entity_version: :v2)
+PremeMl.Dataset.save!(ds, "tmp/v2_chunk.etf")
 
-# 2. Train an Entity-Attention Transformer (Rung 5) — or use train_from_chunks/4 for 3,000+ games
+# 2. Train a Rung 7 EntityLinkBot Transformer via low-RAM streaming
 encoder = PremeMl.BumblebeeBot.load_encoder(offline: false)
-bundle = PremeMl.EntityBot.train(encoder, ds, vocab_cache_path: "tmp/minilm_cache.etf")
-runtime = PremeMl.EntityBot.compile_runtime(bundle, encoder)
-base_scorer = PremeMl.EntityBot.scorer(runtime)
+bundle = PremeMl.EntityLinkBot.train_from_chunks(encoder, [%{path: "tmp/v2_chunk.etf"}], "tmp/v2_chunk.etf")
+runtime = PremeMl.EntityLinkBot.compile_runtime(bundle, encoder)
+base_scorer = PremeMl.EntityLinkBot.scorer(runtime)
 
-# 3. Wrap with tactical lookahead on Preme.Engine (Rung 4 / Rung 6)
-value_fn = fn pairs -> PremeMl.EntityBot.predict_value_projs_batch(runtime, pairs) end
+# 3. Wrap with tactical lookahead on Preme.Engine
+value_fn = fn pairs -> PremeMl.EntityLinkBot.predict_value_projs_batch(runtime, pairs) end
 scorer = PremeMl.IsmctsBot.scorer(base_scorer, value_fn, proj_batch?: true, num_worlds: 16)
 
 # 4. Play on PREME Agents' built-in synthetic demo decks
@@ -119,8 +134,8 @@ scorer = PremeMl.IsmctsBot.scorer(base_scorer, value_fn, proj_batch?: true, num_
     [
       seed: 42,
       seat1_backend: :local,
-      seat1_name: "Entity-ISMCTS",
-      seat1_model: "preme-ml/entity-ismcts",
+      seat1_name: "EntityLink-ISMCTS",
+      seat1_model: "preme-ml/entity-link-ismcts",
       seat1_client_opts: [local_scorer: scorer],
       seat2_backend: :heuristic
     ] ++ setup
@@ -129,23 +144,23 @@ scorer = PremeMl.IsmctsBot.scorer(base_scorer, value_fn, proj_batch?: true, num_
 
 For fast local CPU-only experimentation without downloading MiniLM, substitute `PremeMl.ScholarBot`, `PremeMl.AxonBot`, or zero-imitation `PremeMl.PureRl` (see `test/` for compact examples).
 
-To run mirror-paired arena suites against real *Magic: The Gathering* decks with `PremeMl.Bench.load_suite/2` and `PremeMl.Bench.run_series/5`, point `PREME_ROOT` at a locally prepared [PREME](https://github.com/PASDSALT/preme) checkout (with imported card data) and `PREME_DECKS_ROOT` at a directory containing the deck YAML files.
-
 ## Where to start
 
 - [Features](lib/preme_ml/features.ex) — deck-agnostic, hidden-information-safe board, option, and yes/no feature extraction.
-- [EntityFeatures](lib/preme_ml/entity_features.ex) — per-object visible entity extractor (24 entities × 24 stats + card-name-free rules text, morph-safe).
-- [Dataset](lib/preme_ml/dataset.ex) — parallel `.json.gz` replay extractor with game-level splits, pre-decision alignment, and `entities_only?` low-RAM mode.
+- [EntityFeatures](lib/preme_ml/entity_features.ex) — per-object visible entity extractor (`v1` 24×24 and `v2` 32×28 + `opp_gy` + card-name-free Option-to-Entity structural links, morph-safe).
+- [Dataset](lib/preme_ml/dataset.ex) — parallel `.json.gz` replay extractor with game-level splits, pre-decision alignment, `entities_only?` low-RAM mode, and `entity_version: :v2`.
 - [ScholarBot](lib/preme_ml/scholar_bot.ex) — Rung 1 linear value, move-ranking, and binary models.
 - [AxonBot](lib/preme_ml/axon_bot.ex) — Rung 2 neural value network, cross-option move ranker, and binary network.
 - [BumblebeeBot](lib/preme_ml/bumblebee_bot.ex) — Rung 3 local MiniLM text encoder with `:text_only` and `:hybrid` scoring heads (low-VRAM streaming trainer).
-- [IsmctsBot](lib/preme_ml/ismcts_bot.ex) — Rung 4/6 hidden-information-safe tactical lookahead on `Preme.Engine`.
-- [EntityBot](lib/preme_ml/entity_bot.ex) — Rung 5 multi-head Entity-Attention Value & Cross-Attention Policy Transformers, streaming low-RAM chunk trainer (`reset_noul?`), and `blend_scorers/1` ensembling.
+- [IsmctsBot](lib/preme_ml/ismcts_bot.ex) — Rung 4/6 hidden-information-safe tactical lookahead on `Preme.Engine` (with optional combat minimax & neural opponent rollouts).
+- [EntityBot](lib/preme_ml/entity_bot.ex) — Rung 5 multi-head Entity-Attention Value & Cross-Attention Policy Transformers, streaming low-RAM chunk trainer, and `blend_scorers/1` ensembling.
+- [EntityLinkBot](lib/preme_ml/entity_link_bot.ex) — Rung 7 Structurally-Grounded Option-to-Entity Link Transformer (`32` entities + `opp_gy` + `:u8` structural link cross-attention bias & source/target entity gather).
 - [MctsBot](lib/preme_ml/mcts_bot.ex) — Rung 6 wave-batched quiescent multi-ply Minimax PUCT search.
 - [SelfPlay](lib/preme_ml/self_play.ex) — AlphaZero-style self-play replay generator and dataset merger.
 - [PureRl](lib/preme_ml/pure_rl.ex) — 100% zero-imitation tabula rasa League AWR + tactical pure-neural search RL trainer (zero Jev/Gemini/Heuristic data).
+- [DeckLab](lib/preme_ml/deck_lab.ex) & [`mix preme_ml.playtest`](lib/mix/tasks/preme_ml.playtest.ex) — automated `$0` paired-seed A/B card-swap evaluator, exact McNemar p-values, 17Lands OH/GIH/IWD card telemetry, and two-stage deck tuner.
 - [Bench](lib/preme_ml/bench.ex) — resumable, exception-safe mirror-paired arena runner with `.json.gz` replay recording.
-- [Evaluation report](docs/ELIXIR_ML_RESULTS.md) — full results, ablations, pure-RL learning curves, OOD generalization, and engineering lessons across 5,500+ games.
+- [Evaluation report](docs/ELIXIR_ML_RESULTS.md) — full results, ablations, pure-RL curves, OOD generalization, and `DeckLab` tuning proofs across 7,500+ games.
 
 ## Unofficial notice and dependencies
 

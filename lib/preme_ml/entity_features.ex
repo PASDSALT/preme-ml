@@ -23,6 +23,9 @@ defmodule PremeMl.EntityFeatures do
 
   @max_entities 24
   @entity_stat_dim 24
+  @max_entities_v2 32
+  @entity_stat_dim_v2 28
+  @link_dim 4
 
   @evasion_keywords [
     :flying,
@@ -55,6 +58,15 @@ defmodule PremeMl.EntityFeatures do
 
   @spec entity_stat_dim() :: pos_integer()
   def entity_stat_dim, do: @entity_stat_dim
+
+  @spec max_entities_v2() :: pos_integer()
+  def max_entities_v2, do: @max_entities_v2
+
+  @spec entity_stat_dim_v2() :: pos_integer()
+  def entity_stat_dim_v2, do: @entity_stat_dim_v2
+
+  @spec link_dim() :: pos_integer()
+  def link_dim, do: @link_dim
 
   @doc """
   Extracts up to `#{@max_entities}` prioritized visible entities from `proj`
@@ -149,6 +161,199 @@ defmodule PremeMl.EntityFeatures do
       end)
 
     {stats, texts}
+  end
+
+  @doc """
+  Rung 7 expanded entity extractor (`#{@max_entities_v2}` entities × `#{@entity_stat_dim_v2}` stats),
+  adding opponent graveyard synergy targets (`:opp_gy`), `+1/+1` counters,
+  summoning sickness, legendary status, and hidden-info-safe runtime `safe_names`
+  (strictly `""` for opponent face-down morphs, never inspecting opponent hand)
+  for zero-memorization structural Option-to-Entity Linking.
+
+  Returns `{entity_stats, entity_texts, safe_names, zone_tags}`.
+  """
+  @spec extract_entities_v2(map(), String.t()) ::
+          {[[float()]], [String.t()], [String.t()], [atom()]}
+  def extract_entities_v2(proj, viewer_id) when is_map(proj) and is_binary(viewer_id) do
+    players = Map.get(proj, :players, %{})
+    me = Map.get(players, viewer_id, %{})
+
+    opp =
+      players
+      |> Enum.find_value(%{}, fn {pid, p} -> if pid != viewer_id, do: p, else: nil end)
+
+    bf = Map.get(proj, :battlefield, []) || []
+    stack = Map.get(proj, :stack, []) || []
+    my_hand = viewer_hand_cards(me)
+    my_gy = Map.get(me, :graveyard, []) || []
+    opp_gy = Map.get(opp, :graveyard, []) || []
+
+    equipped_targets =
+      bf
+      |> Enum.reduce(MapSet.new(), fn obj, acc ->
+        case Map.get(obj, :attached_to) do
+          tid when is_integer(tid) -> MapSet.put(acc, tid)
+          _ -> acc
+        end
+      end)
+
+    {attacking_ids, blocking_ids} = combat_participant_ids(proj)
+
+    stack_ents =
+      stack
+      |> Enum.take(4)
+      |> Enum.map(fn obj ->
+        zone_tag = if Map.get(obj, :controller_id) == viewer_id, do: :stack_mine, else: :stack_opp
+        {zone_tag, obj}
+      end)
+
+    bf_interesting =
+      bf
+      |> Enum.filter(&interesting_permanent?/1)
+      |> Enum.sort_by(&bf_priority(&1, viewer_id, equipped_targets))
+      |> Enum.take(16)
+      |> Enum.map(fn obj ->
+        zone_tag = if Map.get(obj, :controller_id) == viewer_id, do: :my_bf, else: :opp_bf
+        {zone_tag, obj}
+      end)
+
+    hand_ents =
+      my_hand
+      |> Enum.reject(&pure_basic_land?/1)
+      |> Enum.sort_by(fn obj ->
+        is_land = if has_type?(obj, :land), do: 1, else: 0
+        mv = to_f(Map.get(obj, :mana_value, 0))
+        {is_land, -mv}
+      end)
+      |> Enum.take(6)
+      |> Enum.map(fn obj -> {:my_hand, obj} end)
+
+    gy_sort = fn obj ->
+      is_c = if has_type?(obj, :creature), do: 0, else: 1
+      pow = to_f(Map.get(obj, :power, 0))
+      mv = to_f(Map.get(obj, :mana_value, 0))
+      {is_c, -pow, -mv}
+    end
+
+    my_gy_ents =
+      my_gy
+      |> Enum.filter(
+        &(has_type?(&1, :creature) or has_type?(&1, :instant) or has_type?(&1, :sorcery))
+      )
+      |> Enum.sort_by(gy_sort)
+      |> Enum.take(3)
+      |> Enum.map(fn obj -> {:my_gy, obj} end)
+
+    opp_gy_ents =
+      opp_gy
+      |> Enum.filter(
+        &(has_type?(&1, :creature) or has_type?(&1, :instant) or has_type?(&1, :sorcery))
+      )
+      |> Enum.sort_by(gy_sort)
+      |> Enum.take(3)
+      |> Enum.map(fn obj -> {:opp_gy, obj} end)
+
+    selected =
+      (stack_ents ++ bf_interesting ++ hand_ents ++ my_gy_ents ++ opp_gy_ents)
+      |> Enum.take(@max_entities_v2)
+
+    stats =
+      Enum.map(selected, fn {ztag, obj} ->
+        entity_stat_vec_v2(ztag, obj, viewer_id, equipped_targets, attacking_ids, blocking_ids)
+      end)
+
+    texts = Enum.map(selected, fn {ztag, obj} -> entity_text(ztag, obj, viewer_id) end)
+
+    safe_names =
+      Enum.map(selected, fn {ztag, obj} ->
+        if hidden_morph?(ztag, obj, viewer_id) do
+          ""
+        else
+          to_string(Map.get(obj, :name, ""))
+        end
+      end)
+
+    zone_tags = Enum.map(selected, &elem(&1, 0))
+    {stats, texts, safe_names, zone_tags}
+  end
+
+  @doc """
+  Computes compact sparse Option-to-Entity structural links `[{k_idx, e_idx, bitmask}]`
+  strictly via runtime string matching between legal `option_texts` and visible
+  `safe_names` (ZERO card-name memorization, 100% OOD-universal, morph-safe!).
+
+  Bitmask flags (4 bits):
+    * bit 0 (`1`): `mentioned?` — entity name appears in option text
+    * bit 1 (`2`): `is_source?` — entity appears in the source/action prefix
+    * bit 2 (`4`): `is_target?` — entity appears as target/defender/recipient
+    * bit 3 (`8`): `is_hand_cast?` — entity is in `:my_hand` and option casts/plays it
+  """
+  @spec compute_option_entity_links_sparse([String.t()], [String.t()], [atom()], pos_integer()) ::
+          [{non_neg_integer(), non_neg_integer(), non_neg_integer()}]
+  def compute_option_entity_links_sparse(option_texts, safe_names, zone_tags, max_k \\ 16) do
+    ent_info =
+      safe_names
+      |> Enum.zip(zone_tags)
+      |> Enum.take(@max_entities_v2)
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {{name, ztag}, e_idx} ->
+        down = name |> String.trim() |> String.downcase()
+        if String.length(down) >= 3, do: [{e_idx, down, ztag}], else: []
+      end)
+
+    if ent_info == [] do
+      []
+    else
+      option_texts
+      |> Enum.take(max_k)
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {opt_text, k_idx} ->
+        opt_down = opt_text |> to_string() |> String.downcase()
+        {prefix, suffix, explicit_target_opt?} = split_action_target(opt_down)
+
+        hand_cast_opt? =
+          String.starts_with?(opt_down, "cast ") or String.starts_with?(opt_down, "play ")
+
+        Enum.flat_map(ent_info, fn {e_idx, name_down, ztag} ->
+          if String.contains?(opt_down, name_down) do
+            in_pre? = String.contains?(prefix, name_down)
+            in_suf? = String.contains?(suffix, name_down)
+
+            is_tgt? = in_suf? or (explicit_target_opt? and in_pre?)
+            is_src? = in_pre? and not explicit_target_opt?
+            is_hcast? = ztag == :my_hand and is_src? and hand_cast_opt?
+
+            mask =
+              1 +
+                if(is_src?, do: 2, else: 0) +
+                if(is_tgt?, do: 4, else: 0) +
+                if(is_hcast?, do: 8, else: 0)
+
+            [{k_idx, e_idx, mask}]
+          else
+            []
+          end
+        end)
+      end)
+    end
+  end
+
+  defp split_action_target(opt_down) do
+    cond do
+      String.starts_with?(opt_down, "target:") or String.starts_with?(opt_down, "target ") or
+          String.starts_with?(opt_down, "choose ") ->
+        {opt_down, opt_down, true}
+
+      true ->
+        case Regex.split(
+               ~r/\s+(?:targeting|target|->|blocking|block|onto|with|on)\s+/,
+               opt_down,
+               parts: 2
+             ) do
+          [pre, suf] -> {pre, suf, false}
+          _ -> {opt_down, "", false}
+        end
+    end
   end
 
   @doc """
@@ -297,6 +502,42 @@ defmodule PremeMl.EntityFeatures do
     ]
   end
 
+  defp hidden_morph?(zone_tag, obj, viewer_id) do
+    Map.get(obj, :face_down?, false) == true and
+      zone_tag in [:opp_bf, :stack_opp] and
+      Map.get(obj, :controller_id) != viewer_id
+  end
+
+  defp entity_stat_vec_v2(zone_tag, obj, viewer_id, equipped_targets, attacking_ids, blocking_ids) do
+    base24 =
+      entity_stat_vec(zone_tag, obj, viewer_id, equipped_targets, attacking_ids, blocking_ids)
+
+    hm? = hidden_morph?(zone_tag, obj, viewer_id)
+    z_opp_gy = bool_f(zone_tag == :opp_gy)
+    plus1 = if hm?, do: 0.0, else: plus1_counters(obj)
+    sick = bool_f(not hm? and Map.get(obj, :summoning_sick?, false) == true)
+
+    legendary =
+      bool_f(not hm? and :legendary in (Map.get(obj, :supertypes, []) || []))
+
+    base24 ++ [z_opp_gy, clamp(plus1 / 4.0, 0.0, 2.5), sick, legendary]
+  end
+
+  defp plus1_counters(obj) do
+    case Map.get(obj, :counters) do
+      m when is_map(m) ->
+        to_f(
+          Map.get(m, :plus_one_plus_one) ||
+            Map.get(m, "+1/+1") ||
+            Map.get(m, :p1p1) ||
+            0
+        )
+
+      _ ->
+        0.0
+    end
+  end
+
   # --- Helpers ---
 
   defp interesting_permanent?(obj) do
@@ -321,17 +562,21 @@ defmodule PremeMl.EntityFeatures do
 
   defp bf_priority(obj, viewer_id, equipped_targets) do
     oid = Map.get(obj, :object_id)
-    is_land_only = if has_type?(obj, :land) and not has_type?(obj, :creature), do: 1, else: 0
-    is_pw = if has_type?(obj, :planeswalker), do: 0, else: 1
+    mine = if Map.get(obj, :controller_id) == viewer_id, do: 0, else: 1
+    hm? = Map.get(obj, :face_down?, false) == true and mine == 1
+
+    is_land_only =
+      if not hm? and has_type?(obj, :land) and not has_type?(obj, :creature), do: 1, else: 0
+
+    is_pw = if not hm? and has_type?(obj, :planeswalker), do: 0, else: 1
 
     is_eq =
       if Map.get(obj, :attached_to) != nil or MapSet.member?(equipped_targets, oid),
         do: 0,
         else: 1
 
-    pow = to_f(Map.get(obj, :power, 0))
-    mv = to_f(Map.get(obj, :mana_value, 0))
-    mine = if Map.get(obj, :controller_id) == viewer_id, do: 0, else: 1
+    pow = if hm?, do: 2.0, else: to_f(Map.get(obj, :power, 0))
+    mv = if hm?, do: 0.0, else: to_f(Map.get(obj, :mana_value, 0))
     {is_land_only, is_pw, is_eq, -pow, -mv, mine}
   end
 
