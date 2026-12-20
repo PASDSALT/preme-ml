@@ -19,7 +19,9 @@ defmodule PremeMl.MixProject do
 
   defp deps do
     [
-      {:preme_agents, path: "../preme-agents"},
+      {:preme_agents,
+       git: "https://github.com/PASDSALT/preme-agents.git",
+       ref: "5f0dc81c3fc34c40dae17aa1cd84d75a297acaaf"},
       {:nx, ">= 0.9.0"},
       {:exla, ">= 0.9.0"},
       {:axon, ">= 0.7.0"},

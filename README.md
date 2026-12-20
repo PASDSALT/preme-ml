@@ -50,7 +50,7 @@ See [docs/ELIXIR_ML_RESULTS.md](docs/ELIXIR_ML_RESULTS.md) for the full report a
 
 ## Try it
 
-Requires Elixir 1.20, Erlang/OTP 29, and a sibling [PREME Agents](https://github.com/PASDSALT/preme-agents) checkout at `../preme-agents` (as configured in [mix.exs](mix.exs)). EXLA is configured for CPU execution (`:host`) in [config/config.exs](config/config.exs)—no GPU is required.
+Requires Elixir 1.20, Erlang/OTP 29, and Git. EXLA is configured for CPU execution (`:host`) in [config/config.exs](config/config.exs)—no GPU is required.
 
 ### Run the offline test suite (no replays, card data, or API keys needed)
 
@@ -116,4 +116,4 @@ To run mirror-paired arena suites against real *Magic: The Gathering* decks with
 
 PREME ML is an unofficial, independent project. Wizards of the Coast and Scryfall do not sponsor or endorse it. *Magic: The Gathering* and associated materials belong to their respective owners.
 
-Mix fetches dependencies separately, each under its own license: [preme-agents](https://github.com/PASDSALT/preme-agents) (MIT, currently via `../preme-agents`), plus [nx](https://hex.pm/packages/nx), [exla](https://hex.pm/packages/exla), [axon](https://hex.pm/packages/axon), [polaris](https://hex.pm/packages/polaris), [scholar](https://hex.pm/packages/scholar), [bumblebee](https://hex.pm/packages/bumblebee), and [jason](https://hex.pm/packages/jason) from Hex (all Apache 2.0), along with their transitive dependencies.
+Mix fetches dependencies separately, each under its own license: [preme-agents](https://github.com/PASDSALT/preme-agents) (MIT, pinned at `5f0dc81`), plus [nx](https://hex.pm/packages/nx), [exla](https://hex.pm/packages/exla), [axon](https://hex.pm/packages/axon), [polaris](https://hex.pm/packages/polaris), [scholar](https://hex.pm/packages/scholar), [bumblebee](https://hex.pm/packages/bumblebee), and [jason](https://hex.pm/packages/jason) from Hex (all Apache 2.0), along with their transitive dependencies.
