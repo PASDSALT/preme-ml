@@ -54,7 +54,8 @@ defmodule PremeMl.IsmctsBot do
       confidence_skip: Keyword.get(opts, :confidence_skip, 0.90),
       prior_weight: Keyword.get(opts, :prior_weight, 1.0),
       value_weight: Keyword.get(opts, :value_weight, 0.85),
-      proj_batch?: Keyword.get(opts, :proj_batch?, false)
+      proj_batch?: Keyword.get(opts, :proj_batch?, false),
+      low_life_main?: Keyword.get(opts, :low_life_main?, true)
     }
 
     fn req ->
@@ -91,7 +92,7 @@ defmodule PremeMl.IsmctsBot do
             kind == :priority ->
               stack_nonempty? = (Map.get(proj, :stack, []) || []) != []
               in_combat? = Map.get(proj, :phase) == :combat
-              low_life? = low_life_position?(proj)
+              low_life? = cfg.low_life_main? and low_life_position?(proj)
               stack_nonempty? or in_combat? or low_life?
 
             true ->

@@ -297,6 +297,10 @@ defmodule PremeMl.BumblebeeBot do
     epochs = Keyword.get(opts, :epochs, 12)
     batch_size = Keyword.get(opts, :batch_size, 128)
     max_train = Keyword.get(opts, :max_train, 5_000)
+    lr = Keyword.get(opts, :learning_rate, 1.5e-3)
+    decay = Keyword.get(opts, :decay, 4.0e-3)
+    vocab_cache_path = Keyword.get(opts, :vocab_cache_path)
+    init_bundle = Keyword.get(opts, :init_bundle)
 
     tr_decs =
       text_ds.text_train |> Enum.filter(&(length(&1.opt_texts) <= @max_k)) |> Enum.take(max_train)
@@ -304,24 +308,45 @@ defmodule PremeMl.BumblebeeBot do
     va_decs = text_ds.text_val |> Enum.filter(&(length(&1.opt_texts) <= @max_k))
 
     IO.puts(
-      "\n[Bumblebee #{mode}] Pre-encoding unique obs & option texts with #{encoder.repo}..."
+      "\n[Bumblebee #{mode}] Pre-encoding unique obs & option texts with #{encoder.repo} (#{length(tr_decs)} train / #{length(va_decs)} val)..."
     )
 
     t0 = System.monotonic_time(:millisecond)
 
+    if vocab_cache_path && File.exists?(vocab_cache_path) do
+      cached_map = vocab_cache_path |> File.read!() |> :erlang.binary_to_term()
+      Enum.each(cached_map, fn {txt, vec} -> :ets.insert(encoder.cache, {txt, vec}) end)
+      IO.puts("  Loaded #{map_size(cached_map)} cached text embeddings from #{vocab_cache_path}")
+    end
+
     all_decs = tr_decs ++ va_decs
     all_texts = Enum.flat_map(all_decs, fn d -> [compact_obs(d.obs) | d.opt_texts] end)
     _ = encode_texts(encoder, all_texts)
+
+    if vocab_cache_path do
+      File.mkdir_p!(Path.dirname(vocab_cache_path))
+      cache_map = :ets.tab2list(encoder.cache) |> Map.new()
+      File.write!(vocab_cache_path, :erlang.term_to_binary(cache_map))
+    end
 
     IO.puts(
       "  Encoded #{:ets.info(encoder.cache, :size)} unique texts in #{System.monotonic_time(:millisecond) - t0}ms"
     )
 
     struct_scaler =
-      if mode == :hybrid do
-        tr_decs |> Enum.flat_map(& &1.rows) |> Nx.tensor(type: :f32) |> fit_scaler()
-      else
-        nil
+      cond do
+        mode != :hybrid ->
+          nil
+
+        init_bundle && init_bundle.struct_scaler ->
+          init_bundle.struct_scaler
+
+        true ->
+          tr_decs
+          |> Enum.take(8_000)
+          |> Enum.flat_map(& &1.rows)
+          |> Nx.tensor(type: :f32)
+          |> fit_scaler()
       end
 
     {tr_in, tr_p, tr_w} = pack_decisions(encoder, tr_decs, mode, struct_scaler, @max_k)
@@ -330,12 +355,21 @@ defmodule PremeMl.BumblebeeBot do
     model = build_model(mode, @max_k)
     {init_fn, pred_fn} = Axon.build(model, compiler: EXLA)
 
-    {opt_init, opt_update} = Polaris.Optimizers.adamw(learning_rate: 1.5e-3, decay: 4.0e-3)
     n = length(tr_decs)
     bs = min(batch_size, n)
+    num_batches = div(n, bs)
+    total_steps = max(epochs * num_batches, 1)
+    lr_sched = Polaris.Schedules.cosine_decay(lr, decay_steps: total_steps, alpha: 0.08)
+    {opt_init, opt_update} = Polaris.Optimizers.adamw(learning_rate: lr_sched, decay: decay)
 
-    init_batch = slice_inputs(tr_in, pack_s32(Enum.to_list(0..(bs - 1))))
-    init_params = init_fn.(init_batch, Axon.ModelState.empty())
+    init_params =
+      if init_bundle && init_bundle.params do
+        init_bundle.params
+      else
+        init_batch = gather_inputs(tr_in, Enum.to_list(0..(bs - 1)))
+        init_fn.(init_batch, Axon.ModelState.empty())
+      end
+
     opt_state = opt_init.(init_params)
 
     step_fn =
@@ -356,33 +390,44 @@ defmodule PremeMl.BumblebeeBot do
         eval_policy_batch(logits, inputs["mask"], pb)
       end)
 
-    num_batches = div(n, bs)
+    nv = length(va_decs)
+    val_bs = 256
 
     {best_params, best_metrics} =
       Enum.reduce(
         1..epochs,
-        {init_params, opt_state, init_params, %{kl: 99.0, top1: 0.0, n: length(va_decs)}},
+        {init_params, opt_state, init_params, %{kl: 99.0, top1: 0.0, n: nv}},
         fn ep, {params, ost, bp, bm} ->
-          perm = pack_s32(Enum.shuffle(0..(n - 1)))
-          shuf_in = slice_inputs(tr_in, perm)
-          shuf_p = Nx.take(tr_p, perm, axis: 0)
-          shuf_w = Nx.take(tr_w, perm, axis: 0)
+          batches = Enum.shuffle(0..(n - 1)) |> Enum.chunk_every(bs, bs, :discard)
 
           {params, ost, ls} =
-            Enum.reduce(0..(num_batches - 1), {params, ost, 0.0}, fn b, {p, o, lacc} ->
-              start = b * bs
-
-              xb =
-                Map.new(shuf_in, fn {k, t} -> {k, Nx.slice_along_axis(t, start, bs, axis: 0)} end)
-
-              pb = Nx.slice_along_axis(shuf_p, start, bs, axis: 0)
-              wb = Nx.slice_along_axis(shuf_w, start, bs, axis: 0)
+            batches
+            |> Enum.with_index()
+            |> Enum.reduce({params, ost, 0.0}, fn {b_idxs, b}, {p, o, lacc} ->
+              xb = gather_inputs(tr_in, b_idxs)
+              pb = gather_host_rows(tr_p, b_idxs)
+              wb = gather_host_rows(tr_w, b_idxs)
               {p2, o2, loss} = step_fn.(p, o, xb, pb, wb)
-              {p2, o2, lacc + Nx.to_number(loss)}
+              l_num = Nx.to_number(loss)
+              if rem(b, 20) == 19, do: :erlang.garbage_collect()
+              {p2, o2, lacc + l_num}
             end)
 
-          {vkl_t, vt1_t} = eval_fn.(params, va_in, va_p)
-          m = %{kl: Nx.to_number(vkl_t), top1: Nx.to_number(vt1_t), n: length(va_decs)}
+          :erlang.garbage_collect()
+
+          {kl_w, t1_w} =
+            0..(nv - 1)
+            |> Enum.chunk_every(val_bs)
+            |> Enum.reduce({0.0, 0.0}, fn idxs, {ka, ta} ->
+              len = length(idxs)
+
+              {vkl_t, vt1_t} =
+                eval_fn.(params, gather_inputs(va_in, idxs), gather_host_rows(va_p, idxs))
+
+              {ka + Nx.to_number(vkl_t) * len, ta + Nx.to_number(vt1_t) * len}
+            end)
+
+          m = %{kl: kl_w / max(nv, 1), top1: t1_w / max(nv, 1), n: nv}
 
           if rem(ep, 2) == 0 or ep == 1 or ep == epochs do
             IO.puts(
@@ -578,7 +623,7 @@ defmodule PremeMl.BumblebeeBot do
           for(pr <- dec.probs, into: <<>>, do: <<pr::float-native-32>>) <>
             :binary.copy(<<0.0::float-native-32>>, pad_n)
 
-        w = if dec.won?, do: 1.25, else: 0.85
+        w = Map.get(dec, :weight, if(dec.won?, do: 1.25, else: 0.85)) * 1.0
 
         sta2 =
           if mode == :hybrid do
@@ -602,19 +647,19 @@ defmodule PremeMl.BumblebeeBot do
         obs_a
         |> Enum.reverse()
         |> IO.iodata_to_binary()
-        |> Nx.from_binary(:f32)
+        |> Nx.from_binary(:f32, backend: Nx.BinaryBackend)
         |> Nx.reshape({n, @emb_dim}),
       "opt_emb" =>
         opt_a
         |> Enum.reverse()
         |> IO.iodata_to_binary()
-        |> Nx.from_binary(:f32)
+        |> Nx.from_binary(:f32, backend: Nx.BinaryBackend)
         |> Nx.reshape({n, max_k, @emb_dim}),
       "mask" =>
         m_a
         |> Enum.reverse()
         |> IO.iodata_to_binary()
-        |> Nx.from_binary(:f32)
+        |> Nx.from_binary(:f32, backend: Nx.BinaryBackend)
         |> Nx.reshape({n, max_k})
     }
 
@@ -624,7 +669,7 @@ defmodule PremeMl.BumblebeeBot do
           st_a
           |> Enum.reverse()
           |> IO.iodata_to_binary()
-          |> Nx.from_binary(:f32)
+          |> Nx.from_binary(:f32, backend: Nx.BinaryBackend)
           |> Nx.reshape({n, max_k, dim})
 
         Map.put(inputs, "struct_x", st_t)
@@ -637,19 +682,34 @@ defmodule PremeMl.BumblebeeBot do
       p_a
       |> Enum.reverse()
       |> IO.iodata_to_binary()
-      |> Nx.from_binary(:f32)
+      |> Nx.from_binary(:f32, backend: Nx.BinaryBackend)
       |> Nx.reshape({n, max_k}),
-      w_a |> Enum.reverse() |> IO.iodata_to_binary() |> Nx.from_binary(:f32)
+      w_a
+      |> Enum.reverse()
+      |> IO.iodata_to_binary()
+      |> Nx.from_binary(:f32, backend: Nx.BinaryBackend)
     }
   end
 
-  defp pack_s32(ints) do
-    bin = for i <- ints, into: <<>>, do: <<i::signed-native-32>>
-    Nx.from_binary(bin, :s32)
+  defp gather_inputs(inputs, idx_list) do
+    Map.new(inputs, fn {k, t} -> {k, gather_host_rows(t, idx_list)} end)
   end
 
-  defp slice_inputs(inputs, idx_t) do
-    Map.new(inputs, fn {k, t} -> {k, Nx.take(t, idx_t, axis: 0)} end)
+  defp gather_host_rows(tensor, idx_list) do
+    bin = Nx.to_binary(tensor)
+    type = Nx.type(tensor)
+    elem_bytes = div(elem(type, 1), 8)
+    tail_dims = tensor |> Nx.shape() |> Tuple.to_list() |> tl()
+    row_elems = Enum.reduce(tail_dims, 1, &(&1 * &2))
+    row_bytes = row_elems * elem_bytes
+
+    out_bin =
+      for i <- idx_list, into: <<>> do
+        :binary.part(bin, i * row_bytes, row_bytes)
+      end
+
+    Nx.from_binary(out_bin, type, backend: Nx.BinaryBackend)
+    |> Nx.reshape(List.to_tuple([length(idx_list) | tail_dims]))
   end
 
   defnp masked_soft_ce(logits, mask, target_probs, weights) do

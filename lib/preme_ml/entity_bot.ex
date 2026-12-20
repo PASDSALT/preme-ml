@@ -757,8 +757,13 @@ defmodule PremeMl.EntityBot do
       "[EntityBot] Pass 4: Training Binary (noul) MLP (#{noul_epochs} epochs, #{length(noul_train)} train)..."
     )
 
+    init_noul =
+      if Keyword.get(opts, :reset_noul?, false),
+        do: nil,
+        else: init_bundle && init_bundle.noul
+
     {noul_params, noul_scaler, noul_metrics} =
-      train_noul(noul_train, val_noul, noul_epochs, 128, init_bundle && init_bundle.noul)
+      train_noul(noul_train, val_noul, noul_epochs, 128, init_noul)
 
     IO.puts(
       "  Entity Noul val: acc=#{Float.round(noul_metrics.acc * 100, 2)}% | brier=#{Float.round(noul_metrics.brier, 4)} (N=#{noul_metrics.n})"
