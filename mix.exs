@@ -19,6 +19,10 @@ defmodule PremeMl.MixProject do
 
   defp deps do
     [
+      {:preme,
+       git: "https://github.com/PASDSALT/preme.git",
+       ref: "6545078f72023d371acb2dc9779df73dedef97ba",
+       override: true},
       {:preme_agents,
        git: "https://github.com/PASDSALT/preme-agents.git",
        ref: "5f0dc81c3fc34c40dae17aa1cd84d75a297acaaf"},

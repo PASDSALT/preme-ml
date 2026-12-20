@@ -5,7 +5,8 @@ config :nx,
   default_defn_options: [compiler: EXLA]
 
 config :exla,
-  preferred_clients: [:host],
+  preferred_clients: [:cuda, :host],
   clients: [
+    cuda: [platform: :cuda, preallocate: false],
     host: [platform: :host]
   ]

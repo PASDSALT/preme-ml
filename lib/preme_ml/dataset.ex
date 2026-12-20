@@ -11,6 +11,7 @@ defmodule PremeMl.Dataset do
   """
 
   alias PremeAgents.Replay
+  alias PremeMl.EntityFeatures
   alias PremeMl.Features
 
   @doc """
@@ -19,13 +20,17 @@ defmodule PremeMl.Dataset do
   Options:
     * `:max_replays` — optional cap (default `:all`)
     * `:collect_text?` — include compact text pairs for Bumblebee (default `false`)
+    * `:collect_entities?` — include per-object entity stats & universal rules texts for EntityBot (default `false`)
     * `:teacher_only?` — only keep decisions from non-heuristic models (default `true`)
     * `:val_mod` — hash modulo for validation split (default `10`, i.e. 10% val)
   """
   def extract(run_dirs, opts \\ []) when is_list(run_dirs) do
     max_replays = Keyword.get(opts, :max_replays, :all)
     collect_text? = Keyword.get(opts, :collect_text?, false)
+    collect_entities? = Keyword.get(opts, :collect_entities?, false)
+    entities_only? = Keyword.get(opts, :entities_only?, false)
     teacher_only? = Keyword.get(opts, :teacher_only?, true)
+    policy_backends = Keyword.get(opts, :policy_backends)
     val_mod = Keyword.get(opts, :val_mod, 10)
 
     paths =
@@ -38,12 +43,20 @@ defmodule PremeMl.Dataset do
         if is_integer(max_replays), do: Enum.take(ps, max_replays), else: ps
       end)
 
-    concurrency = min(System.schedulers_online(), 16)
+    concurrency = Keyword.get(opts, :max_concurrency, min(System.schedulers_online(), 8))
 
     per_game =
       paths
       |> Task.async_stream(
-        &extract_replay(&1, collect_text?, teacher_only?, val_mod),
+        &extract_replay(
+          &1,
+          collect_text?,
+          collect_entities?,
+          entities_only?,
+          teacher_only?,
+          policy_backends,
+          val_mod
+        ),
         max_concurrency: concurrency,
         ordered: false,
         timeout: 60_000
@@ -58,7 +71,11 @@ defmodule PremeMl.Dataset do
           noul_train: [],
           noul_val: [],
           text_train: [],
-          text_val: []
+          text_val: [],
+          entity_value_train: [],
+          entity_value_val: [],
+          entity_policy_train: [],
+          entity_policy_val: []
         },
         fn
           {:ok, {:ok, g}}, acc ->
@@ -67,6 +84,8 @@ defmodule PremeMl.Dataset do
             p_key = if split == :val, do: :policy_val, else: :policy_train
             n_key = if split == :val, do: :noul_val, else: :noul_train
             t_key = if split == :val, do: :text_val, else: :text_train
+            ev_key = if split == :val, do: :entity_value_val, else: :entity_value_train
+            ep_key = if split == :val, do: :entity_policy_val, else: :entity_policy_train
 
             acc
             |> Map.put(:games, acc.games + 1)
@@ -74,6 +93,8 @@ defmodule PremeMl.Dataset do
             |> Map.update!(p_key, &(g.policies ++ &1))
             |> Map.update!(n_key, &(g.nouls ++ &1))
             |> Map.update!(t_key, &(g.texts ++ &1))
+            |> Map.update!(ev_key, &(g.entity_values ++ &1))
+            |> Map.update!(ep_key, &(g.entity_policies ++ &1))
 
           _, acc ->
             acc
@@ -95,7 +116,15 @@ defmodule PremeMl.Dataset do
 
   # --- Per-Replay Extraction ---
 
-  defp extract_replay(path, collect_text?, teacher_only?, val_mod) do
+  defp extract_replay(
+         path,
+         collect_text?,
+         collect_entities?,
+         entities_only?,
+         teacher_only?,
+         policy_backends,
+         val_mod
+       ) do
     case Replay.load(path) do
       {:ok, replay} ->
         winner = get_in(replay, [:result, :winner_player_id])
@@ -107,23 +136,26 @@ defmodule PremeMl.Dataset do
           game_key = "#{replay.matchup_id}:#{replay.id}:#{replay.seed}"
           split = if :erlang.phash2(game_key, val_mod) == 0, do: :val, else: :train
 
-          {_last_proj, values, policies, nouls, texts} =
+          {_last_proj, values, policies, nouls, texts, e_vals, e_pols} =
             Enum.reduce(
               replay.beats,
-              {replay.initial_projection, [], [], [], []},
-              fn beat, {prev_proj, vs, ps, ns, ts} ->
-                {vs2, ps2, ns2, ts2} =
+              {replay.initial_projection, [], [], [], [], [], []},
+              fn beat, {prev_proj, vs, ps, ns, ts, evs, eps} ->
+                {vs2, ps2, ns2, ts2, evs2, eps2} =
                   extract_beat(
                     beat,
                     prev_proj,
                     winner,
                     collect_text?,
+                    collect_entities?,
+                    entities_only?,
                     teacher_only?,
-                    {vs, ps, ns, ts}
+                    policy_backends,
+                    {vs, ps, ns, ts, evs, eps}
                   )
 
                 next_proj = Map.get(beat, :projection) || prev_proj
-                {next_proj, vs2, ps2, ns2, ts2}
+                {next_proj, vs2, ps2, ns2, ts2, evs2, eps2}
               end
             )
 
@@ -133,7 +165,9 @@ defmodule PremeMl.Dataset do
              values: values,
              policies: policies,
              nouls: nouls,
-             texts: texts
+             texts: texts,
+             entity_values: e_vals,
+             entity_policies: e_pols
            }}
         end
 
@@ -142,61 +176,90 @@ defmodule PremeMl.Dataset do
     end
   end
 
-  defp extract_beat(beat, pre_proj, winner, collect_text?, teacher_only?, {vs, ps, ns, ts}) do
+  defp extract_beat(
+         beat,
+         pre_proj,
+         winner,
+         collect_text?,
+         collect_entities?,
+         entities_only?,
+         teacher_only?,
+         policy_backends,
+         {vs, ps, ns, ts, evs, eps}
+       ) do
     dec = Map.get(beat, :decision)
     proj = pre_proj
 
     cond do
       not is_map(dec) or not is_map(proj) ->
-        {vs, ps, ns, ts}
+        {vs, ps, ns, ts, evs, eps}
 
       Map.get(dec, :fallback?, false) == true ->
-        {vs, ps, ns, ts}
+        {vs, ps, ns, ts, evs, eps}
 
       teacher_only? and Map.get(dec, :backend) == :heuristic ->
-        {vs, ps, ns, ts}
+        {vs, ps, ns, ts, evs, eps}
 
       true ->
         pid = Map.get(dec, :player_id)
         kind = Map.get(dec, :kind)
         metric = Map.get(dec, :metric)
+        backend = Map.get(dec, :backend)
         won? = pid == winner
         y_win = if won?, do: 1.0, else: 0.0
         turn = Map.get(proj, :turn_number, 0)
+        allow_policy? = is_nil(policy_backends) or backend in policy_backends
 
-        # Value example from every non-trivial turn>=1 decision beat
-        vs =
+        entities =
+          if collect_entities?,
+            do: EntityFeatures.extract_entities(proj, pid),
+            else: nil
+
+        # Value example from every non-trivial turn>=1 decision beat (includes both seats for coverage!)
+        {vs, evs} =
           if turn >= 1 and kind not in [:play_draw, :mulligan, :mulligan_bottom] do
             s_vec = Features.state_features(proj, pid)
-            [{s_vec, y_win} | vs]
+
+            evs2 =
+              if collect_entities? do
+                {e_stats, e_texts} = entities
+                [%{s_vec: s_vec, e_stats: e_stats, e_texts: e_texts, y: y_win, weight: 1.0} | evs]
+              else
+                evs
+              end
+
+            vs2 = if entities_only?, do: vs, else: [{s_vec, y_win} | vs]
+            {vs2, evs2}
           else
-            vs
+            {vs, evs}
           end
 
-        case metric do
-          :probability ->
-            case extract_choice_example(proj, pid, dec, won?, collect_text?) do
-              {:ok, pol_ex, txt_ex} ->
+        case {metric, allow_policy?} do
+          {:probability, true} ->
+            case extract_choice_example(proj, pid, dec, won?, collect_text?, entities) do
+              {:ok, pol_ex, txt_ex, epol_ex} ->
                 ts2 = if txt_ex, do: [txt_ex | ts], else: ts
-                {vs, [pol_ex | ps], ns, ts2}
+                eps2 = if epol_ex, do: [epol_ex | eps], else: eps
+                ps2 = if entities_only?, do: ps, else: [pol_ex | ps]
+                {vs, ps2, ns, ts2, evs, eps2}
 
               :skip ->
-                {vs, ps, ns, ts}
+                {vs, ps, ns, ts, evs, eps}
             end
 
-          :yes_no ->
+          {:yes_no, true} ->
             case extract_noul_example(proj, pid, dec, won?) do
-              {:ok, noul_ex} -> {vs, ps, [noul_ex | ns], ts}
-              :skip -> {vs, ps, ns, ts}
+              {:ok, noul_ex} -> {vs, ps, [noul_ex | ns], ts, evs, eps}
+              :skip -> {vs, ps, ns, ts, evs, eps}
             end
 
           _ ->
-            {vs, ps, ns, ts}
+            {vs, ps, ns, ts, evs, eps}
         end
     end
   end
 
-  defp extract_choice_example(proj, pid, dec, won?, collect_text?) do
+  defp extract_choice_example(proj, pid, dec, won?, collect_text?, entities) do
     kind = Map.get(dec, :kind)
     opts = Map.get(dec, :options, []) || []
     prs = Map.get(dec, :prompt_requests, []) || []
@@ -209,7 +272,7 @@ defmodule PremeMl.Dataset do
          {:ok, aligned} <- align_criteria_with_probs(crit, opts) do
       opt_texts = Enum.map(aligned, &elem(&1, 0))
       probs = normalize_probs(Enum.map(aligned, &elem(&1, 1)))
-      {_s_vec, combined_rows} = Features.featurize_options(proj, pid, kind, opt_texts)
+      {s_vec, combined_rows} = Features.featurize_options(proj, pid, kind, opt_texts)
 
       pol_ex = %{
         kind: kind,
@@ -232,7 +295,26 @@ defmodule PremeMl.Dataset do
           nil
         end
 
-      {:ok, pol_ex, txt_ex}
+      epol_ex =
+        case entities do
+          {e_stats, e_texts} ->
+            %{
+              kind: kind,
+              s_vec: s_vec,
+              e_stats: e_stats,
+              e_texts: e_texts,
+              opt_rows: combined_rows,
+              opt_texts: opt_texts,
+              probs: probs,
+              won?: won?,
+              weight: if(won?, do: 1.25, else: 0.85)
+            }
+
+          nil ->
+            nil
+        end
+
+      {:ok, pol_ex, txt_ex, epol_ex}
     else
       _ -> :skip
     end

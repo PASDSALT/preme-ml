@@ -53,7 +53,8 @@ defmodule PremeMl.IsmctsBot do
       rollout_steps: Keyword.get(opts, :rollout_steps, 8),
       confidence_skip: Keyword.get(opts, :confidence_skip, 0.90),
       prior_weight: Keyword.get(opts, :prior_weight, 1.0),
-      value_weight: Keyword.get(opts, :value_weight, 0.85)
+      value_weight: Keyword.get(opts, :value_weight, 0.85),
+      proj_batch?: Keyword.get(opts, :proj_batch?, false)
     }
 
     fn req ->
@@ -160,7 +161,10 @@ defmodule PremeMl.IsmctsBot do
         {req.proj.turn_number, req.proj.phase, req.proj.step, viewer_id, map_size(prior_probs)}
       )
 
-    worlds = Enum.map(1..cfg.num_worlds, fn w -> req.determinize_fn.(base_seed + w * 7919) end)
+    worlds =
+      Enum.map(1..cfg.num_worlds, fn w ->
+        req.determinize_fn.(base_seed + w * 7919) |> normalize_determinized_zones()
+      end)
 
     # Simulate all (candidate, world) rollouts to get leaf GameStates, then batch-evaluate!
     sim_leaves =
@@ -192,12 +196,19 @@ defmodule PremeMl.IsmctsBot do
           []
 
         pairs ->
-          if is_function(value_fn, 1) do
-            vecs = Enum.map(pairs, fn {_k, p} -> Features.state_features(p, viewer_id) end)
-            scores = value_fn.(vecs)
-            Enum.zip(Enum.map(pairs, &elem(&1, 0)), scores)
-          else
-            Enum.map(pairs, fn {k, p} -> {k, value_fn.(p, viewer_id)} end)
+          cond do
+            is_function(value_fn, 1) and cfg.proj_batch? ->
+              proj_pairs = Enum.map(pairs, fn {_k, p} -> {p, viewer_id} end)
+              scores = value_fn.(proj_pairs)
+              Enum.zip(Enum.map(pairs, &elem(&1, 0)), scores)
+
+            is_function(value_fn, 1) ->
+              vecs = Enum.map(pairs, fn {_k, p} -> Features.state_features(p, viewer_id) end)
+              scores = value_fn.(vecs)
+              Enum.zip(Enum.map(pairs, &elem(&1, 0)), scores)
+
+            true ->
+              Enum.map(pairs, fn {k, p} -> {k, value_fn.(p, viewer_id)} end)
           end
       end
 
@@ -267,6 +278,27 @@ defmodule PremeMl.IsmctsBot do
   end
 
   defp stack_empty?(%Preme.GameState{zones: zones}), do: Map.get(zones, :stack, []) == []
+
+  defp normalize_determinized_zones(%Preme.GameState{zones: zones, objects: objects} = gs) do
+    fixed_objects =
+      Enum.reduce(zones, objects, fn
+        {zone_key, oids}, acc when is_tuple(zone_key) and is_list(oids) ->
+          Enum.reduce(oids, acc, fn oid, oacc ->
+            case Map.fetch(oacc, oid) do
+              {:ok, %{zone: z} = obj} when z != zone_key ->
+                Map.put(oacc, oid, %{obj | zone: zone_key})
+
+              _ ->
+                oacc
+            end
+          end)
+
+        _, acc ->
+          acc
+      end)
+
+    %{gs | objects: fixed_objects}
+  end
 
   defp build_engine_action(_gs, :priority, action), do: action
 
