@@ -32,6 +32,7 @@ defmodule PremeMl.MixProject do
   defp deps do
     [
       agents_dependency(),
+      {:preme_native, path: "native"},
       {:nx, ">= 0.9.0"},
       {:exla, ">= 0.9.0"},
       {:axon, ">= 0.7.0"},

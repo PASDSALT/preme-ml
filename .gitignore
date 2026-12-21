@@ -4,3 +4,5 @@
 /tmp/
 *.ez
 erl_crash.dump
+/native/_build/
+/native/deps/

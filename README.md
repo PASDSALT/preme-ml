@@ -4,6 +4,15 @@
 
 > **Note:** PREME ML is a training, inference, benchmarking, and playtesting library—it does not include pre-trained model weights, recorded replay datasets, card databases, or a web UI. The test suite runs offline using synthetic data and PREME Agents' built-in demo decks; training supervised models requires recorded `.json.gz` replays from PREME Agents, and benchmarking or playtesting with real cards requires a locally prepared PREME checkout and deck files.
 
+## Start here for engine-native agents
+
+[Native policies](native/README.md) run directly on PREME's player
+projection and typed actions. The standalone package supports structured
+training records, an example CPU learner and self-play without the
+decision client or language embeddings. Run the example from
+`native/` with `mix deps.get` and `mix run examples/play.exs`.
+The existing models below retain their original interfaces.
+
 ## Why this exists
 
 In [PREME Agents](https://github.com/PASDSALT/preme-agents), there is a wide gap between the two built-in kinds of players:
@@ -20,7 +29,7 @@ PREME ML investigates five direct questions:
 
 ## How it works — the 7-rung ladder, Pure RL & DeckLab
 
-Each bot learns the same three kinds of Magic choices: estimating *who is winning* from the current board (a value model), ranking *which legal move to take* (a policy model), and answering *yes-or-no questions* such as mulligans, optional triggers, and extra costs. Every rung plugs into PREME Agents through its `:local` scorer callback:
+Each bot learns the same three kinds of Magic choices: estimating *who is winning* from the current board (a value model), ranking *which legal move to take* (a policy model), and answering *yes-or-no questions* such as mulligans, optional triggers, and extra costs. The original seven rungs plug into PREME Agents through its `:local` scorer callback:
 
 1. **Rung 1 — Classical linear models ([`PremeMl.ScholarBot`](lib/preme_ml/scholar_bot.ex)).** Built with Scholar and Nx on top of hand-crafted board and move numbers (no card names). Fits in **3.7 KB**, runs in **<1 ms**, and beats the built-in heuristic bot (`53.5%`).
 2. **Rung 2 — Small neural networks ([`PremeMl.AxonBot`](lib/preme_ml/axon_bot.ex)).** Built with Axon and Polaris. Residual value network + masked mean/max Set-Context move ranker. Fits in **767 KB**, runs in **~1 ms/decision**, and climbs to **`58.6%`** against the heuristic.
