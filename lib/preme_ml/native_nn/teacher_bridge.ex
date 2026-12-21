@@ -49,11 +49,15 @@ defmodule PremeMl.NativeNN.TeacherBridge do
       or `:all`)
     * `:max_concurrency` — parallel replay workers (default `6`)
     * `:max_replays` — optional cap (default `:all`)
+    * `:include_substituted?` — include decisions flagged `substituted?: true` or
+      with non-nil `recovery` metadata (default `false`, excluding substituted
+      decisions from imitation labels by default)
   """
   def extract_replays(paths, {matches, setup}, opts \\ []) when is_list(paths) do
     teachers = Keyword.get(opts, :teachers, :all)
     concurrency = Keyword.get(opts, :max_concurrency, 6)
     max_replays = Keyword.get(opts, :max_replays, :all)
+    include_substituted? = Keyword.get(opts, :include_substituted?, false)
 
     selected_paths =
       paths
@@ -64,7 +68,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
       selected_paths
       |> Task.async_stream(
         fn path ->
-          extract_one(path, matches, setup, teachers)
+          extract_one(path, matches, setup, teachers, include_substituted?)
         end,
         max_concurrency: concurrency,
         timeout: 180_000,
@@ -280,7 +284,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
   # --- Single Replay Recovery ---
 
-  defp extract_one(path, matches, setup, teachers) do
+  defp extract_one(path, matches, setup, teachers, include_substituted?) do
     case Replay.load(path) do
       {:ok, r} ->
         winner = get_in(r, [:result, :winner_player_id])
@@ -298,7 +302,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
           case matched do
             {_mid, d1, d2} ->
-              replay_game(path, r, d1, d2, setup, winner, teachers)
+              replay_game(path, r, d1, d2, setup, winner, teachers, include_substituted?)
 
             _ ->
               {:ok, split_for_path(path), :unknown_matchup, [], []}
@@ -310,7 +314,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
     end
   end
 
-  defp replay_game(path, r, d1, d2, setup, winner, teachers) do
+  defp replay_game(path, r, d1, d2, setup, winner, teachers, include_substituted?) do
     ds =
       for b <- r.beats, d = b.decision, d.prompt_requests != [] do
         d
@@ -378,7 +382,11 @@ defmodule PremeMl.NativeNN.TeacherBridge do
                 throw(:other)
             end
 
-          if teacher_allowed?(d.backend, teachers) and chosen_key_or_bool != nil do
+          substituted? =
+            Map.get(d, :substituted?, false) == true or not is_nil(Map.get(d, :recovery))
+
+          if teacher_allowed?(d.backend, teachers) and chosen_key_or_bool != nil and
+               (include_substituted? or not substituted?) do
             vt = if req.proj.viewer_id == winner, do: 1.0, else: 0.0
             new_rows = convert_decision(req, d, chosen_key_or_bool, store, vt)
 

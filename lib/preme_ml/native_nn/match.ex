@@ -14,6 +14,7 @@ defmodule PremeMl.NativeNN.Match do
   alias PremeMl.Native
   alias PremeMl.Native.{Ranker, Sickness, State, World}
   alias PremeMl.NativeNN.{Runtime, Search}
+  alias PremeMl.RunLedger
 
   @doc """
   Builds a Value-Bootstrapped Search seat descriptor backed by compiled `rt`.
@@ -51,21 +52,32 @@ defmodule PremeMl.NativeNN.Match do
     max_turns = Keyword.get(opts, :max_turns, 60)
     max_steps = Keyword.get(opts, :max_steps, 2000)
     game_timeout = Keyword.get(opts, :game_timeout_ms, 600_000)
+    ledger_dir = Keyword.get(opts, :ledger_dir)
+    resume? = Keyword.get(opts, :resume?, false)
 
     jobs =
       for {{id, ds}, m_idx} <- Enum.with_index(matchups),
           p_idx <- 1..pairs_per_matchup,
           side <- [:a, :b] do
         seed = base_seed + m_idx * 1000 + p_idx
-        {id, ds, seed, side}
+        gid = "#{id}-p#{p_idx}-#{side}"
+
+        %{
+          game_id: gid,
+          matchup_id: id,
+          decks: ds,
+          seed: seed,
+          side: side,
+          meta: %{matchup_id: id, pair_idx: p_idx, seed: seed, side: side}
+        }
       end
 
     game_opts = [max_turns: max_turns, max_steps: max_steps, check_invariants?: false]
 
-    results =
-      jobs
-      |> Task.async_stream(
-        fn {id, ds, seed, side} ->
+    ledger_out =
+      RunLedger.run_pool(
+        jobs,
+        fn %{matchup_id: id, decks: ds, seed: seed, side: side}, _attempt_id ->
           seats =
             if side == :a,
               do: %{a: seat_a, b: seat_b},
@@ -80,14 +92,40 @@ defmodule PremeMl.NativeNN.Match do
               _ -> 0.5
             end
 
-          {id, seed, side, pts, g.status, g.turns}
+          {:ok, %{id: id, seed: seed, side: side, pts: pts, status: g.status, turns: g.turns}}
+        end,
+        ledger_dir: ledger_dir,
+        resume?: resume?,
+        serialize_result: & &1,
+        deserialize_result: fn m ->
+          %{
+            id: m["id"],
+            seed: m["seed"],
+            side: String.to_atom(m["side"]),
+            pts: m["pts"] * 1.0,
+            status: String.to_atom(m["status"]),
+            turns: m["turns"]
+          }
         end,
         max_concurrency: concurrency,
-        timeout: game_timeout
+        timeout_ms: game_timeout,
+        run_meta: %{
+          pairs_per_matchup: pairs_per_matchup,
+          base_seed: base_seed,
+          max_turns: max_turns,
+          max_steps: max_steps,
+          git_rev: RunLedger.git_revision()
+        }
       )
-      |> Enum.map(fn {:ok, x} -> x end)
 
-    summarize_arena(results)
+    tuples =
+      Enum.map(ledger_out.results, fn r ->
+        {r.id, r.seed, r.side, r.pts, r.status, r.turns}
+      end)
+
+    summarize_arena(tuples)
+    |> Map.put(:failures, ledger_out.failures)
+    |> Map.put(:ledger, ledger_out.summary)
   end
 
   @doc "Exact two-sided binomial sign test p-value for `ahead` vs `behind` decisive pairs."

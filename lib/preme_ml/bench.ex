@@ -7,6 +7,7 @@ defmodule PremeMl.Bench do
   """
 
   alias PremeAgents.Replay
+  alias PremeMl.RunLedger
 
   defp default_preme_root do
     System.get_env("PREME_ROOT") || Path.expand("../preme", File.cwd!())
@@ -111,6 +112,10 @@ defmodule PremeMl.Bench do
     seed_base = Keyword.get(opts, :seed_base, 1_600_000)
     max_conc = Keyword.get(opts, :max_concurrency, 8)
     record_dir = Keyword.get(opts, :record_dir)
+
+    ledger_dir =
+      Keyword.get(opts, :ledger_dir, if(record_dir, do: Path.join(record_dir, "ledger")))
+
     resume? = Keyword.get(opts, :resume?, false)
     max_turns = Keyword.get(opts, :max_turns, 60)
     game_timeout_ms = Keyword.get(opts, :game_timeout_ms, 240_000)
@@ -126,48 +131,91 @@ defmodule PremeMl.Bench do
         for pair_idx <- 1..pairs, seat_swap <- [false, true] do
           seed = seed_base + m_idx * 1000 + pair_idx
           g_num = (pair_idx - 1) * 2 + if(seat_swap, do: 2, else: 1)
+          gid = "#{m_id}-g#{String.pad_leading(Integer.to_string(g_num), 2, "0")}"
 
           %{
+            game_id: gid,
             matchup_id: m_id,
             deck1: deck1,
             deck2: deck2,
             pair_idx: pair_idx,
             game_num: g_num,
             seed: seed,
-            swap?: seat_swap
+            swap?: seat_swap,
+            meta: %{
+              matchup_id: m_id,
+              pair_idx: pair_idx,
+              game_num: g_num,
+              seed: seed,
+              swap: seat_swap
+            }
           }
         end
       end)
 
     t0 = System.monotonic_time(:millisecond)
+    done_counter = :counters.new(1, [:atomics])
+    total_jobs = length(jobs)
 
-    results =
-      jobs
-      |> Task.async_stream(
-        fn job -> run_one(job, setup, prof_a, prof_b, record_dir, resume?, max_turns) end,
+    existing_ok_fn =
+      if record_dir do
+        fn job ->
+          path = Path.join([record_dir, "replays", "#{job.game_id}.json.gz"])
+
+          with true <- File.exists?(path),
+               {:ok, cached} <- Replay.load(path) do
+            {s1, s2} = if job.swap?, do: {prof_b, prof_a}, else: {prof_a, prof_b}
+            {:ok, build_result_row(job, s1, s2, cached.result, 0)}
+          else
+            _ -> :miss
+          end
+        end
+      else
+        nil
+      end
+
+    ledger_out =
+      RunLedger.run_pool(
+        jobs,
+        fn job, _attempt_id ->
+          run_one(job, setup, prof_a, prof_b, record_dir, resume?, max_turns)
+        end,
+        ledger_dir: ledger_dir,
+        resume?: resume?,
+        existing_ok_fn: existing_ok_fn,
+        serialize_result: & &1,
+        deserialize_result: &decode_cached_result/1,
         max_concurrency: max_conc,
-        ordered: false,
-        timeout: game_timeout_ms,
-        on_timeout: :kill_task
+        timeout_ms: game_timeout_ms,
+        run_meta: %{
+          name_a: prof_a.name,
+          name_b: prof_b.name,
+          model_a: prof_a.model,
+          model_b: prof_b.model,
+          pairs_per_matchup: pairs,
+          seed_base: seed_base,
+          max_turns: max_turns,
+          git_rev: RunLedger.git_revision()
+        },
+        on_event: fn ev ->
+          :counters.add(done_counter, 1, 1)
+          n = :counters.get(done_counter, 1)
+
+          case ev.status do
+            :ok ->
+              if rem(n, 11) == 0 do
+                IO.puts("    [#{prof_a.name} vs #{prof_b.name}] #{n}/#{total_jobs} games done...")
+              end
+
+            status ->
+              IO.puts(
+                "    [WARN] #{ev.game_id} (attempt #{ev.attempt_id}) #{status}: #{ev.reason}"
+              )
+          end
+        end
       )
-      |> Enum.with_index(1)
-      |> Enum.flat_map(fn
-        {{:ok, {:ok, res}}, i} ->
-          if rem(i, 11) == 0,
-            do:
-              IO.puts("    [#{prof_a.name} vs #{prof_b.name}] #{i}/#{length(jobs)} games done...")
 
-          [res]
-
-        {{:ok, {:error, gid, reason}}, i} ->
-          IO.puts("    [WARN] game #{i} (#{gid}) rescued error: #{reason}")
-          []
-
-        {{:exit, reason}, i} ->
-          IO.puts("    [WARN] game #{i} exited/timed out: #{inspect(reason)}")
-          []
-      end)
-
+    results = ledger_out.results
     elapsed_ms = System.monotonic_time(:millisecond) - t0
 
     if record_dir do
@@ -180,11 +228,40 @@ defmodule PremeMl.Bench do
     end
 
     summarize(results, prof_a.name, prof_b.name, elapsed_ms)
+    |> Map.put(:failures, ledger_out.failures)
+    |> Map.put(:ledger, ledger_out.summary)
+  end
+
+  defp decode_cached_result(map) when is_map(map) do
+    %{
+      id: map["id"],
+      matchup_id: map["matchup_id"],
+      pair_idx: map["pair_idx"],
+      game_num: map["game_num"],
+      seed: map["seed"],
+      swap: map["swap"],
+      winner_side: map["winner_side"],
+      winner_player_id: map["winner_player_id"],
+      turns: map["turns"],
+      decisions: map["decisions"],
+      ended_reason: map["ended_reason"],
+      elapsed_ms: map["elapsed_ms"] || 0,
+      s1_name: map["s1_name"],
+      s2_name: map["s2_name"],
+      s1_calls: map["s1_calls"] || 0,
+      s2_calls: map["s2_calls"] || 0,
+      s1_latency_ms: map["s1_latency_ms"] || 0,
+      s2_latency_ms: map["s2_latency_ms"] || 0,
+      s1_tokens: map["s1_tokens"] || 0,
+      s2_tokens: map["s2_tokens"] || 0,
+      s1_fallbacks: map["s1_fallbacks"] || 0,
+      s2_fallbacks: map["s2_fallbacks"] || 0
+    }
   end
 
   defp run_one(job, setup, prof_a, prof_b, record_dir, resume?, max_turns) do
     {s1, s2} = if job.swap?, do: {prof_b, prof_a}, else: {prof_a, prof_b}
-    gid = "#{job.matchup_id}-g#{String.pad_leading(Integer.to_string(job.game_num), 2, "0")}"
+    gid = job.game_id
 
     play_opts =
       [
@@ -226,49 +303,52 @@ defmodule PremeMl.Bench do
         end
 
       dt = System.monotonic_time(:millisecond) - t0
-      w_pid = res.winner_player_id
-
-      winner_side =
-        case {w_pid, job.swap?} do
-          {"seat1", false} -> "A"
-          {"seat2", true} -> "A"
-          {"seat1", true} -> "B"
-          {"seat2", false} -> "B"
-          _ -> "D"
-        end
-
-      s1_stats = Map.get(res.seat_stats, "seat1", %{})
-      s2_stats = Map.get(res.seat_stats, "seat2", %{})
-
-      {:ok,
-       %{
-         id: gid,
-         matchup_id: job.matchup_id,
-         pair_idx: job.pair_idx,
-         game_num: job.game_num,
-         seed: job.seed,
-         swap: job.swap?,
-         winner_side: winner_side,
-         winner_player_id: w_pid,
-         turns: res.turn_count,
-         decisions: res.decision_count,
-         ended_reason: res.ended_reason,
-         elapsed_ms: dt,
-         s1_name: s1.name,
-         s2_name: s2.name,
-         s1_calls: Map.get(s1_stats, :api_calls, 0),
-         s2_calls: Map.get(s2_stats, :api_calls, 0),
-         s1_latency_ms: Map.get(s1_stats, :total_latency_ms, 0),
-         s2_latency_ms: Map.get(s2_stats, :total_latency_ms, 0),
-         s1_tokens: Map.get(s1_stats, :input_tokens, 0),
-         s2_tokens: Map.get(s2_stats, :input_tokens, 0),
-         s1_fallbacks: Map.get(s1_stats, :fallbacks, 0),
-         s2_fallbacks: Map.get(s2_stats, :fallbacks, 0)
-       }}
+      {:ok, build_result_row(job, s1, s2, res, dt)}
     rescue
       e ->
-        {:error, gid, Exception.message(e)}
+        {:error, Exception.message(e)}
     end
+  end
+
+  defp build_result_row(job, s1, s2, res, dt) do
+    w_pid = res.winner_player_id
+
+    winner_side =
+      case {w_pid, job.swap?} do
+        {"seat1", false} -> "A"
+        {"seat2", true} -> "A"
+        {"seat1", true} -> "B"
+        {"seat2", false} -> "B"
+        _ -> "D"
+      end
+
+    s1_stats = Map.get(res.seat_stats, "seat1", %{})
+    s2_stats = Map.get(res.seat_stats, "seat2", %{})
+
+    %{
+      id: job.game_id,
+      matchup_id: job.matchup_id,
+      pair_idx: job.pair_idx,
+      game_num: job.game_num,
+      seed: job.seed,
+      swap: job.swap?,
+      winner_side: winner_side,
+      winner_player_id: w_pid,
+      turns: res.turn_count,
+      decisions: res.decision_count,
+      ended_reason: res.ended_reason,
+      elapsed_ms: dt,
+      s1_name: s1.name,
+      s2_name: s2.name,
+      s1_calls: Map.get(s1_stats, :api_calls, 0),
+      s2_calls: Map.get(s2_stats, :api_calls, 0),
+      s1_latency_ms: Map.get(s1_stats, :total_latency_ms, 0),
+      s2_latency_ms: Map.get(s2_stats, :total_latency_ms, 0),
+      s1_tokens: Map.get(s1_stats, :input_tokens, 0),
+      s2_tokens: Map.get(s2_stats, :input_tokens, 0),
+      s1_fallbacks: Map.get(s1_stats, :fallbacks, 0),
+      s2_fallbacks: Map.get(s2_stats, :fallbacks, 0)
+    }
   end
 
   defp summarize(results, name_a, name_b, elapsed_ms) do

@@ -244,6 +244,199 @@ defmodule PremeMl.NativeNN.Trainer do
   end
 
   @doc """
+  Initializes a fresh standalone Value-only `NativeNN` bundle
+  (`%{version: 2, kind: :native_value_transformer, cfg, params, value_temp, metrics}`)
+  using `Model.build_value_model/1` for decoupled, high-volume Value training.
+  """
+  def init_value_bundle(opts \\ []) do
+    cfg = Model.config(opts)
+    compiler = Keyword.get(opts, :compiler, EXLA)
+    seed = Keyword.get(opts, :seed, 42)
+    model = Model.build_value_model(preset: cfg)
+    {init_fn, _predict_fn} = Axon.build(model, compiler: compiler)
+
+    dummy_inputs = dummy_value_batch(1, 32)
+    _ = :rand.seed(:exsss, {seed, seed + 1, seed + 2})
+    params = init_fn.(dummy_inputs, Axon.ModelState.empty())
+
+    %{
+      version: 2,
+      kind: :native_value_transformer,
+      cfg: cfg,
+      params: to_binary_backend(params),
+      value_temp: 1.0,
+      metrics: %{}
+    }
+  end
+
+  @doc """
+  Trains (or fine-tunes if `:init_bundle` is given) a dedicated Value-only
+  `NativeNN` bundle on `train_rows` and validates on `val_rows`.
+
+  Each row may be EITHER:
+    * `%{state: state, value_target: z}` (with optional `:kind`, `:value_weight`, `:step_subcount`)
+    * OR a standard policy row `%{request: %{state: state, kind: kind}, value_target: z, ...}`
+
+  Selects the best epoch strictly by exact weighted Value LogLoss on `val_rows`
+  and applies weighted post-hoc `value_temp` calibration—eliminating shared-trunk
+  Policy-vs-Value overfitting and compiling only 3 XLA shapes (`N in [32, 64, 128]`).
+  """
+  def train_value(train_rows, val_rows \\ [], opts \\ [])
+      when is_list(train_rows) and train_rows != [] do
+    compiler = Keyword.get(opts, :compiler, EXLA)
+    epochs = Keyword.get(opts, :epochs, 8)
+    batch_size = Keyword.get(opts, :batch_size, 128)
+    lr = Keyword.get(opts, :lr, 1.0e-3)
+    weight_decay = Keyword.get(opts, :weight_decay, 1.0e-3)
+    label_smoothing = Keyword.get(opts, :label_smoothing, 0.04)
+    seed = Keyword.get(opts, :seed, 211)
+    log_fn = Keyword.get(opts, :log_fn, fn _ -> :ok end)
+
+    bundle0 = Keyword.get_lazy(opts, :init_bundle, fn -> init_value_bundle(opts) end)
+    cfg = bundle0.cfg
+
+    train_encoded = encode_value_only_rows(train_rows)
+    val_encoded = encode_value_only_rows(val_rows)
+
+    if train_encoded == [] do
+      raise ArgumentError, "Trainer.train_value/3 received zero valid value rows"
+    end
+
+    train_buckets = Enum.group_by(train_encoded, & &1.enc.n_bucket)
+
+    total_steps =
+      max(
+        1,
+        epochs *
+          Enum.sum_by(train_buckets, fn {_nb, list} ->
+            max(1, div(length(list) + batch_size - 1, batch_size))
+          end)
+      )
+
+    schedule = Polaris.Schedules.cosine_decay(lr, decay_steps: total_steps, alpha: 0.1)
+
+    optimizer =
+      Polaris.Updates.compose(
+        Polaris.Updates.clip_by_global_norm(max_norm: 1.0),
+        Polaris.Optimizers.adamw(learning_rate: schedule, decay: weight_decay)
+      )
+
+    {opt_init, opt_update} = optimizer
+    val_model = Model.build_value_model(preset: cfg)
+    {_val_init, val_predict} = Axon.build(val_model, compiler: compiler)
+
+    params0 = bundle0.params
+    opt_state0 = opt_init.(params0)
+
+    step_fn =
+      Nx.Defn.jit(
+        fn params, opt_state, inputs, targets ->
+          value_train_step(
+            val_predict,
+            opt_update,
+            params,
+            opt_state,
+            inputs,
+            targets,
+            label_smoothing
+          )
+        end,
+        compiler: compiler
+      )
+
+    rng0 = :rand.seed_s(:exsss, seed)
+
+    {final_params, _final_os, best_params, best_score, history, _rng} =
+      Enum.reduce(
+        1..epochs,
+        {params0, opt_state0, to_binary_backend(params0), 1.0e9, [], rng0},
+        fn ep, {params, opt_state, best_p, best_s, hist, rng} ->
+          {batches, rng} = make_value_epoch_batches(train_buckets, batch_size, rng)
+
+          {params, next_os, loss_sum, n_steps} =
+            batches
+            |> Enum.with_index(1)
+            |> Enum.reduce({params, opt_state, 0.0, 0}, fn {{inputs, targets}, step_i},
+                                                           {p, os, ls, cnt} ->
+              {next_p, next_os, loss_t} = step_fn.(p, os, inputs, targets)
+              loss_val = loss_t |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_number()
+              if rem(step_i, 20) == 0, do: :erlang.garbage_collect()
+              {next_p, next_os, ls + loss_val, cnt + 1}
+            end)
+
+          train_loss = loss_sum / max(1, n_steps)
+
+          {eval_metrics, score} =
+            if val_encoded != [] do
+              raw =
+                evaluate_value_encoded(
+                  val_predict,
+                  params,
+                  val_encoded,
+                  batch_size,
+                  Map.get(bundle0, :value_temp, 1.0)
+                )
+
+              {Map.delete(raw, :value_logloss_raw), raw[:value_logloss_raw] || train_loss}
+            else
+              {%{val_score: train_loss}, train_loss}
+            end
+
+          {next_best_p, next_best_s} =
+            if score < best_s, do: {to_binary_backend(params), score}, else: {best_p, best_s}
+
+          ep_rec = Map.merge(%{epoch: ep, train_loss: Float.round(train_loss, 5)}, eval_metrics)
+          log_fn.(ep_rec)
+          :erlang.garbage_collect()
+          {params, next_os, next_best_p, next_best_s, [ep_rec | hist], rng}
+        end
+      )
+
+    chosen_params = if val_encoded != [], do: best_params, else: to_binary_backend(final_params)
+
+    {val_temp, cal_metrics} =
+      if val_encoded != [] do
+        calibrate_value_only_encoded(val_predict, chosen_params, val_encoded, batch_size)
+      else
+        {Map.get(bundle0, :value_temp, 1.0), %{}}
+      end
+
+    bundle0
+    |> Map.put(:params, chosen_params)
+    |> Map.put(:value_temp, val_temp)
+    |> Map.put(:metrics, %{
+      best_score: Float.round(best_score * 1.0, 6),
+      epochs: epochs,
+      train_examples: length(train_encoded),
+      val_examples: length(val_encoded),
+      history: Enum.reverse(history),
+      final_val: Map.delete(cal_metrics, :value_logloss_raw)
+    })
+  end
+
+  @doc """
+  Evaluates a Value-only OR joint `NativeNN` bundle on `val_rows` using
+  `Model.build_value_model/1`, returning weighted LogLoss, accuracy, Brier score,
+  and per-turn-bucket (`:early`, `:mid`, `:late`) breakdown.
+  """
+  def evaluate_value(bundle, val_rows, opts \\ []) when is_list(val_rows) do
+    compiler = Keyword.get(opts, :compiler, EXLA)
+    batch_size = Keyword.get(opts, :batch_size, 128)
+    val_model = Model.build_value_model(preset: bundle.cfg)
+    {_init, val_predict} = Axon.build(val_model, compiler: compiler)
+    val_encoded = encode_value_only_rows(val_rows)
+
+    evaluate_value_encoded(
+      val_predict,
+      bundle.params,
+      val_encoded,
+      batch_size,
+      Map.get(bundle, :value_temp, 1.0)
+    )
+    |> Map.delete(:value_logloss_raw)
+  end
+
+  @doc """
   Evaluates a trained `bundle` on a list of validation rows, returning overall
   Policy top-1 accuracy, Policy NLL, per-prompt-kind Policy metrics, and Value
   accuracy & LogLoss.
@@ -277,6 +470,32 @@ defmodule PremeMl.NativeNN.Trainer do
   end
 
   # --- Private Defn Loss & Step ---
+
+  defnp value_train_step(
+          val_predict,
+          opt_update,
+          params,
+          opt_state,
+          inputs,
+          targets,
+          label_smoothing
+        ) do
+    {loss, grads} =
+      value_and_grad(params, fn p ->
+        v_logit = val_predict.(p, inputs)
+        val_y = targets["val_y"]
+        val_w = targets["val_w"]
+        y_smooth = val_y * (1.0 - label_smoothing) + 0.5 * label_smoothing
+        abs_v = Nx.abs(v_logit)
+        bce = Nx.max(v_logit, 0.0) - v_logit * y_smooth + Nx.log(1.0 + Nx.exp(-abs_v))
+        denom = Nx.max(Nx.sum(val_w), 1.0e-6)
+        Nx.sum(bce * val_w) / denom
+      end)
+
+    {updates, next_opt_state} = opt_update.(grads, opt_state, params)
+    next_params = Polaris.Updates.apply_updates(params, updates)
+    {next_params, next_opt_state, loss}
+  end
 
   defnp train_step(
           pv_predict,
@@ -582,6 +801,198 @@ defmodule PremeMl.NativeNN.Trainer do
       value_logloss_raw: v_ll_raw,
       value_acc: if(v_acc_val != nil, do: Float.round(v_acc_val, 4), else: nil),
       by_kind: by_kind
+    }
+  end
+
+  defp encode_value_only_rows(rows) when is_list(rows) do
+    rows
+    |> Enum.flat_map(fn row ->
+      {state, kind} =
+        cond do
+          is_map(row[:state]) ->
+            {row.state, Map.get(row, :kind, :priority)}
+
+          is_map(row[:request]) and is_map(row.request[:state]) ->
+            {row.request.state, Map.get(row.request, :kind, :priority)}
+
+          true ->
+            {nil, nil}
+        end
+
+      vt = row[:value_target]
+      subcount = max(1, row[:step_subcount] || 1)
+      base_w = Map.get(row, :value_weight, 1.0)
+      val_w = base_w / subcount
+
+      if is_map(state) and is_number(vt) and val_w > 0.0 do
+        enc = Tensorizer.encode_state(state, kind: kind)
+        [%{enc: enc, val_y: vt * 1.0, val_w: val_w, turn: state[:turn] || 1}]
+      else
+        []
+      end
+    end)
+  end
+
+  defp make_value_epoch_batches(buckets, batch_size, rng) do
+    {all_batches, rng} =
+      Enum.reduce(Enum.sort(buckets), {[], rng}, fn {_nb, list}, {acc, r} ->
+        {shuffled, r} = shuffle(list, r)
+
+        chunks =
+          shuffled
+          |> Enum.chunk_every(batch_size)
+          |> Enum.map(&pack_value_batch(&1, batch_size))
+
+        {chunks ++ acc, r}
+      end)
+
+    shuffle(all_batches, rng)
+  end
+
+  defp pack_value_batch(chunk, batch_size) do
+    real_b = length(chunk)
+    pad_b = max(real_b, batch_size)
+    pad_n = pad_b - real_b
+
+    inputs = Tensorizer.batch_value_examples(Enum.map(chunk, & &1.enc), pad_to: pad_b)
+    val_y = Enum.map(chunk, & &1.val_y) ++ List.duplicate(0.5, pad_n)
+    val_w = Enum.map(chunk, & &1.val_w) ++ List.duplicate(0.0, pad_n)
+
+    targets = %{
+      "val_y" => pack_f32_flat(val_y, {pad_b}),
+      "val_w" => pack_f32_flat(val_w, {pad_b})
+    }
+
+    {inputs, targets}
+  end
+
+  defp evaluate_value_encoded(_val_predict, _params, [], _batch_size, _vt), do: %{}
+
+  defp evaluate_value_encoded(val_predict, params, val_encoded, batch_size, val_temp) do
+    rows = collect_value_eval_rows(val_predict, params, val_encoded, batch_size)
+    summarize_value_eval_rows(rows, val_temp)
+  end
+
+  defp calibrate_value_only_encoded(val_predict, params, val_encoded, batch_size) do
+    rows = collect_value_eval_rows(val_predict, params, val_encoded, batch_size)
+    candidates = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0]
+
+    best_t =
+      Enum.min_by(candidates, fn t ->
+        Enum.sum_by(rows, fn r ->
+          p = sigmoid(r.v_logit / t)
+          y = r.val_y
+
+          r.val_w *
+            -(y * :math.log(max(1.0e-15, p)) + (1.0 - y) * :math.log(max(1.0e-15, 1.0 - p)))
+        end)
+      end)
+
+    {best_t, summarize_value_eval_rows(rows, best_t) |> Map.put(:value_temp, best_t)}
+  end
+
+  defp collect_value_eval_rows(val_predict, params, val_encoded, batch_size) do
+    val_encoded
+    |> Enum.group_by(& &1.enc.n_bucket)
+    |> Enum.flat_map(fn {_nb, list} ->
+      list
+      |> Enum.chunk_every(batch_size)
+      |> Enum.flat_map(fn chunk ->
+        real_b = length(chunk)
+        pad_b = max(real_b, batch_size)
+        inputs = Tensorizer.batch_value_examples(Enum.map(chunk, & &1.enc), pad_to: pad_b)
+        v_t = val_predict.(params, inputs)
+
+        v_list =
+          v_t
+          |> Nx.backend_copy(Nx.BinaryBackend)
+          |> Nx.to_flat_list()
+          |> Enum.take(real_b)
+
+        Enum.zip(chunk, v_list)
+        |> Enum.map(fn {item, v_logit} ->
+          %{v_logit: v_logit, val_y: item.val_y, val_w: item.val_w, turn: item.turn}
+        end)
+      end)
+    end)
+  end
+
+  defp summarize_value_eval_rows(rows, val_temp) do
+    scored =
+      Enum.map(rows, fn r ->
+        p = sigmoid(r.v_logit / val_temp)
+        y = r.val_y
+        ll = -(y * :math.log(max(1.0e-15, p)) + (1.0 - y) * :math.log(max(1.0e-15, 1.0 - p)))
+        brier = (p - y) * (p - y)
+        hit = if y != 0.5, do: p >= 0.5 == y > 0.5, else: nil
+
+        bucket =
+          cond do
+            r.turn <= 3 -> :early
+            r.turn <= 7 -> :mid
+            true -> :late
+          end
+
+        {ll, brier, hit, r.val_w, bucket}
+      end)
+
+    w_sum = Enum.sum_by(scored, &elem(&1, 3))
+
+    ll_raw =
+      if w_sum > 0, do: Enum.sum_by(scored, fn {ll, _, _, w, _} -> ll * w end) / w_sum, else: nil
+
+    brier =
+      if w_sum > 0, do: Enum.sum_by(scored, fn {_, b, _, w, _} -> b * w end) / w_sum, else: nil
+
+    hits = Enum.filter(scored, &(elem(&1, 2) != nil))
+    hw_sum = Enum.sum_by(hits, &elem(&1, 3))
+
+    acc =
+      if hw_sum > 0,
+        do: Enum.sum_by(hits, fn {_, _, h, w, _} -> if(h, do: w, else: 0.0) end) / hw_sum,
+        else: nil
+
+    by_turn =
+      scored
+      |> Enum.group_by(&elem(&1, 4))
+      |> Map.new(fn {bk, xs} ->
+        bw = Enum.sum_by(xs, &elem(&1, 3))
+        bll = Enum.sum_by(xs, fn {ll, _, _, w, _} -> ll * w end) / max(bw, 1.0e-9)
+        bh = Enum.filter(xs, &(elem(&1, 2) != nil))
+        bhw = Enum.sum_by(bh, &elem(&1, 3))
+
+        bacc =
+          if bhw > 0,
+            do: Enum.sum_by(bh, fn {_, _, h, w, _} -> if(h, do: w, else: 0.0) end) / bhw,
+            else: nil
+
+        {bk,
+         %{
+           n: length(xs),
+           logloss: Float.round(bll, 4),
+           acc: if(bacc, do: Float.round(bacc, 4), else: nil)
+         }}
+      end)
+
+    %{
+      n: length(rows),
+      value_logloss: if(ll_raw, do: Float.round(ll_raw, 4), else: nil),
+      value_logloss_raw: ll_raw,
+      value_brier: if(brier, do: Float.round(brier, 4), else: nil),
+      value_acc: if(acc, do: Float.round(acc, 4), else: nil),
+      by_turn: by_turn
+    }
+  end
+
+  defp dummy_value_batch(b, n) do
+    %{
+      "global_x" => Nx.broadcast(0.0, {b, Tensorizer.global_dim()}) |> Nx.as_type(:f32),
+      "node_x" => Nx.broadcast(0.0, {b, n, Tensorizer.node_dim()}) |> Nx.as_type(:f32),
+      "node_mask" => Nx.broadcast(1.0, {b, n}) |> Nx.as_type(:f32),
+      "active_mask" => Nx.broadcast(1.0, {b, n}) |> Nx.as_type(:f32),
+      "hand_mask" => Nx.broadcast(0.0, {b, n}) |> Nx.as_type(:f32),
+      "gy_mask" => Nx.broadcast(0.0, {b, n}) |> Nx.as_type(:f32),
+      "edge_u16" => Nx.broadcast(0, {b, n, n}) |> Nx.as_type(:u16)
     }
   end
 

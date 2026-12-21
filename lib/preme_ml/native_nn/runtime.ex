@@ -13,30 +13,58 @@ defmodule PremeMl.NativeNN.Runtime do
   """
 
   alias PremeMl.Native
-  alias PremeMl.NativeNN.{Model, Tensorizer}
+  alias PremeMl.NativeNN.{BatchServer, Model, Tensorizer}
 
   @batch_buckets [1, 8, 32]
 
-  defstruct [:bundle, :pv_predict, :val_predict, :cfg]
+  defstruct [:bundle, :value_bundle, :pv_predict, :val_predict, :cfg, :val_cfg, :batch_server]
 
   @doc """
   Compiles a trained `bundle` (`%{params, cfg, ...}`) into a fast EXLA runtime.
+
+  Options:
+    * `:compiler` — Nx compiler (default `EXLA`)
+    * `:value_bundle` — optional dedicated Value bundle trained via
+      `Trainer.train_value/3`. When present, all Value evaluations (both
+      `predict_value/3`, `predict_values_batch/3`, and the value component of
+      `predict_policy_and_value/2`) use `value_bundle`'s own weights, architecture
+      config, and calibrated `value_temp` without touching Policy logits.
   """
   def compile(bundle, opts \\ []) do
     cfg = bundle.cfg
+    value_bundle = Keyword.get(opts, :value_bundle)
+    val_cfg = if value_bundle, do: value_bundle.cfg, else: cfg
     compiler = Keyword.get(opts, :compiler, EXLA)
+
     pv_model = Model.build_policy_value_model(preset: cfg)
-    val_model = Model.build_value_model(preset: cfg)
+    val_model = Model.build_value_model(preset: val_cfg)
 
     {_pv_init, pv_predict} = Axon.build(pv_model, compiler: compiler)
     {_val_init, val_predict} = Axon.build(val_model, compiler: compiler)
 
     %__MODULE__{
       bundle: bundle,
+      value_bundle: value_bundle,
       pv_predict: pv_predict,
       val_predict: val_predict,
-      cfg: cfg
+      cfg: cfg,
+      val_cfg: val_cfg,
+      batch_server: nil
     }
+  end
+
+  @doc false
+  def value_params(%__MODULE__{value_bundle: %{params: p}}), do: p
+  def value_params(%__MODULE__{bundle: %{params: p}}), do: p
+
+  @doc false
+  def value_temp(%__MODULE__{value_bundle: vb, bundle: b}) do
+    src = vb || b
+
+    case Map.get(src, :value_temp) do
+      t when is_number(t) and t > 0 -> t * 1.0
+      _ -> 1.0
+    end
   end
 
   @doc """
@@ -75,7 +103,7 @@ defmodule PremeMl.NativeNN.Runtime do
   length `length(req.actions)` (automatically chunking if `length(actions) > 64`).
   """
   def predict_logits(%__MODULE__{} = rt, req) do
-    {logits, _val} = predict_policy_and_value(rt, req)
+    {logits, _val} = do_predict_pv(rt, req, false)
     logits
   end
 
@@ -83,34 +111,29 @@ defmodule PremeMl.NativeNN.Runtime do
   Returns `{logits_list, win_probability_float}` for a single `Native` request.
   """
   def predict_policy_and_value(%__MODULE__{} = rt, req) do
+    do_predict_pv(rt, req, true)
+  end
+
+  defp do_predict_pv(%__MODULE__{} = rt, req, need_value?) do
     n_acts = length(req.actions)
     max_a = List.last(Tensorizer.action_buckets())
 
     cond do
       n_acts == 0 ->
-        {[], predict_value(rt, req.state, kind: req.kind)}
+        val = if need_value?, do: predict_value(rt, req.state, kind: req.kind), else: nil
+        {[], val}
 
       n_acts <= max_a ->
         enc = Tensorizer.encode_request(req)
-        inputs = Tensorizer.batch_policy_examples([enc], pad_to: 1)
-        %{policy_logits: p_t, value_logit: v_t} = rt.pv_predict.(rt.bundle.params, inputs)
-
-        logits =
-          p_t
-          |> Nx.backend_copy(Nx.BinaryBackend)
-          |> Nx.slice([0, 0], [1, n_acts])
-          |> Nx.to_flat_list()
-
-        v_logit = v_t |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_flat_list() |> hd()
-        {logits, sigmoid(v_logit / value_temp(rt))}
+        eval_single_pv_enc(rt, enc, n_acts, need_value?)
 
       true ->
         # Chunk >64 actions cleanly in slices of 64 so length(logits) == length(req.actions)
         n_bucket = Tensorizer.node_bucket(map_size(req.state.nodes) + 3)
 
-        {chunks, last_v} =
+        {chunks, first_v} =
           0..(n_acts - 1)//max_a
-          |> Enum.map_reduce(0.5, fn offset, _v ->
+          |> Enum.map_reduce(nil, fn offset, acc_v ->
             len = min(max_a, n_acts - offset)
 
             enc =
@@ -120,21 +143,48 @@ defmodule PremeMl.NativeNN.Runtime do
                 action_slice: {offset, len}
               )
 
-            inputs = Tensorizer.batch_policy_examples([enc], pad_to: 1)
-            %{policy_logits: p_t, value_logit: v_t} = rt.pv_predict.(rt.bundle.params, inputs)
+            {chunk_logits, chunk_v} =
+              eval_single_pv_enc(rt, enc, len, need_value? and offset == 0)
 
-            chunk_logits =
-              p_t
-              |> Nx.backend_copy(Nx.BinaryBackend)
-              |> Nx.slice([0, 0], [1, len])
-              |> Nx.to_flat_list()
-
-            v_logit = v_t |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_flat_list() |> hd()
-            {chunk_logits, sigmoid(v_logit / value_temp(rt))}
+            {chunk_logits, if(is_nil(chunk_v), do: acc_v, else: chunk_v)}
           end)
 
-        {List.flatten(chunks), last_v}
+        {List.flatten(chunks), first_v}
     end
+  end
+
+  defp eval_single_pv_enc(%__MODULE__{batch_server: pid}, enc, n_acts, need_value?)
+       when is_pid(pid) do
+    BatchServer.eval_pv(pid, enc, n_acts, need_value?)
+  end
+
+  defp eval_single_pv_enc(%__MODULE__{} = rt, enc, n_acts, need_value?) do
+    inputs = Tensorizer.batch_policy_examples([enc], pad_to: 1)
+    %{policy_logits: p_t, value_logit: v_t} = rt.pv_predict.(rt.bundle.params, inputs)
+
+    logits =
+      p_t
+      |> Nx.backend_copy(Nx.BinaryBackend)
+      |> Nx.slice([0, 0], [1, n_acts])
+      |> Nx.to_flat_list()
+
+    val_p =
+      cond do
+        not need_value? ->
+          nil
+
+        rt.value_bundle != nil ->
+          val_inputs = Tensorizer.batch_value_examples([enc], pad_to: 1)
+          vt_t = rt.val_predict.(value_params(rt), val_inputs)
+          v_logit = vt_t |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_flat_list() |> hd()
+          sigmoid(v_logit / value_temp(rt))
+
+        true ->
+          v_logit = v_t |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_flat_list() |> hd()
+          sigmoid(v_logit / value_temp(rt))
+      end
+
+    {logits, val_p}
   end
 
   @doc """
@@ -151,6 +201,12 @@ defmodule PremeMl.NativeNN.Runtime do
   """
   def predict_values_batch(rt, states, opts \\ [])
   def predict_values_batch(%__MODULE__{} = _rt, [], _opts), do: []
+
+  def predict_values_batch(%__MODULE__{batch_server: pid}, states, opts)
+      when is_pid(pid) and is_list(states) do
+    encs = Enum.map(states, &Tensorizer.encode_state(&1, opts))
+    BatchServer.eval_values(pid, encs)
+  end
 
   def predict_values_batch(%__MODULE__{} = rt, states, opts) when is_list(states) do
     indexed =
@@ -171,6 +227,8 @@ defmodule PremeMl.NativeNN.Runtime do
 
   defp eval_value_group(rt, group) do
     max_b = List.last(@batch_buckets)
+    params = value_params(rt)
+    vt = value_temp(rt)
 
     group
     |> Enum.chunk_every(max_b)
@@ -179,9 +237,7 @@ defmodule PremeMl.NativeNN.Runtime do
       pad_b = Enum.find(@batch_buckets, max_b, &(&1 >= real_b))
       encs = Enum.map(chunk, &elem(&1, 1))
       inputs = Tensorizer.batch_value_examples(encs, pad_to: pad_b)
-      v_t = rt.val_predict.(rt.bundle.params, inputs)
-
-      vt = value_temp(rt)
+      v_t = rt.val_predict.(params, inputs)
 
       vals =
         v_t
@@ -192,13 +248,6 @@ defmodule PremeMl.NativeNN.Runtime do
 
       Enum.zip(Enum.map(chunk, &elem(&1, 0)), vals)
     end)
-  end
-
-  defp value_temp(%__MODULE__{bundle: b}) do
-    case Map.get(b, :value_temp) do
-      t when is_number(t) and t > 0 -> t * 1.0
-      _ -> 1.0
-    end
   end
 
   defp sigmoid(x) when is_number(x) do

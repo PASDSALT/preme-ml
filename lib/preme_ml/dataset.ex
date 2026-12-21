@@ -31,6 +31,7 @@ defmodule PremeMl.Dataset do
     entity_version = Keyword.get(opts, :entity_version, :v1)
     entities_only? = Keyword.get(opts, :entities_only?, false)
     teacher_only? = Keyword.get(opts, :teacher_only?, true)
+    include_substituted? = Keyword.get(opts, :include_substituted?, false)
     policy_backends = Keyword.get(opts, :policy_backends)
     val_mod = Keyword.get(opts, :val_mod, 10)
 
@@ -56,6 +57,7 @@ defmodule PremeMl.Dataset do
           entity_version,
           entities_only?,
           teacher_only?,
+          include_substituted?,
           policy_backends,
           val_mod
         ),
@@ -125,6 +127,7 @@ defmodule PremeMl.Dataset do
          entity_version,
          entities_only?,
          teacher_only?,
+         include_substituted?,
          policy_backends,
          val_mod
        ) do
@@ -154,6 +157,7 @@ defmodule PremeMl.Dataset do
                     entity_version,
                     entities_only?,
                     teacher_only?,
+                    include_substituted?,
                     policy_backends,
                     {vs, ps, ns, ts, evs, eps}
                   )
@@ -203,17 +207,25 @@ defmodule PremeMl.Dataset do
          entity_version,
          entities_only?,
          teacher_only?,
+         include_substituted?,
          policy_backends,
          {vs, ps, ns, ts, evs, eps}
        ) do
     dec = Map.get(beat, :decision)
     proj = decision_projection(pre_proj, dec)
 
+    substituted? =
+      Map.get(dec || %{}, :substituted?, false) == true or
+        not is_nil(Map.get(dec || %{}, :recovery))
+
     cond do
       not is_map(dec) or not is_map(proj) ->
         {vs, ps, ns, ts, evs, eps}
 
       Map.get(dec, :fallback?, false) == true ->
+        {vs, ps, ns, ts, evs, eps}
+
+      not include_substituted? and substituted? ->
         {vs, ps, ns, ts, evs, eps}
 
       teacher_only? and Map.get(dec, :backend) == :heuristic ->

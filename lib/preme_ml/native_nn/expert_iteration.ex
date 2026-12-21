@@ -20,8 +20,11 @@ defmodule PremeMl.NativeNN.ExpertIteration do
        the previous generation and `Heuristic` on disjoint mirror-paired seeds.
   """
 
+  alias Preme.{CardStore, Engine, Events, Projection}
   alias PremeMl.Native
-  alias PremeMl.NativeNN.{Match, Runtime, Search, Trainer}
+  alias PremeMl.Native.{Playout, Sickness, State}
+  alias PremeMl.NativeNN.{BatchServer, Match, Runtime, Search, Trainer}
+  alias PremeMl.RunLedger
 
   @doc """
   Runs `generations` rounds of League Self-Play + Value-Bootstrapped Expert Iteration.
@@ -70,6 +73,9 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     weight_decay = Keyword.get(opts, :weight_decay, 5.0e-4)
     value_loss_coef = Keyword.get(opts, :value_loss_coef, 0.25)
     entropy_coef = Keyword.get(opts, :entropy_coef, 0.01)
+    value_bundle = Keyword.get(opts, :value_bundle)
+    batch_inference? = Keyword.get(opts, :batch_inference?, concurrency > 1)
+    ledger_dir = Keyword.get(opts, :ledger_dir)
 
     init_state = %{
       current: bundle0,
@@ -81,28 +87,56 @@ defmodule PremeMl.NativeNN.ExpertIteration do
 
     final =
       Enum.reduce(1..generations, init_state, fn gen, st ->
-        rt_cur = Runtime.compile(st.current, compiler: compiler)
-        # Reuse rt_cur as hd(league_rts) instead of compiling st.current twice!
-        past_rts = Enum.map(tl(st.league), &Runtime.compile(&1, compiler: compiler))
-        league_rts = [rt_cur | past_rts]
+        raw_cur = Runtime.compile(st.current, compiler: compiler, value_bundle: value_bundle)
 
-        # 1. Generate league self-play recordings + value-bootstrapped search labels
-        {gen_rows, gen_extra_v, sp_stats} =
-          generate_generation_data(
-            store,
-            matchups,
-            rt_cur,
-            league_rts,
-            gen: gen,
-            games_per_matchup: games_per_m,
-            base_seed: train_seed_base + gen * 100_000,
-            search_positions: search_pos,
-            search_worlds: search_worlds,
-            search_horizon: search_horizon,
-            awr_beta: awr_beta,
-            explore_eps: explore_eps,
-            max_concurrency: concurrency
+        raw_past =
+          Enum.map(
+            tl(st.league),
+            &Runtime.compile(&1, compiler: compiler, value_bundle: value_bundle)
           )
+
+        {rt_cur, past_rts} =
+          if batch_inference? do
+            {:ok, b_cur} = BatchServer.start_runtime(raw_cur, max_batch: 32, max_wait_ms: 2)
+
+            b_past =
+              Enum.map(raw_past, fn r ->
+                {:ok, br} = BatchServer.start_runtime(r, max_batch: 32, max_wait_ms: 2)
+                br
+              end)
+
+            {b_cur, b_past}
+          else
+            {raw_cur, raw_past}
+          end
+
+        league_rts = [rt_cur | past_rts]
+        gen_ledger = if ledger_dir, do: Path.join(ledger_dir, "gen_#{gen}"), else: nil
+
+        {gen_rows, gen_extra_v, sp_stats} =
+          try do
+            # 1. Generate league self-play recordings + value-bootstrapped search labels
+            generate_generation_data(
+              store,
+              matchups,
+              rt_cur,
+              league_rts,
+              gen: gen,
+              games_per_matchup: games_per_m,
+              base_seed: train_seed_base + gen * 100_000,
+              search_positions: search_pos,
+              search_worlds: search_worlds,
+              search_horizon: search_horizon,
+              awr_beta: awr_beta,
+              explore_eps: explore_eps,
+              max_concurrency: concurrency,
+              ledger_dir: gen_ledger
+            )
+          after
+            if batch_inference? do
+              Enum.each(past_rts, &BatchServer.stop_runtime/1)
+            end
+          end
 
         # 2. Update rolling replay buffer
         next_buf_rows = Enum.take([gen_rows | st.buffer_rows], max_buf)
@@ -131,41 +165,59 @@ defmodule PremeMl.NativeNN.ExpertIteration do
 
         # 4. Disjoint evaluation gate vs previous gen & Heuristic
         eval_report =
-          if eval_pairs > 0 do
-            rt_next = Runtime.compile(next_bundle, compiler: compiler)
-            seed_g = eval_seed_base + gen * 50_000
+          try do
+            if eval_pairs > 0 do
+              raw_next =
+                Runtime.compile(next_bundle, compiler: compiler, value_bundle: value_bundle)
 
-            vs_prev =
-              Match.mirror_arena(
-                store,
-                matchups,
-                Runtime.seat(rt_next),
-                Runtime.seat(rt_cur),
-                pairs: eval_pairs,
-                base_seed: seed_g,
-                max_concurrency: concurrency
-              )
+              rt_next =
+                if batch_inference? do
+                  {:ok, br} = BatchServer.start_runtime(raw_next, max_batch: 32, max_wait_ms: 2)
+                  br
+                else
+                  raw_next
+                end
 
-            vs_heur =
-              Match.mirror_arena(
-                store,
-                matchups,
-                Runtime.seat(rt_next),
-                Native.seat(:teacher),
-                pairs: eval_pairs,
-                base_seed: seed_g + 25_000,
-                max_concurrency: concurrency
-              )
+              try do
+                seed_g = eval_seed_base + gen * 50_000
 
-            %{
-              vs_prev_pct: vs_prev.score_pct,
-              vs_prev_wld: {vs_prev.wins, vs_prev.losses, vs_prev.draws},
-              vs_prev_p: vs_prev.exact_p,
-              vs_heur_pct: vs_heur.score_pct,
-              vs_heur_wld: {vs_heur.wins, vs_heur.losses, vs_heur.draws}
-            }
-          else
-            %{}
+                vs_prev =
+                  Match.mirror_arena(
+                    store,
+                    matchups,
+                    Runtime.seat(rt_next),
+                    Runtime.seat(rt_cur),
+                    pairs: eval_pairs,
+                    base_seed: seed_g,
+                    max_concurrency: concurrency
+                  )
+
+                vs_heur =
+                  Match.mirror_arena(
+                    store,
+                    matchups,
+                    Runtime.seat(rt_next),
+                    Native.seat(:teacher),
+                    pairs: eval_pairs,
+                    base_seed: seed_g + 25_000,
+                    max_concurrency: concurrency
+                  )
+
+                %{
+                  vs_prev_pct: vs_prev.score_pct,
+                  vs_prev_wld: {vs_prev.wins, vs_prev.losses, vs_prev.draws},
+                  vs_prev_p: vs_prev.exact_p,
+                  vs_heur_pct: vs_heur.score_pct,
+                  vs_heur_wld: {vs_heur.wins, vs_heur.losses, vs_heur.draws}
+                }
+              after
+                if batch_inference?, do: BatchServer.stop_runtime(rt_next)
+              end
+            else
+              %{}
+            end
+          after
+            if batch_inference?, do: BatchServer.stop_runtime(rt_cur)
           end
 
         report = %{
@@ -191,6 +243,233 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     %{bundle: final.current, league: final.league, reports: final.reports}
   end
 
+  @doc """
+  Collects high-volume `$0` self-play Value training rows (`%{state, kind, value_target, value_weight}`)
+  across `matchups` using `BatchServer` + `RunLedger` + `Native.record(..., on_cancel: :drop_cancelled)`.
+
+  Includes BOTH acting-player states AND true replayed opponent-perspective states
+  (with real public `Sickness` and filtered events—zero fabricated opponent hands!)
+  so standalone Value models trained via `Trainer.train_value/3` stay calibrated on
+  both acting and non-acting Search leaf perspectives.
+  """
+  def collect_value_games(store, matchups, %Runtime{} = rt, opts \\ [])
+      when is_list(matchups) and matchups != [] do
+    games_per_m = Keyword.get(opts, :games_per_matchup, 6)
+    base_seed = Keyword.get(opts, :base_seed, 75_000_000)
+    explore_eps = Keyword.get(opts, :explore_eps, 0.25)
+    explore_max_turn = Keyword.get(opts, :explore_max_turn, 10)
+    opp_samples_per_game = Keyword.get(opts, :opp_samples_per_game, 8)
+    concurrency = Keyword.get(opts, :max_concurrency, 16)
+    timeout_ms = Keyword.get(opts, :game_timeout_ms, 180_000)
+    ledger_dir = Keyword.get(opts, :ledger_dir)
+    min_turn = Keyword.get(opts, :min_turn, 1)
+
+    jobs =
+      for {{id, ds}, m_idx} <- Enum.with_index(matchups),
+          g_idx <- 1..games_per_m do
+        seed = base_seed + m_idx * 1000 + g_idx
+
+        %{
+          game_id: "#{id}-val-g#{g_idx}",
+          matchup_id: id,
+          decks: ds,
+          seed: seed,
+          meta: %{matchup_id: id, g_idx: g_idx, seed: seed}
+        }
+      end
+
+    ledger_out =
+      RunLedger.run_pool(
+        jobs,
+        fn %{decks: ds, seed: seed}, _attempt_id ->
+          sc_a =
+            Runtime.scorer(rt,
+              dirichlet_eps: explore_eps,
+              explore_max_turn: explore_max_turn,
+              rng_key: seed
+            )
+
+          sc_b =
+            Runtime.scorer(rt,
+              dirichlet_eps: explore_eps,
+              explore_max_turn: explore_max_turn,
+              rng_key: seed + 1
+            )
+
+          case Native.record(store, ds, %{a: sc_a, b: sc_b},
+                 seed: seed,
+                 max_turns: 60,
+                 max_steps: 1500,
+                 check_invariants?: false,
+                 on_cancel: :drop_cancelled
+               ) do
+            {:ok, %{game: %{outcome: {:win, _}}} = rec} ->
+              acting_rows =
+                for r <- rec.rows, (r.request.state[:turn] || 0) >= min_turn do
+                  %{
+                    state: r.request.state,
+                    kind: r.request.kind,
+                    value_target: r.value_target,
+                    value_weight: 1.0 / max(1, r[:step_subcount] || 1),
+                    step_subcount: 1
+                  }
+                end
+
+              opp_rows =
+                if opp_samples_per_game > 0 do
+                  sample_true_opp_value_rows(
+                    store,
+                    ds,
+                    rec,
+                    opp_samples_per_game,
+                    seed + 55_555,
+                    min_turn
+                  )
+                else
+                  []
+                end
+
+              {:ok, acting_rows ++ opp_rows}
+
+            {:ok, _draw_rec} ->
+              {:ok, []}
+
+            {:error, info} ->
+              {:error, info[:reason] || :record_failed}
+          end
+        end,
+        ledger_dir: ledger_dir,
+        max_concurrency: concurrency,
+        timeout_ms: timeout_ms,
+        run_meta: %{
+          kind: "collect_value_games",
+          games_per_matchup: games_per_m,
+          base_seed: base_seed,
+          explore_eps: explore_eps
+        }
+      )
+
+    rows = List.flatten(ledger_out.results)
+    %{rows: rows, failures: ledger_out.failures, summary: ledger_out.summary}
+  end
+
+  defp sample_true_opp_value_rows(
+         store,
+         decks,
+         %{game: game, rows: rows, steps: steps},
+         cap,
+         seed,
+         min_turn
+       ) do
+    order = Enum.sort(Map.keys(decks))
+
+    selected_steps =
+      Enum.zip(steps, rows)
+      |> Enum.filter(fn {_step, r} -> (r.request.state[:turn] || 0) >= min_turn end)
+      |> Enum.uniq_by(&elem(&1, 0))
+      |> Enum.sort_by(fn {step, _} -> :erlang.phash2({seed, step}) end)
+      |> Enum.take(cap)
+      |> Map.new(fn {step, r} -> {step, r.request.state.viewer} end)
+
+    if map_size(selected_steps) == 0 do
+      []
+    else
+      spec = %{
+        turn_order: order,
+        decks: decks,
+        seed: game.seed,
+        player_names: Map.new(order, &{&1, String.upcase(Atom.to_string(&1))}),
+        predefined_tokens: CardStore.predefined_tokens(store)
+      }
+
+      initial =
+        case Engine.new_game(spec) do
+          {:awaiting_input, _, _, state, _} -> state
+          {:ok, state, _} -> state
+        end
+
+      init_sick = Map.new(order, &{&1, Sickness.new()})
+      init_evs = Map.new(order, &{&1, []})
+
+      {_gs, _sm, _em, acc_rev} =
+        game.action_log
+        |> Enum.with_index()
+        |> Enum.reduce_while({initial, init_sick, init_evs, []}, fn {{pid, action}, i},
+                                                                    {gs, sm, em, acc} ->
+          acc2 =
+            case selected_steps[i] do
+              nil ->
+                acc
+
+              acting_p ->
+                [opp] = order -- [acting_p]
+                raw_v = Projection.for_player(gs, opp)
+                recent = em[opp] || []
+                {enriched, _} = Sickness.update(sm[opp], raw_v, recent)
+                st = State.build(enriched, recent, store)
+                vt = if game.outcome == {:win, opp}, do: 1.0, else: 0.0
+
+                [
+                  %{
+                    state: st,
+                    kind: :priority,
+                    value_target: vt,
+                    value_weight: 1.0,
+                    step_subcount: 1
+                  }
+                  | acc
+                ]
+            end
+
+          case Playout.replay_step(gs, pid, action, store) do
+            {:ok, next, evs} ->
+              {sm2, em2} = advance_opp_tracking(gs, next, evs, order, sm, em)
+              {:cont, {next, sm2, em2, acc2}}
+
+            {:error, _} ->
+              {:halt, {gs, sm, em, acc2}}
+          end
+        end)
+
+      Enum.reverse(acc_rev)
+    end
+  end
+
+  defp advance_opp_tracking(_gs, _next, [], _order, sm, em), do: {sm, em}
+
+  defp advance_opp_tracking(gs, next, evs, order, sm, em) do
+    filter = Projection.event_filter(evs, gs, next)
+
+    {em2, new_by_p} =
+      Enum.reduce(order, {em, %{}}, fn p, {m, np} ->
+        fevs = filter.(p)
+        {Map.put(m, p, Enum.take((m[p] || []) ++ fevs, -12)), Map.put(np, p, fevs)}
+      end)
+
+    changed? =
+      next.turn_number != gs.turn_number or
+        Enum.any?(evs, fn
+          %Events.TurnStarted{} -> true
+          %Events.MoveZone{to: :battlefield} -> true
+          %Events.MoveZone{from: :battlefield} -> true
+          %Events.ControlChanged{} -> true
+          %Events.CreateToken{} -> true
+          _ -> false
+        end)
+
+    sm2 =
+      if changed? do
+        Map.new(order, fn p ->
+          {_, tr} = Sickness.update(sm[p], Projection.for_player(next, p), new_by_p[p])
+          {p, tr}
+        end)
+      else
+        sm
+      end
+
+    {sm2, em2}
+  end
+
   defp generate_generation_data(store, matchups, rt_cur, league_rts, opts) do
     gen = Keyword.fetch!(opts, :gen)
     games_per_m = Keyword.fetch!(opts, :games_per_matchup)
@@ -201,6 +480,7 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     awr_beta = Keyword.fetch!(opts, :awr_beta)
     explore_eps = Keyword.fetch!(opts, :explore_eps)
     concurrency = Keyword.fetch!(opts, :max_concurrency)
+    ledger_dir = Keyword.get(opts, :ledger_dir)
 
     jobs =
       for {{id, ds}, m_idx} <- Enum.with_index(matchups),
@@ -208,65 +488,76 @@ defmodule PremeMl.NativeNN.ExpertIteration do
         seed = base_seed + m_idx * 1000 + g_idx
         opp_kind = choose_league_opponent(gen, m_idx, g_idx, length(league_rts))
         cur_seat = if rem(gen + m_idx + g_idx, 2) == 0, do: :a, else: :b
-        {id, ds, seed, opp_kind, cur_seat}
+
+        %{
+          game_id: "gen#{gen}-#{id}-g#{g_idx}",
+          matchup_id: id,
+          decks: ds,
+          seed: seed,
+          opp_kind: opp_kind,
+          cur_seat: cur_seat,
+          meta: %{
+            gen: gen,
+            matchup_id: id,
+            g_idx: g_idx,
+            seed: seed,
+            opp_kind: inspect(opp_kind),
+            cur_seat: cur_seat
+          }
+        }
       end
 
-    per_game =
-      jobs
-      |> Task.async_stream(
-        fn {_id, ds, seed, opp_kind, cur_seat} ->
-          run_self_play_game(
-            store,
-            ds,
-            seed,
-            opp_kind,
-            cur_seat,
-            rt_cur,
-            league_rts,
-            search_pos,
-            search_worlds,
-            search_horizon,
-            awr_beta,
-            explore_eps
-          )
+    ledger_out =
+      RunLedger.run_pool(
+        jobs,
+        fn %{decks: ds, seed: seed, opp_kind: opp_kind, cur_seat: cur_seat}, _attempt_id ->
+          case run_self_play_game(
+                 store,
+                 ds,
+                 seed,
+                 opp_kind,
+                 cur_seat,
+                 rt_cur,
+                 league_rts,
+                 search_pos,
+                 search_worlds,
+                 search_horizon,
+                 awr_beta,
+                 explore_eps
+               ) do
+            {:ok, rows, extra_v, stats} -> {:ok, {rows, extra_v, stats}}
+            :skip -> {:error, :record_skipped}
+          end
         end,
+        ledger_dir: ledger_dir,
         max_concurrency: concurrency,
-        timeout: 240_000,
-        on_timeout: :kill_task
+        timeout_ms: 240_000,
+        run_meta: %{gen: gen, games_per_matchup: games_per_m, base_seed: base_seed}
       )
-      |> Enum.reduce(
-        %{
-          rows: [],
-          extra_v: [],
-          games_ok: 0,
-          games_incomplete: 0,
-          games_total: length(jobs),
-          relabeled: 0,
-          changed_top: 0
-        },
-        fn
-          {:ok, {:ok, rows, extra_v, stats}}, acc ->
-            %{
-              acc
-              | rows: rows ++ acc.rows,
-                extra_v: extra_v ++ acc.extra_v,
-                games_ok: acc.games_ok + 1,
-                relabeled: acc.relabeled + stats.relabeled,
-                changed_top: acc.changed_top + stats.changed_top
-            }
 
-          _, acc ->
-            %{acc | games_incomplete: acc.games_incomplete + 1}
+    per_game =
+      Enum.reduce(
+        ledger_out.results,
+        %{rows: [], extra_v: [], relabeled: 0, changed_top: 0},
+        fn {rows, extra_v, stats}, acc ->
+          %{
+            acc
+            | rows: rows ++ acc.rows,
+              extra_v: extra_v ++ acc.extra_v,
+              relabeled: acc.relabeled + stats.relabeled,
+              changed_top: acc.changed_top + stats.changed_top
+          }
         end
       )
 
     stats = %{
-      games_ok: per_game.games_ok,
-      games_incomplete: per_game.games_incomplete,
-      games_total: per_game.games_total,
+      games_ok: length(ledger_out.results),
+      games_incomplete: length(ledger_out.failures),
+      games_total: length(jobs),
       rows_collected: length(per_game.rows),
       search_relabeled: per_game.relabeled,
-      search_changed_top: per_game.changed_top
+      search_changed_top: per_game.changed_top,
+      failures: ledger_out.failures
     }
 
     {per_game.rows, per_game.extra_v, stats}
