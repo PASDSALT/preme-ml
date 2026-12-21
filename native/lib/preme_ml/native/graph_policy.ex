@@ -83,17 +83,28 @@ defmodule PremeMl.Native.GraphPolicy do
   defp remember(set, features),
     do: Enum.reduce(features, set, fn {k, _}, s -> MapSet.put(s, k) end)
 
-  defp gate([{verb, _} | _], role), do: {:gate, role, verb}
+  # Look up {:verb, _} explicitly rather than assuming head position,
+  # preserving the exact {:gate, role, {:verb, verb}} weight key shape.
+  defp gate(features, role) do
+    verb_key =
+      Enum.find_value(features, fn
+        {{:verb, _} = vk, _} -> vk
+        _ -> nil
+      end) || elem(hd(features), 0)
+
+    {:gate, role, verb_key}
+  end
+
   defp pool(n), do: 0.35 / :math.sqrt(max(1, n))
 
   defp forward(%{weights: w, width: width}, {nodes, ctx, actions}) do
     zero = List.duplicate(0.0, width)
     hidden = Map.new(nodes, fn {id, f} -> {id, activate(embed(f, w, zero))} end)
 
-    # Canonical reduction order avoids accumulating different roundoff
-    # across fresh BEAM instances with different map traversal orders.
+    # Canonical value-based reduction order removes object-ID dependence
+    # across fresh BEAM instances and ID permutations.
     context =
-      Enum.reduce(Enum.sort(hidden), embed(ctx, w, zero), fn {_, h}, acc ->
+      Enum.reduce(Enum.sort_by(hidden, &elem(&1, 1)), embed(ctx, w, zero), fn {_, h}, acc ->
         add(acc, h, pool(map_size(nodes)))
       end)
 

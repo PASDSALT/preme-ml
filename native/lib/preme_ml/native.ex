@@ -8,7 +8,7 @@ defmodule PremeMl.Native do
   @behaviour Preme.Playtest.Policy
   alias Preme.Playtest.{Policy, Runner}
   alias Preme.Playtest.Policy.Heuristic
-  alias PremeMl.Native.{State, Ranker, Choices}
+  alias PremeMl.Native.{State, Ranker, Choices, IR, Sickness}
 
   def seat(scorer, opts \\ []) do
     {__MODULE__,
@@ -16,7 +16,11 @@ defmodule PremeMl.Native do
        scorer: scorer,
        on_decision: opts[:on_decision],
        on_delegate: opts[:on_delegate],
-       on_submit: opts[:on_submit]
+       on_submit: opts[:on_submit],
+       on_submit_meta: opts[:on_submit_meta],
+       combat_planner: opts[:combat_planner],
+       sickness: Sickness.new(),
+       track_sickness?: Keyword.get(opts, :track_sickness?, true)
      }}
   end
 
@@ -36,21 +40,41 @@ defmodule PremeMl.Native do
 
   @impl true
   def choose_action(view, legal, events, ctx) do
+    {view, ctx} = maybe_track_sickness(view, events, Sickness.proven_awake_from_legal(legal), ctx)
+
     # PaymentPlanner handles simple mana activations. Keep every distinct
     # spell, ability ID, special action, face and alternative cost.
     actions = Enum.reject(legal, &(&1 == :concede or match?({:activate_mana_ability, _, _}, &1)))
     teacher = fn -> elem(Heuristic.choose_action(view, legal, events, ctx), 0) end
-    {action, _} = result = decide(view, events, :priority, actions, teacher, ctx)
-    if ctx.on_submit, do: ctx.on_submit.(action)
-    result
+    {action, ctx} = decide(view, events, :priority, actions, teacher, ctx)
+    emit_submit(ctx, action, :priority, false)
+    {action, ctx}
   end
 
   @impl true
   def answer_prompt(view, prompt, events, ctx) do
-    {answer, _} = result = prompt_answer(view, prompt, events, ctx)
-    if ctx.on_submit, do: ctx.on_submit.({:respond, prompt.id, answer})
-    result
+    {view, ctx} =
+      maybe_track_sickness(view, events, Sickness.proven_awake_from_prompt(prompt), ctx)
+
+    {answer, ctx} = prompt_answer(view, prompt, events, ctx)
+    emit_submit(ctx, {:respond, prompt.id, answer}, prompt.kind, prompt[:cancellable?] == true)
+    {answer, ctx}
   end
+
+  defp emit_submit(ctx, action, kind, cancellable?) do
+    if ctx[:on_submit], do: ctx.on_submit.(action)
+
+    if ctx[:on_submit_meta],
+      do: ctx.on_submit_meta.(%{action: action, kind: kind, cancellable?: cancellable?})
+  end
+
+  defp maybe_track_sickness(view, events, proven_awake, %{track_sickness?: true} = ctx) do
+    tracker = Map.get(ctx, :sickness) || Sickness.new()
+    {enriched, next_tracker} = Sickness.update(tracker, view, events, proven_awake)
+    {enriched, Map.put(ctx, :sickness, next_tracker)}
+  end
+
+  defp maybe_track_sickness(view, _events, _proven_awake, ctx), do: {view, ctx}
 
   defp prompt_answer(view, prompt, events, ctx) do
     teacher = fn -> elem(Heuristic.answer_prompt(view, prompt, events, ctx), 0) end
@@ -68,6 +92,19 @@ defmodule PremeMl.Native do
         }
 
         {sequence(request, ids, min, max, expected, ctx), ctx}
+
+      {:scry_seq, ids, other_key} ->
+        expected = if ctx.scorer == :teacher, do: teacher.(), else: %{other_key => [], top: []}
+
+        request = %{
+          state: State.build(view, events, ctx.card_store),
+          kind: prompt.kind,
+          source: get_in(prompt, [:source, :object_id]),
+          assigned: %{other_key => [], top: []},
+          actions: []
+        }
+
+        {scry_sequence(request, ids, other_key, expected, ctx), ctx}
 
       {:combat, mode} ->
         combat(view, events, prompt, mode, teacher, ctx)
@@ -107,47 +144,194 @@ defmodule PremeMl.Native do
     end
   end
 
+  # Multi-card scry / surveil: decide top vs bottom/graveyard per card sequentially.
+  defp scry_sequence(req, ids, other_key, expected, ctx) do
+    top_set = MapSet.new(Map.get(expected, :top, []))
+
+    Enum.reduce(ids, %{other_key => [], top: []}, fn oid, acc ->
+      step_req = %{req | assigned: acc, actions: [{:top, oid}, {:bury, oid}]}
+
+      teacher_choice = fn ->
+        if MapSet.member?(top_set, oid), do: {:top, oid}, else: {:bury, oid}
+      end
+
+      case select(step_req, teacher_choice, ctx) do
+        {:top, ^oid} -> Map.update!(acc, :top, &(&1 ++ [oid]))
+        {:bury, ^oid} -> Map.update!(acc, other_key, &(&1 ++ [oid]))
+      end
+    end)
+  end
+
   # Build an assignment one participant at a time. The model can see
   # earlier assignments in the same prompt. PREME validates the joint plan.
   defp combat(view, events, prompt, mode, teacher, ctx) do
     opts = prompt.options
-    baseline = if ctx.scorer == :teacher, do: teacher.(), else: %{}
     state = State.build(view, events, ctx.card_store)
 
-    plan =
-      Enum.reduce(opts.candidates, %{}, fn id, plan ->
-        choices =
-          case mode do
-            :attack ->
-              targets = Policy.attack_targets(opts, id)
-              if id in Map.get(opts, :required_attackers, []), do: targets, else: [nil | targets]
+    if is_function(ctx[:combat_planner], 5) and ctx.scorer != :teacher do
+      {ctx.combat_planner.(view, prompt, state, mode, ctx), ctx}
+    else
+      baseline = if ctx.scorer == :teacher, do: teacher.(), else: %{}
+      defender_lands = defender_battlefield_lands(state)
+      candidates = opts.candidates
 
-            :block ->
-              blocker = Map.fetch!(state.nodes, id)
+      # Buffer on_decision rows during :declare_blockers so any row invalidated
+      # by sanitize_menace is dropped rather than contradicting the committed plan.
+      {plan, buffered_rows} =
+        candidates
+        |> Enum.with_index()
+        |> Enum.reduce({%{}, []}, fn {id, idx}, {plan, rows_acc} ->
+          remaining_blockers =
+            if mode == :block,
+              do: Enum.drop(candidates, idx + 1) |> Enum.map(&Map.fetch!(state.nodes, &1)),
+              else: []
 
-              targets =
-                for aid <- opts.attackers,
-                    possible_block?(blocker, Map.fetch!(state.nodes, aid)),
-                    do: [aid]
+          choices =
+            case mode do
+              :attack ->
+                targets = Policy.attack_targets(opts, id)
 
-              [nil | targets]
+                if id in Map.get(opts, :required_attackers, []),
+                  do: targets,
+                  else: [nil | targets]
+
+              :block ->
+                blocker = Map.fetch!(state.nodes, id)
+
+                targets =
+                  for aid <- opts.attackers,
+                      attacker = Map.fetch!(state.nodes, aid),
+                      possible_block?(blocker, attacker, defender_lands),
+                      menace_feasible?(attacker, aid, plan, remaining_blockers, defender_lands),
+                      do: [aid]
+
+                [nil | targets]
+            end
+
+          request = %{
+            state: state,
+            kind: prompt.kind,
+            source: id,
+            assigned: plan,
+            actions: choices
+          }
+
+          teacher_fn = fn ->
+            ans = baseline[id]
+            if ans in choices, do: ans, else: nil
           end
 
-        request = %{state: state, kind: prompt.kind, source: id, assigned: plan, actions: choices}
+          row_ref = make_ref()
 
-        case select(request, fn -> baseline[id] end, ctx) do
-          nil -> plan
-          answer -> Map.put(plan, id, answer)
-        end
-      end)
+          step_ctx =
+            if mode == :block and is_function(ctx.on_decision, 1) do
+              %{ctx | on_decision: fn row -> Process.put(row_ref, row) end}
+            else
+              ctx
+            end
 
-    {plan, ctx}
+          chosen = select(request, teacher_fn, step_ctx)
+          captured = Process.delete(row_ref)
+          next_rows = if captured, do: [{id, captured} | rows_acc], else: rows_acc
+
+          case chosen do
+            nil -> {plan, next_rows}
+            answer -> {Map.put(plan, id, answer), next_rows}
+          end
+        end)
+
+      final_plan = if mode == :block, do: sanitize_menace(plan, state), else: plan
+
+      if mode == :block and is_function(ctx.on_decision, 1) do
+        buffered_rows
+        |> Enum.reverse()
+        |> Enum.each(fn {bid, row} ->
+          if Map.get(final_plan, bid) == row.answer do
+            ctx.on_decision.(row)
+          end
+        end)
+      end
+
+      {final_plan, ctx}
+    end
   end
 
-  # Projected candidates do not encode every pairwise rule. PREME
-  # remains the authority on the completed assignment.
-  defp possible_block?(b, a) do
-    :flying not in a.keywords or :flying in b.keywords or :reach in b.keywords
+  @doc """
+  Checks all public keyword evasion rules matching `Preme.Combat.validate_blocker_evasion`:
+  flying/reach, shadow, fear, intimidate, horsemanship, protection (projected string
+  or raw IR), and all 10 landwalk keywords against `defender_lands`.
+  """
+  def possible_block?(b, a, defender_lands \\ []) do
+    a_kws = a[:keywords] || []
+    b_kws = b[:keywords] || []
+    b_types = b[:types] || []
+    b_colors = b[:colors] || []
+    a_colors = a[:colors] || []
+
+    flying_ok? = :flying not in a_kws or :flying in b_kws or :reach in b_kws
+    shadow_ok? = :shadow in a_kws == :shadow in b_kws
+    horsemanship_ok? = :horsemanship not in a_kws or :horsemanship in b_kws
+    fear_ok? = :fear not in a_kws or :artifact in b_types or :black in b_colors
+
+    intimidate_ok? =
+      :intimidate not in a_kws or :artifact in b_types or
+        Enum.any?(a_colors, &(&1 in b_colors))
+
+    prot_ok? = not IR.protected_from_blocker?(a_kws, b)
+
+    landwalk_ok? =
+      not Enum.any?(IR.landwalk_keywords(), fn kw ->
+        kw in a_kws and Enum.any?(defender_lands, &IR.land_matches_landwalk?(&1, kw))
+      end)
+
+    flying_ok? and shadow_ok? and horsemanship_ok? and fear_ok? and intimidate_ok? and
+      prot_ok? and landwalk_ok?
+  end
+
+  @doc """
+  Removes illegal lone blocks assigned to `:menace` attackers (CR 702.110b).
+  """
+  def sanitize_menace(plan, state) when is_map(plan) do
+    counts =
+      Enum.reduce(plan, %{}, fn {_bid, aids}, acc ->
+        Enum.reduce(List.wrap(aids), acc, fn aid, m -> Map.update(m, aid, 1, &(&1 + 1)) end)
+      end)
+
+    illegal_menace =
+      for {aid, 1} <- counts,
+          node = state.nodes[aid],
+          is_map(node) and :menace in (node[:keywords] || []),
+          into: MapSet.new(),
+          do: aid
+
+    if MapSet.size(illegal_menace) == 0 do
+      plan
+    else
+      Enum.reduce(plan, %{}, fn {bid, aids}, acc ->
+        kept = Enum.reject(List.wrap(aids), &MapSet.member?(illegal_menace, &1))
+        if kept == [], do: acc, else: Map.put(acc, bid, kept)
+      end)
+    end
+  end
+
+  defp menace_feasible?(attacker, aid, plan, remaining_blockers, defender_lands) do
+    if :menace not in (attacker[:keywords] || []) do
+      true
+    else
+      already_assigned =
+        Enum.count(plan, fn {_bid, aids} -> aid in List.wrap(aids) end)
+
+      already_assigned >= 1 or
+        Enum.any?(remaining_blockers, &possible_block?(&1, attacker, defender_lands))
+    end
+  end
+
+  defp defender_battlefield_lands(state) do
+    me = state.viewer
+
+    for {_id, c} <- state.nodes,
+        c[:zone] == :battlefield and c[:controller_id] == me and :land in (c[:types] || []),
+        do: c
   end
 
   defp decide(view, events, kind, actions, teacher, ctx) do

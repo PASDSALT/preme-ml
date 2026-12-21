@@ -13,11 +13,38 @@ defmodule PremeMl.Native.Choices do
   def choices(%{kind: :choose_targets, options: o}) do
     min = o[:min_targets] || get_in(o, [:spec, :min]) || 1
     max = o[:max_targets] || get_in(o, [:spec, :max]) || min
+    constraint = get_in(o, [:spec, :constraint])
 
-    if max == 1 and min in [0, 1] do
-      if(min == 0, do: [[]], else: []) ++ Enum.map(o.legal_targets, &[&1])
-    else
-      :delegate
+    cond do
+      max == 1 and min in [0, 1] ->
+        if(min == 0, do: [[]], else: []) ++ Enum.map(o.legal_targets, &[&1])
+
+      max > 1 and max <= 4 and is_nil(constraint) ->
+        {:sequence, o.legal_targets, min, max}
+
+      true ->
+        :delegate
+    end
+  end
+
+  def choices(%{kind: :choose_modes, options: o}) do
+    legal = o[:legal_modes] || []
+    min = o[:min] || 1
+    max = o[:max] || min
+    allow_repeat? = Map.get(o, :allow_repeat?, false)
+
+    cond do
+      legal == [] ->
+        :delegate
+
+      min == 1 and max == 1 ->
+        Enum.map(legal, &[&1])
+
+      max > 1 and max <= 4 and not allow_repeat? ->
+        {:sequence, legal, min, max}
+
+      true ->
+        :delegate
     end
   end
 
@@ -33,9 +60,38 @@ defmodule PremeMl.Native.Choices do
   def choices(%{kind: :choose_x, options: %{max: max} = o}) when is_integer(max) and max <= 128,
     do: Enum.to_list(Map.get(o, :min, 0)..max//1)
 
+  def choices(%{kind: :choose_color}),
+    do: [:white, :blue, :black, :red, :green]
+
+  def choices(%{kind: :choose_hybrid, options: %{alternatives: [_ | _] = alts}}),
+    do: alts
+
+  def choices(%{kind: :choose_additional_cost, options: %{choices: [_ | _] = cs}}) do
+    if Enum.all?(cs, &(is_map(&1) and Map.has_key?(&1, :index))),
+      do: Enum.map(cs, & &1.index),
+      else: :delegate
+  end
+
+  def choices(%{kind: :choose_cast_plan, options: %{plans: [_ | _] = plans}}) do
+    if Enum.all?(plans, &(is_map(&1) and Map.has_key?(&1, :id))),
+      do: Enum.map(plans, & &1.id),
+      else: :delegate
+  end
+
+  def choices(%{kind: :choose_option, options: %{options: [_ | _] = opts}}),
+    do: opts
+
+  def choices(%{kind: :choose_pile, options: %{piles: [_ | _] = piles}}),
+    do: piles
+
   def choices(%{kind: k, options: %{cards: [c]}}) when k in [:scry, :surveil] do
     other = if k == :scry, do: :bottom, else: :graveyard
     [%{other => [], top: ids([c])}, %{other => ids([c]), top: []}]
+  end
+
+  def choices(%{kind: k, options: %{cards: [_, _ | _] = cards}}) when k in [:scry, :surveil] do
+    other = if k == :scry, do: :bottom, else: :graveyard
+    {:scry_seq, ids(cards), other}
   end
 
   def choices(%{kind: k, options: o}) when k in [:discard, :cleanup_discard, :mulligan_bottom] do

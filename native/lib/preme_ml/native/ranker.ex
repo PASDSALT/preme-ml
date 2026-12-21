@@ -4,6 +4,7 @@ defmodule PremeMl.Native.Ranker do
   regression trained on structured choices. The scorer never consumes
   a card name, numeric object ID, presentation order or rendered rule.
   """
+  alias PremeMl.Native.{IR, Roles}
   defstruct version: 1, weights: %{}
 
   def softmax(xs) do
@@ -51,7 +52,7 @@ defmodule PremeMl.Native.Ranker do
     %__MODULE__{weights: weights}
   end
 
-  def features(%{state: %{version: 1} = s} = r) do
+  def features(%{state: %{version: v} = s} = r) when v in [1, 2] do
     me = s.viewer
     mine = s.players[me]
     hand_lands = Enum.count(s.nodes, fn {_, n} -> n.zone == :hand and :land in n.types end)
@@ -67,7 +68,7 @@ defmodule PremeMl.Native.Ranker do
     ]
 
     for action <- r.actions do
-      {verb, source, target} = PremeMl.Native.Roles.resolve(r, action)
+      {verb, source, target} = Roles.resolve(r, action)
       key = {r.kind, verb}
       base = for f <- common, into: %{}, do: {{key, f}, 1.0}
 
@@ -86,14 +87,8 @@ defmodule PremeMl.Native.Ranker do
         row
 
       a ->
-        row =
-          case a[:effect] do
-            t when is_tuple(t) and tuple_size(t) > 0 and is_atom(elem(t, 0)) ->
-              Map.put(row, {:activate, elem(t, 0)}, 1.0)
-
-            _ ->
-              row
-          end
+        ir = IR.extract_ability(a)
+        row = Enum.reduce(ir.effects, row, fn eff, r -> Map.put(r, {:activate, eff}, 1.0) end)
 
         costs = for {:mana, c} <- List.wrap(a[:cost]), is_map(c), do: Preme.ManaCost.mana_value(c)
         Map.put(row, :activation_cost, Enum.sum(costs) / 6)
@@ -108,16 +103,15 @@ defmodule PremeMl.Native.Ranker do
   defp object(row, _, nil, _), do: row
 
   defp object(row, role, c, me) do
+    ir = IR.extract_card(c)
+
     tags =
       [{:mine, c[:controller_id] == me}, {:zone, c.zone}, {:tapped, c[:tapped?]}] ++
         (c[:types] || []) ++
-        Enum.filter(c[:keywords] || [], &is_atom/1) ++
-        Enum.map(c.abilities, & &1.kind) ++
-        for %{effect: e} <- c.printed,
-            is_tuple(e),
-            tuple_size(e) > 0,
-            is_atom(elem(e, 0)),
-            do: {:effect, elem(e, 0)}
+        Enum.to_list(ir.keywords) ++
+        Enum.map(c[:abilities] || [], & &1.kind) ++
+        Enum.map(ir.effects, &{:effect, &1}) ++
+        Enum.map(ir.mana_colors, &{:produces, &1})
 
     row = Enum.reduce(tags, row, fn t, r -> Map.put(r, {role, t}, 1.0) end)
 

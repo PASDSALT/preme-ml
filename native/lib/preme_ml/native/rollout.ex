@@ -4,6 +4,7 @@ defmodule PremeMl.Native.Rollout do
   verified native recording with its original decks and store. Only
   player requests and aggregate outcomes leave the simulator.
   """
+  alias PremeMl.Native
   alias PremeMl.Native.{Playout, Ranker, State, World}
   alias Preme.{Engine, Projection, CardStore}
 
@@ -12,6 +13,7 @@ defmodule PremeMl.Native.Rollout do
   each of :worlds common worlds. Returns rows in original order and
   diagnostics keyed by zero-based row index. :seed is a separate world
   sampling seed. Pass :indices to restrict sampling to selected row indices.
+  Pass :policies to override the continuation policy (default `:heuristic`).
   A tie or any incomplete branch preserves the old row.
   """
   def label(store, decks, %{game: game, rows: rows, steps: steps}, opts \\ []) do
@@ -27,6 +29,7 @@ defmodule PremeMl.Native.Rollout do
     budget = Keyword.get(opts, :max_steps, 800)
     temp = Keyword.get(opts, :temperature, 0.25)
     seed = Keyword.get(opts, :seed, 913)
+    policies = Keyword.get(opts, :policies, :heuristic)
 
     true =
       Enum.all?([worlds, positions, budget], &(is_integer(&1) and &1 > 0)) and is_number(temp) and
@@ -63,21 +66,28 @@ defmodule PremeMl.Native.Rollout do
             {row, index} ->
               req = row.request
               true = pid == req.state.viewer
-              true = projection(gs, pid, store) == %{req.state | events: []}
+              expected_state = State.strip_derived_sickness(%{req.state | events: []})
+              true = projection(gs, pid, store) == expected_state
               actions = Enum.map(req.actions, &candidate(action, req, &1))
-              ^action = Enum.fetch!(actions, row.selected)
+
+              if req.kind in [:priority, :declare_attackers, :declare_blockers] or
+                   (req.kind == :choose_targets and is_list(row.answer)) do
+                ^action = Enum.fetch!(actions, row.selected)
+              end
 
               samples =
                 for w <- 1..worlds do
                   world = World.sample(gs, pid, {seed, i, w})
-                  true = projection(world, pid, store) == %{req.state | events: []}
-                  for a <- actions, do: Playout.points(world, pid, a, store, budget)
+                  true = projection(world, pid, store) == expected_state
+
+                  for a <- actions,
+                      do: Playout.points(world, pid, a, store, budget, policies: policies)
                 end
 
               Map.put(results, index, summarize(samples, temp))
           end
 
-        {:ok, next} = Playout.step(gs, pid, action, store)
+        {:ok, next, _events} = Playout.replay_step(gs, pid, action, store)
         {next, results}
       end)
 
@@ -101,7 +111,10 @@ defmodule PremeMl.Native.Rollout do
     {labeled, results}
   end
 
-  defp projection(g, p, store), do: State.build(Projection.for_player(g, p), [], store)
+  defp projection(g, p, store) do
+    State.build(Projection.for_player(g, p), [], store)
+    |> State.strip_derived_sickness()
+  end
 
   # At most one participant per joint plan. Hold the other assignments
   # fixed and let PREME validate the resulting complete action.
@@ -111,7 +124,8 @@ defmodule PremeMl.Native.Rollout do
     |> Enum.filter(fn {{_, row}, i} ->
       (is_nil(indices) or MapSet.member?(indices, i)) and
         row.request.kind in [:priority, :choose_targets, :declare_attackers, :declare_blockers] and
-        row.request.state.turn >= 3
+        row.request.state.turn >= 3 and
+        not (row.request.kind == :choose_targets and not is_list(row.answer))
     end)
     |> Enum.sort_by(fn {_, i} -> :erlang.phash2({seed, i}) end)
     |> Enum.uniq_by(fn {{step, _}, _} -> step end)
@@ -124,6 +138,11 @@ defmodule PremeMl.Native.Rollout do
 
   defp candidate(_, %{kind: :priority}, a), do: a
   defp candidate({:respond, id, _}, %{kind: :choose_targets}, a), do: {:respond, id, a}
+
+  defp candidate({:respond, id, plan}, %{kind: :declare_blockers, source: src, state: state}, a) do
+    next_plan = if(is_nil(a), do: Map.delete(plan, src), else: Map.put(plan, src, a))
+    {:respond, id, Native.sanitize_menace(next_plan, state)}
+  end
 
   defp candidate({:respond, id, plan}, %{source: src}, a) do
     {:respond, id, if(is_nil(a), do: Map.delete(plan, src), else: Map.put(plan, src, a))}
