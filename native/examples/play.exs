@@ -40,6 +40,15 @@ model =
     [] ->
       Ranker.fit(recording.rows)
 
+    ["rollout"] ->
+      {rows, stats} = Native.Rollout.label(store, decks, recording, seed: 907)
+
+      IO.inspect(Enum.frequencies_by(Map.values(stats), & &1.status),
+        label: "rollout comparisons"
+      )
+
+      rows |> Native.GraphPolicy.fit() |> Native.GraphPolicy.scorer()
+
     ["graph"] ->
       recording.rows |> Native.GraphPolicy.fit() |> Native.GraphPolicy.scorer()
   end

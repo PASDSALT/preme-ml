@@ -151,3 +151,38 @@ the effect tree. New feature keys have zero weight at inference. Some
 distinct actions can still score identically. Evaluation should check
 sensitivity to the first-maximum tie rule and separate imitation from
 performance on fresh deals.
+
+## Training on simulated outcomes
+
+Run `mix run examples/play.exs rollout` for a small example. Given a
+fresh successful `Native.record/4` result, reuse the same store, expanded
+decks and turn order. Supply a separate seed for hidden cards.
+
+```elixir
+{rows, stats} = Native.Rollout.label(store, decks, recording, seed: 907)
+model = Native.GraphPolicy.fit(rows)
+```
+
+The recorder maps each row to a step in the engine log. Replay checks
+the player's view and the original result. By default the labeler samples
+up to six decisions from turn three onward, spreading them across priority,
+targeting, attacking and blocking. It varies one combatant per joint
+decision, keeping the other assignments fixed. Use `positions: :all`
+to cover all eligible steps or combine it with `indices: [i, j]` to
+revisit specific zero-based rows.
+
+Each alternative gets the same three sampled worlds. The sampler shuffles
+the player's library and pools the opponent's hand and library, preserving
+hand size and visible library tops. This assumes known deck composition
+and approximates hidden information using the current view. It ignores
+earlier reveals, scry decisions and evidence from opponent play. Other
+hidden zones stay fixed. Only the simulator has access to hidden cards.
+
+The heuristic plays both sides to completion. Average points (win 1,
+draw 0.5, loss 0) become softmax targets at temperature 0.25. Equal
+averages across all actions or any failed branch, including exceeding
+800 steps, preserve the original row. Configure these defaults with
+`worlds`, `temperature` and `max_steps`. Inspect `stats[i].status` for
+`:changed`, `:tie` or `:incomplete`. A changed distribution can still
+favor the original action. The returned training rows mark the first
+maximum as selected. Keep `recording.rows` for the actual game history.

@@ -230,4 +230,77 @@ defmodule PremeMl.NativeTest do
     assert {[4, 3], _} = Native.answer_prompt(view(), p, [], c)
     assert_received :order_triggers
   end
+
+  test "sampled worlds preserve visible cards, hand sizes, zones and randomize hidden cards" do
+    {store, ds} = decks()
+
+    {:awaiting_input, pid, prompt, g, _} =
+      Preme.Engine.new_game(%{turn_order: [:a, :b], decks: ds, seed: 6})
+
+    {:ok, g} = Native.Playout.step(g, pid, {:respond, prompt.id, :a}, store)
+    a = Native.World.sample(g, :a, 123)
+    b = Native.World.sample(g, :a, 456)
+    assert g.zones[{:hand, :a}] == a.zones[{:hand, :a}]
+    assert length(a.zones[{:hand, :b}]) == 7
+    assert a.zones[{:hand, :b}] != b.zones[{:hand, :b}]
+    assert a.zones[{:library, :a}] != b.zones[{:library, :a}]
+    assert Preme.Projection.for_player(g, :a) == Preme.Projection.for_player(a, :a)
+
+    for {zone, ids} <- a.zones do
+      assert length(ids) == length(g.zones[zone])
+      for id <- ids, do: assert(a.objects[id].zone == zone)
+    end
+
+    assert Enum.sort(Enum.concat(Map.values(a.zones))) ==
+             Enum.sort(Enum.concat(Map.values(g.zones)))
+
+    # Two different actual orders and opponent hands give the same
+    # sample when the same independent sampling seed is applied.
+    assert a == Native.World.sample(b, :a, 123)
+    top = hd(g.zones[{:library, :a}])
+    fixed = Native.World.sample(%{g | frozen_library_tops: %{a: top}}, :a, 456)
+    assert fixed.zones == b.zones
+    assert fixed.frozen_library_tops.a == hd(fixed.zones[{:library, :a}])
+    refute fixed.frozen_library_tops.a == top
+  end
+
+  test "paired returns use all worlds or withhold the comparison" do
+    win = {:ok, 1.0}
+    loss = {:ok, 0.0}
+    assert %{status: :tie} = Native.Rollout.summarize([[win, loss], [loss, win]], 0.25)
+
+    assert %{status: :changed, points: [1.0, 0.5], probabilities: [a, b]} =
+             Native.Rollout.summarize([[win, loss], [win, win]], 0.25)
+
+    assert_in_delta a / b, :math.exp(2.0), 1.0e-10
+
+    assert %{status: :incomplete, errors: %{rejected: 1}} =
+             Native.Rollout.summarize([[win, loss], [win, {:error, :rejected}]], 0.25)
+  end
+
+  test "verified decisions replay, share world samples, and stay aligned for graph training" do
+    {store, ds} = decks()
+    {:ok, info} = Native.record(store, ds, %{a: :teacher, b: :teacher}, seed: 44, max_turns: 60)
+    assert length(info.rows) == length(info.steps)
+    assert Enum.sort(info.steps) == info.steps
+    assert length(Enum.uniq(info.steps)) < length(info.steps)
+    {rows, stats} = Native.Rollout.label(store, ds, info, positions: 4, worlds: 2)
+    assert map_size(stats) == 4
+    assert Enum.map(rows, & &1.request) == Enum.map(info.rows, & &1.request)
+
+    for {i, s} <- stats do
+      row = Enum.at(rows, i)
+      assert s.branches == 2 * length(row.request.actions)
+      assert Enum.at(row.request.actions, row.selected) == row.answer
+      if s.status != :changed, do: assert(row == Enum.at(info.rows, i))
+    end
+
+    assert %Native.GraphPolicy{} = Native.GraphPolicy.fit(rows, epochs: 1)
+
+    {unchanged, short} =
+      Native.Rollout.label(store, ds, info, positions: 4, worlds: 2, max_steps: 1)
+
+    assert unchanged == info.rows
+    assert Enum.all?(Map.values(short), &(&1.status == :incomplete))
+  end
 end
