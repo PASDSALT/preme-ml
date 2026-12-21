@@ -757,14 +757,15 @@ defmodule PremeMl.EntityLinkBot do
       true ->
         {s_vec, rows} = Features.featurize_options(proj, viewer_id, kind, opt_texts)
 
-        {e_stats, e_texts, safe_names, zone_tags} =
-          EntityFeatures.extract_entities_v2(proj, viewer_id)
+        {e_stats, e_texts, safe_names, zone_tags, ids} =
+          EntityFeatures.indexed_entities(proj, viewer_id)
 
         sparse_links =
-          EntityFeatures.compute_option_entity_links_sparse(
+          EntityFeatures.indexed_links(
             opt_texts,
             safe_names,
             zone_tags,
+            ids,
             max_k
           )
 

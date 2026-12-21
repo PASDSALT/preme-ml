@@ -17,11 +17,21 @@ defmodule PremeMl.MixProject do
     ]
   end
 
+  defp agents_dependency do
+    case System.get_env("PREME_AGENTS_PATH") do
+      path when is_binary(path) and path != "" ->
+        {:preme_agents, path: Path.expand(path)}
+
+      _ ->
+        {:preme_agents,
+         git: "https://github.com/PASDSALT/preme-agents.git",
+         ref: "e4098fb864d70dd227c80d333556176cfbd8ad54"}
+    end
+  end
+
   defp deps do
     [
-      {:preme_agents,
-       git: "https://github.com/PASDSALT/preme-agents.git",
-       ref: "e4098fb864d70dd227c80d333556176cfbd8ad54"},
+      agents_dependency(),
       {:nx, ">= 0.9.0"},
       {:exla, ">= 0.9.0"},
       {:axon, ">= 0.7.0"},

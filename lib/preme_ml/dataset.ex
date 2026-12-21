@@ -180,6 +180,20 @@ defmodule PremeMl.Dataset do
     end
   end
 
+  @doc "Restore public annotations attached at decision time, absent in broadcast snapshots."
+  def decision_projection(%{battlefield: bf} = proj, %{summoning_sick_ids: ids})
+      when is_list(ids) do
+    sick = MapSet.new(ids)
+
+    %{
+      proj
+      | battlefield:
+          Enum.map(bf, &Map.put(&1, :summoning_sick?, MapSet.member?(sick, &1.object_id)))
+    }
+  end
+
+  def decision_projection(proj, _), do: proj
+
   defp extract_beat(
          beat,
          pre_proj,
@@ -193,7 +207,7 @@ defmodule PremeMl.Dataset do
          {vs, ps, ns, ts, evs, eps}
        ) do
     dec = Map.get(beat, :decision)
-    proj = pre_proj
+    proj = decision_projection(pre_proj, dec)
 
     cond do
       not is_map(dec) or not is_map(proj) ->
@@ -218,7 +232,7 @@ defmodule PremeMl.Dataset do
         entities =
           cond do
             not collect_entities? -> nil
-            entity_version == :v2 -> EntityFeatures.extract_entities_v2(proj, pid)
+            entity_version == :v2 -> EntityFeatures.indexed_entities(proj, pid)
             true -> EntityFeatures.extract_entities(proj, pid)
           end
 
@@ -235,7 +249,7 @@ defmodule PremeMl.Dataset do
                     | evs
                   ]
 
-                {e_stats, e_texts, _names, _ztags} ->
+                {e_stats, e_texts, _names, _ztags, _ids} ->
                   [
                     %{s_vec: s_vec, e_stats: e_stats, e_texts: e_texts, y: y_win, weight: 1.0}
                     | evs
@@ -278,15 +292,14 @@ defmodule PremeMl.Dataset do
 
   defp extract_choice_example(proj, pid, dec, won?, collect_text?, entities) do
     kind = Map.get(dec, :kind)
-    opts = Map.get(dec, :options, []) || []
     prs = Map.get(dec, :prompt_requests, []) || []
 
-    with true <- kind != :play_draw and length(opts) >= 2 and length(opts) <= 20,
+    with true <- kind != :play_draw,
          [%{questions: qs, observation: obs} | _] when is_map(qs) <- prs,
          [{_qkey, qobj}] <- Map.to_list(qs),
-         crit when is_map(crit) and map_size(crit) == length(opts) <-
+         crit when is_map(crit) and map_size(crit) in 2..16 <-
            Map.get(qobj, "criteria") || Map.get(qobj, :criteria),
-         {:ok, aligned} <- align_criteria_with_probs(crit, opts) do
+         {:ok, aligned} <- align_choice(crit, dec) do
       opt_texts = Enum.map(aligned, &elem(&1, 0))
       probs = normalize_probs(Enum.map(aligned, &elem(&1, 1)))
       {s_vec, combined_rows} = Features.featurize_options(proj, pid, kind, opt_texts)
@@ -327,9 +340,9 @@ defmodule PremeMl.Dataset do
               weight: if(won?, do: 1.25, else: 0.85)
             }
 
-          {e_stats, e_texts, safe_names, zone_tags} ->
+          {e_stats, e_texts, safe_names, zone_tags, ids} ->
             opt_links =
-              EntityFeatures.compute_option_entity_links_sparse(opt_texts, safe_names, zone_tags)
+              EntityFeatures.indexed_links(opt_texts, safe_names, zone_tags, ids, 16)
 
             %{
               kind: kind,
@@ -357,7 +370,14 @@ defmodule PremeMl.Dataset do
   defp extract_noul_example(proj, pid, dec, won?) do
     opts = Map.get(dec, :options, []) || []
     kind = Map.get(dec, :kind)
-    question = Map.get(dec, :question, "")
+
+    question =
+      with [%{questions: qs} | _] <- Map.get(dec, :prompt_requests),
+           [%{"instructions" => text}] when is_binary(text) <- Map.values(qs) do
+        text
+      else
+        _ -> Map.get(dec, :question, "")
+      end
 
     yes_opt =
       Enum.find(opts, fn o ->
@@ -377,7 +397,27 @@ defmodule PremeMl.Dataset do
     end
   end
 
-  # Align prompt criteria texts with dec.options probabilities accurately.
+  @doc """
+  Join a single choice prompt to its recorded distribution by shuffled key.
+  Malformed keyed records are skipped. Only pre-key replays use the
+  historical approximate matching of display labels.
+  """
+  def align_choice(crit, %{choice_probabilities: probs}) do
+    if is_map(probs) and map_size(probs) == map_size(crit) and
+         Enum.all?(crit, fn {k, _} -> is_number(probs[k]) and probs[k] >= 0 and probs[k] <= 1 end) and
+         Enum.sum(Map.values(probs)) > 0 do
+      {:ok, Enum.map(Enum.sort(crit), fn {k, text} -> {text, probs[k]} end)}
+    else
+      :skip
+    end
+  end
+
+  def align_choice(crit, %{options: opts}) when length(opts) == map_size(crit),
+    do: align_criteria_with_probs(crit, opts)
+
+  def align_choice(_, _), do: :skip
+
+  # Legacy traces lack keys.
   # Both lists have identical length K; we match via normalized label/card-name overlap.
   defp align_criteria_with_probs(crit, opts) do
     crit_vals =

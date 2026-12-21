@@ -175,6 +175,12 @@ defmodule PremeMl.EntityFeatures do
   @spec extract_entities_v2(map(), String.t()) ::
           {[[float()]], [String.t()], [String.t()], [atom()]}
   def extract_entities_v2(proj, viewer_id) when is_map(proj) and is_binary(viewer_id) do
+    {stats, texts, names, zones, _} = indexed_entities(proj, viewer_id)
+    {stats, texts, names, zones}
+  end
+
+  @doc "Return v2 inputs with parallel object IDs for joins only. IDs are never embedded."
+  def indexed_entities(proj, viewer_id) do
     players = Map.get(proj, :players, %{})
     me = Map.get(players, viewer_id, %{})
 
@@ -274,7 +280,48 @@ defmodule PremeMl.EntityFeatures do
       end)
 
     zone_tags = Enum.map(selected, &elem(&1, 0))
-    {stats, texts, safe_names, zone_tags}
+
+    ids =
+      Enum.map(selected, fn {zone, c} ->
+        if not hidden_morph?(zone, c, viewer_id), do: c[:object_id]
+      end)
+
+    {stats, texts, safe_names, zone_tags, ids}
+  end
+
+  @doc """
+  Bind a cast, activation or land drop to its explicit source ID when present.
+  If the source was truncated, do not substitute a same-named card.
+  Preserve distinct target links and the legacy path for unindexed options.
+  """
+  def indexed_links(texts, names, zones, ids, limit) do
+    legacy =
+      compute_option_entity_links_sparse(texts, names, zones, limit)
+      |> Enum.group_by(&elem(&1, 0))
+
+    texts
+    |> Enum.take(limit)
+    |> Enum.with_index()
+    |> Enum.flat_map(fn {t, k} ->
+      links = Map.get(legacy, k, [])
+
+      case Regex.run(~r/^(cast|activate|play land|play):? +\[#(\d+)\]/i, t) do
+        [_, verb, id] ->
+          oid = String.to_integer(id)
+          idx = Enum.find_index(ids, &(&1 == oid))
+          targets = for {_, e, m} <- links, e != idx, Bitwise.band(m, 4) > 0, do: {k, e, 5}
+
+          if idx do
+            hand = Enum.at(zones, idx) == :my_hand and String.downcase(verb) != "activate"
+            [{k, idx, if(hand, do: 11, else: 3)} | targets]
+          else
+            targets
+          end
+
+        _ ->
+          links
+      end
+    end)
   end
 
   @doc """
@@ -312,7 +359,7 @@ defmodule PremeMl.EntityFeatures do
         {prefix, suffix, explicit_target_opt?} = split_action_target(opt_down)
 
         hand_cast_opt? =
-          String.starts_with?(opt_down, "cast ") or String.starts_with?(opt_down, "play ")
+          String.starts_with?(opt_down, ["cast ", "cast:", "play ", "play:"])
 
         Enum.flat_map(ent_info, fn {e_idx, name_down, ztag} ->
           if String.contains?(opt_down, name_down) do
@@ -385,6 +432,7 @@ defmodule PremeMl.EntityFeatures do
         (Map.get(obj, :keywords, []) || [])
         |> Enum.map(&kw_name/1)
         |> Enum.uniq()
+        |> Enum.sort()
         |> Enum.join(" ")
 
       ab_text =
