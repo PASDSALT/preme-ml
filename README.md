@@ -160,6 +160,7 @@ For fast local CPU-only experimentation without downloading MiniLM, substitute `
 - [PureRl](lib/preme_ml/pure_rl.ex) — 100% zero-imitation tabula rasa League AWR + tactical pure-neural search RL trainer (zero Jev/Gemini/Heuristic data).
 - [DeckLab](lib/preme_ml/deck_lab.ex) & [`mix preme_ml.playtest`](lib/mix/tasks/preme_ml.playtest.ex) — automated `$0` paired-seed A/B card-swap evaluator, exact McNemar p-values, 17Lands OH/GIH/IWD card telemetry, and two-stage deck tuner.
 - [Bench](lib/preme_ml/bench.ex) — resumable, exception-safe mirror-paired arena runner with `.json.gz` replay recording.
+- [Learn ML with PREME ML](learn/README.md) — 10-lesson hands-on ML curriculum for expert programmers with little to no ML background (including integrated math foundations, 60 visual aids, and runnable ExUnit exercises via `mix preme_ml.learn`).
 - [Evaluation report](docs/ELIXIR_ML_RESULTS.md) — full results, ablations, pure-RL curves, OOD generalization, and `DeckLab` tuning proofs across 7,500+ games.
 
 ## Unofficial notice and dependencies
