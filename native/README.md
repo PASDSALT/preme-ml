@@ -114,3 +114,40 @@ both perspectives. Never feed them to a live player.
 regression baseline. It consumes only a subset of the graph. It is
 intended to validate the data flow. The older models still require
 their original encoders and checkpoints.
+
+## Graph neural policy
+
+Run `mix run examples/play.exs graph` to fit the graph policy and play
+one fresh deal. The linear ranker remains the default example. The two
+models use the same typed actions, trace format and native seat interface.
+
+```elixir
+alias PremeMl.Native.GraphPolicy
+
+model = GraphPolicy.fit(capture.rows, width: 16, epochs: 6, rate: 0.025, seed: 111)
+seat = Native.seat(GraphPolicy.scorer(model))
+```
+
+[Graph.encode/1](lib/preme_ml/native/graph.ex) creates a sparse feature
+list per player and card. It sends features across each visible link in
+both directions, marking each message by direction and relation. For
+example, a blocker receives the power of the attacker it blocks. Partial
+assignments from the current prompt add temporary links. The encoder
+uses the same action roles as the linear model.
+
+[GraphPolicy](lib/preme_ml/native/graph_policy.ex) applies a shared tanh
+layer to these inputs, pools node activations with inverse square root
+scaling, and adds phase, turn, event and decision context. Each candidate
+combines this context with its own features and the source and target
+activations. Learned gates depend on the action verb. A second tanh
+layer and shared linear readout produce one logit per candidate. The
+trainer minimizes cross-entropy using the saved probability vectors.
+It shuffles examples with a private seed and uses a learning rate
+proportional to the inverse square root of the epoch number.
+
+This is a one-hop CPU baseline. It encodes selected numeric attributes,
+costs, colors, keywords and top-level effect tags. It does not execute
+the effect tree. New feature keys have zero weight at inference. Some
+distinct actions can still score identically. Evaluation should check
+sensitivity to the first-maximum tie rule and separate imitation from
+performance on fresh deals.

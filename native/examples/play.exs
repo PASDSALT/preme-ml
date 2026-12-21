@@ -35,7 +35,14 @@ decks = %{a: deck, b: deck}
 {:ok, recording} =
   Native.record(store, decks, %{a: :teacher, b: :teacher}, seed: 44, max_turns: 60)
 
-model = Ranker.fit(recording.rows)
+model =
+  case System.argv() do
+    [] ->
+      Ranker.fit(recording.rows)
+
+    ["graph"] ->
+      recording.rows |> Native.GraphPolicy.fit() |> Native.GraphPolicy.scorer()
+  end
 
 game =
   Native.play(store, decks, %{a: Native.seat(model), b: Native.seat(:teacher)},

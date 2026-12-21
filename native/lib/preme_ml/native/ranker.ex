@@ -16,7 +16,7 @@ defmodule PremeMl.Native.Ranker do
   def logits(%__MODULE__{version: 1, weights: w}, req), do: scores(w, features(req))
 
   defp scores(w, rows),
-    do: for(row <- rows, do: Enum.sum_by(row, fn {k, x} -> Map.get(w, k, 0.0) * x end))
+    do: for(row <- rows, do: Enum.sum_by(Enum.sort(row), fn {k, x} -> Map.get(w, k, 0.0) * x end))
 
   def fit(traces, opts \\ []) do
     rows =
@@ -67,7 +67,7 @@ defmodule PremeMl.Native.Ranker do
     ]
 
     for action <- r.actions do
-      {verb, source, target} = roles(r, action)
+      {verb, source, target} = PremeMl.Native.Roles.resolve(r, action)
       key = {r.kind, verb}
       base = for f <- common, into: %{}, do: {{key, f}, 1.0}
 
@@ -101,34 +101,6 @@ defmodule PremeMl.Native.Ranker do
   end
 
   defp ability(row, _, _), do: row
-
-  defp roles(%{kind: :priority}, a) when is_tuple(a) do
-    variant =
-      case a do
-        {:cast_spell, _, %{using: mode}} -> mode
-        {:special_action, _, kind, _} -> kind
-        _ -> nil
-      end
-
-    {{elem(a, 0), variant}, elem(a, 1), nil}
-  end
-
-  defp roles(%{kind: :declare_blockers, source: id}, [aid]), do: {:block, id, {:object, aid}}
-  defp roles(%{kind: :choose_targets, source: id}, [t]), do: {:target, id, t}
-
-  defp roles(%{kind: k, source: id}, p) when k in [:choose_player, :choose_starting_player],
-    do: {:choose, id, {:player, p}}
-
-  defp roles(%{source: id}, {:cast, oid}), do: {:cast, id, {:object, oid}}
-
-  defp roles(%{kind: k, source: id}, oid) when is_integer(oid) and k != :choose_x,
-    do: {:select, id, {:object, oid}}
-
-  defp roles(%{source: id}, %{top: [oid]}), do: {:top, id, {:object, oid}}
-  defp roles(%{source: id}, %{top: []}), do: {:bury, id, nil}
-  defp roles(%{source: id}, nil), do: {:hold, id, nil}
-  defp roles(%{source: id}, t) when is_tuple(t), do: {:select, id, t}
-  defp roles(%{source: id}, a), do: {a, id, nil}
 
   defp target_features(row, {:object, id}, s), do: object(row, :target, s.nodes[id], s.viewer)
   defp target_features(row, {:player, id}, s), do: Map.put(row, {:player, id == s.viewer}, 1.0)
