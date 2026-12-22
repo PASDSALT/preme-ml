@@ -125,8 +125,13 @@ defmodule Mix.Tasks.PremeMl.Playtest do
         "\n=== DeckLab Playtest: #{base_deck.name} (#{pilot.name}) ===\n" <>
           "  Record: #{res.wins}-#{res.losses}-#{res.draws} (#{res.win_pct}%) | " <>
           "mull=#{res.mull_rate}% | screw=#{res.screw_rate}% | flood=#{res.flood_rate}% | " <>
-          "avg_turns=#{res.avg_turns} | #{res.elapsed_s}s | fb=#{res.fallbacks}"
+          "avg_turns=#{res.avg_turns} | #{res.elapsed_s}s | fb=#{res.fallbacks} | " <>
+          "sub=#{res.substitutions} | failed=#{res.failed_games}/#{res.scheduled_games}"
       )
+
+      for f <- res.failures do
+        Mix.shell().info("  FAILED #{f.game_id} [#{f.status}]: #{f.reason}")
+      end
 
       for {oid, m} <- Enum.sort_by(res.by_opp, &elem(&1, 0)) do
         Mix.shell().info(

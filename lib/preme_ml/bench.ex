@@ -125,34 +125,7 @@ defmodule PremeMl.Bench do
       File.mkdir_p!(Path.join(record_dir, "replays"))
     end
 
-    jobs =
-      loaded_ms
-      |> Enum.with_index()
-      |> Enum.flat_map(fn {{m_id, deck1, deck2}, m_idx} ->
-        for pair_idx <- 1..pairs, seat_swap <- [false, true] do
-          seed = seed_base + m_idx * 1000 + pair_idx
-          g_num = (pair_idx - 1) * 2 + if(seat_swap, do: 2, else: 1)
-          gid = "#{m_id}-g#{String.pad_leading(Integer.to_string(g_num), 2, "0")}"
-
-          %{
-            game_id: gid,
-            matchup_id: m_id,
-            deck1: deck1,
-            deck2: deck2,
-            pair_idx: pair_idx,
-            game_num: g_num,
-            seed: seed,
-            swap?: seat_swap,
-            meta: %{
-              matchup_id: m_id,
-              pair_idx: pair_idx,
-              game_num: g_num,
-              seed: seed,
-              swap: seat_swap
-            }
-          }
-        end
-      end)
+    jobs = build_jobs(loaded_ms, pairs, seed_base)
 
     t0 = System.monotonic_time(:millisecond)
     done_counter = :counters.new(1, [:atomics])
@@ -163,12 +136,21 @@ defmodule PremeMl.Bench do
         fn job ->
           path = Path.join([record_dir, "replays", "#{job.game_id}.json.gz"])
 
-          with true <- File.exists?(path),
-               {:ok, cached} <- Replay.load(path) do
-            {s1, s2} = if job.swap?, do: {prof_b, prof_a}, else: {prof_a, prof_b}
-            {:ok, build_result_row(job, s1, s2, cached.result, 0, cached.result)}
+          if File.exists?(path) do
+            case Replay.load(path) do
+              {:ok, cached} ->
+                {s1, s2} = if job.swap?, do: {prof_b, prof_a}, else: {prof_a, prof_b}
+                {:ok, build_result_row(job, s1, s2, cached.result, 0, cached.result)}
+
+              {:error, reason} ->
+                IO.puts(
+                  "    [WARN] Ignoring unreadable cached replay #{path}: #{inspect(reason)}"
+                )
+
+                :miss
+            end
           else
-            _ -> :miss
+            :miss
           end
         end
       else
@@ -228,9 +210,42 @@ defmodule PremeMl.Bench do
       File.write!(Path.join(record_dir, "results.jsonl"), jsonl <> "\n")
     end
 
-    summarize(results, prof_a.name, prof_b.name, elapsed_ms)
-    |> Map.put(:failures, ledger_out.failures)
+    summarize(results, prof_a.name, prof_b.name, elapsed_ms, total_jobs, ledger_out.failures)
     |> Map.put(:ledger, ledger_out.summary)
+  end
+
+  @doc """
+  Builds the mirror-paired job schedule for `loaded_ms` (`pairs` deals per matchup,
+  2 seat-swapped games per deal sharing `matchup_id` and `seed`).
+  """
+  def build_jobs(loaded_ms, pairs \\ 2, seed_base \\ 1_600_000) do
+    loaded_ms
+    |> Enum.with_index()
+    |> Enum.flat_map(fn {{m_id, deck1, deck2}, m_idx} ->
+      for pair_idx <- 1..pairs, seat_swap <- [false, true] do
+        seed = seed_base + m_idx * 1000 + pair_idx
+        g_num = (pair_idx - 1) * 2 + if(seat_swap, do: 2, else: 1)
+        gid = "#{m_id}-g#{String.pad_leading(Integer.to_string(g_num), 2, "0")}"
+
+        %{
+          game_id: gid,
+          matchup_id: m_id,
+          deck1: deck1,
+          deck2: deck2,
+          pair_idx: pair_idx,
+          game_num: g_num,
+          seed: seed,
+          swap?: seat_swap,
+          meta: %{
+            matchup_id: m_id,
+            pair_idx: pair_idx,
+            game_num: g_num,
+            seed: seed,
+            swap: seat_swap
+          }
+        }
+      end
+    end)
   end
 
   defp decode_cached_result(map) when is_map(map) do
@@ -285,61 +300,75 @@ defmodule PremeMl.Bench do
 
     t0 = System.monotonic_time(:millisecond)
 
-    try do
-      {res, diag_summary} =
-        cond do
-          record_dir != nil ->
-            path = Path.join([record_dir, "replays", "#{gid}.json.gz"])
+    {res, diag_summary} =
+      cond do
+        record_dir != nil ->
+          path = Path.join([record_dir, "replays", "#{gid}.json.gz"])
 
-            with true <- resume?,
-                 true <- File.exists?(path),
-                 {:ok, cached} <- Replay.load(path) do
-              {cached.result, cached.result}
+          cached_replay =
+            if resume? and File.exists?(path) do
+              case Replay.load(path) do
+                {:ok, cached} ->
+                  cached
+
+                {:error, reason} ->
+                  IO.puts(
+                    "    [WARN] Re-running #{gid}; cached replay unreadable: #{inspect(reason)}"
+                  )
+
+                  nil
+              end
             else
-              _ ->
-                {:ok, replay, diag} =
-                  PremeAgents.record_with_diagnostics(job.deck1, job.deck2, play_opts)
-
-                bundle =
-                  save_diag_reproducer(ledger_dir || Path.join(record_dir, "ledger"), job, diag)
-
-                {:ok, _bytes} = Replay.save!(replay, path)
-                PremeMl.RecordingGate.certify(path, bundle, setup[:card_store], replay)
-
-                {replay.result,
-                 %{
-                   substitutions: diag.substitutions,
-                   findings_count: length(diag.findings)
-                 }}
+              nil
             end
 
-          ledger_dir != nil ->
+          if cached_replay do
+            {cached_replay.result, cached_replay.result}
+          else
             {:ok, replay, diag} =
               PremeAgents.record_with_diagnostics(job.deck1, job.deck2, play_opts)
 
-            if diag.findings != [] or diag.status in [:crashed, :stalled] or
-                 diag.substitutions > 0 or
-                 Enum.any?(diag.attempts, &(&1.outcome != :ok)) do
-              save_diag_reproducer(ledger_dir, job, diag)
-            end
+            bundle =
+              save_diag_reproducer(ledger_dir || Path.join(record_dir, "ledger"), job, diag)
+
+            {:ok, _bytes} = Replay.save!(replay, path)
+            PremeMl.RecordingGate.certify(path, bundle, setup[:card_store], replay)
 
             {replay.result,
              %{
                substitutions: diag.substitutions,
                findings_count: length(diag.findings)
              }}
+          end
 
-          true ->
-            {:ok, r} = PremeAgents.play(job.deck1, job.deck2, play_opts)
-            {r, %{substitutions: 0, findings_count: 0}}
-        end
+        ledger_dir != nil ->
+          {:ok, replay, diag} =
+            PremeAgents.record_with_diagnostics(job.deck1, job.deck2, play_opts)
 
-      dt = System.monotonic_time(:millisecond) - t0
-      {:ok, build_result_row(job, s1, s2, res, dt, diag_summary)}
-    rescue
-      e ->
-        {:error, Exception.message(e)}
-    end
+          if diag.findings != [] or diag.status in [:crashed, :stalled] or
+               diag.substitutions > 0 or
+               Enum.any?(diag.attempts, &(&1.outcome != :ok)) do
+            save_diag_reproducer(ledger_dir, job, diag)
+          end
+
+          {replay.result,
+           %{
+             substitutions: diag.substitutions,
+             findings_count: length(diag.findings)
+           }}
+
+        true ->
+          {:ok, r} = PremeAgents.play(job.deck1, job.deck2, play_opts)
+
+          {r,
+           %{
+             substitutions: Map.get(r, :substitutions, 0),
+             findings_count: Map.get(r, :findings_count, 0)
+           }}
+      end
+
+    dt = System.monotonic_time(:millisecond) - t0
+    {:ok, build_result_row(job, s1, s2, res, dt, diag_summary)}
   end
 
   defp save_diag_reproducer(ledger_dir, job, diag) do
@@ -399,12 +428,15 @@ defmodule PremeMl.Bench do
     }
   end
 
-  defp summarize(results, name_a, name_b, elapsed_ms) do
+  defp summarize(results, name_a, name_b, elapsed_ms, total_jobs, failures) do
     wa = Enum.count(results, &(&1.winner_side == "A"))
     wb = Enum.count(results, &(&1.winner_side == "B"))
     dr = Enum.count(results, &(&1.winner_side == "D"))
     fbs = Enum.reduce(results, 0, &(&1.s1_fallbacks + &1.s2_fallbacks + &2))
+    subs = Enum.reduce(results, 0, &(&1.substitutions + &2))
+    findings = Enum.reduce(results, 0, &(&1.findings_count + &2))
     toks = Enum.reduce(results, 0, &(&1.s1_tokens + &1.s2_tokens + &2))
+    failed_n = length(failures)
 
     pairs = Enum.group_by(results, &{&1.matchup_id, &1.pair_idx})
 
@@ -444,7 +476,7 @@ defmodule PremeMl.Bench do
     pct = if wa + wb > 0, do: Float.round(100.0 * wa / (wa + wb), 1), else: 0.0
 
     IO.puts(
-      "\n=== #{name_a} vs #{name_b} (#{length(results)}g in #{Float.round(elapsed_ms / 1000.0, 1)}s) ==="
+      "\n=== #{name_a} vs #{name_b} (#{length(results)}/#{total_jobs}g in #{Float.round(elapsed_ms / 1000.0, 1)}s) ==="
     )
 
     Enum.each(by_matchup, fn {m_id, mw_a, mw_b, mdr, msa, msb} ->
@@ -456,13 +488,22 @@ defmodule PremeMl.Bench do
     end)
 
     IO.puts(
-      "  TOTAL: #{wa}-#{wb}-#{dr} (#{pct}%) | sweeps #{swp_a}-#{swp_b} | fb=#{fbs} | tokens=#{toks}"
+      "  TOTAL: #{wa}-#{wb}-#{dr} (#{pct}%) | sweeps #{swp_a}-#{swp_b} | fb=#{fbs} | sub=#{subs} | findings=#{findings} | failed=#{failed_n}/#{total_jobs} | tokens=#{toks}"
     )
+
+    if failures != [] do
+      Enum.each(failures, fn f ->
+        IO.puts("  FAILED #{f.game_id} [#{f.status}]: #{f.reason}")
+      end)
+    end
 
     %{
       name_a: name_a,
       name_b: name_b,
+      scheduled: total_jobs,
       games: length(results),
+      failed: failed_n,
+      failures: failures,
       wins_a: wa,
       wins_b: wb,
       draws: dr,
@@ -470,6 +511,8 @@ defmodule PremeMl.Bench do
       sweeps_a: swp_a,
       sweeps_b: swp_b,
       fallbacks: fbs,
+      substitutions: subs,
+      findings: findings,
       tokens: toks,
       elapsed_ms: elapsed_ms,
       by_matchup: by_matchup,

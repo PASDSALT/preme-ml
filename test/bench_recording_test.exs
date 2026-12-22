@@ -33,12 +33,23 @@ defmodule PremeMl.BenchRecordingTest do
       )
 
     assert out.failures == []
+    assert out.failed == 0
+    assert out.scheduled == 2
     assert out.games == 2
+    assert out.fallbacks == 0
+    assert out.substitutions == 0
+    assert out.findings == 0
 
     dataset = PremeMl.Dataset.extract([dir])
     assert dataset.games == out.wins_a + out.wins_b
     assert dataset.policy_train ++ dataset.policy_val != []
     assert dataset.value_train ++ dataset.value_val != []
+
+    assert dataset.stats.used_policy + dataset.stats.used_noul +
+             Enum.sum(Map.values(dataset.stats.skipped)) == dataset.stats.decisions_total
+
+    assert dataset.stats.used_value + Enum.sum(Map.values(dataset.stats.value_skipped)) ==
+             dataset.stats.decisions_total
 
     bundles = Path.wildcard(Path.join(dir, "ledger/repro/*/findings/*.etf"))
     assert length(bundles) == 2

@@ -5,11 +5,15 @@ PREME v4 attempts and an adjacent `.json.gz.verification.json` receipt. Each
 mirrored game has its own bundle directory. Keep the attempt files private.
 A completed benchmark game can be ineligible for training.
 
-`PremeMl.Dataset.extract/2` returns skipped paths and reasons in `:rejected`.
+`PremeMl.Dataset.extract/2` returns skipped paths and reasons in `:rejected`,
+and per-reason decision drop counts in `:skipped` and `:stats` (including
+multi-step `sub_decisions` counted separately under `:multi_step`).
 `PremeMl.NativeNN.TeacherBridge.extract_replays/3` checks the suite's card store
-digest and reports failures in `:status_counts`. Divergence discards the whole
-teacher game. Defaults exclude recovered decisions. Rolled-back decisions are
-always excluded. Previously exported datasets need rebuilding to get these checks.
+digest and reports failures in `:status_counts`. Any divergence or fallback
+discards the whole teacher game. Both extractors split strictly by deal
+`(matchup_id, seed)` via `PremeMl.Dataset.split_for_deal/3`. Defaults exclude
+recovered decisions. Rolled-back decisions are always excluded. Previously
+exported datasets need rebuilding to get these checks.
 
 For an existing trusted pair, run the verifier before extraction.
 
@@ -27,11 +31,9 @@ The cache assumes trusted local files. Do not load third-party ETF bundles.
 An older replay without matching v4 attempts remains usable for viewing.
 It cannot qualify for this training path by itself.
 
-Native recording replays finished games before emitting rows. Pure RL also
-rejects whole games with cancellations, substitutions or fallbacks because
-its in-memory examples do not have individual attempt IDs. Inspect
-`stats.rejected` for affected games. The checks apply when generating examples.
-They do not independently verify arbitrary arrays passed directly to a trainer.
+Native recording replays finished games before emitting rows. The checks apply
+when generating examples. They do not independently verify arbitrary arrays
+passed directly to a trainer.
 
 Version 2 receipts invalidate cached approvals from before the scripted-game
 and mana rollback checks. Re-certify trusted pairs before extraction. An

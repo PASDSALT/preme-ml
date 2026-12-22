@@ -835,8 +835,7 @@ defmodule PremeMl.NativeNN.Search do
         case world_fn.(w) do
           {:ok, %Preme.GameState{} = gs} -> [gs | acc]
           %Preme.GameState{} = gs -> [gs | acc]
-          {:error, _} -> acc
-          _ -> acc
+          {:error, _reason} -> acc
         end
     end
     |> Enum.reverse()

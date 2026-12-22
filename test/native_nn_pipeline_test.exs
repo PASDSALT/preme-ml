@@ -32,22 +32,17 @@ defmodule PremeMl.NativeNNPipelineTest do
     {store, [{"synthetic-mirror", %{a: deck, b: deck}}]}
   end
 
-  test "TeacherBridge split_for_path handles un-suffixed round-1 and r17-r18 validation dirs" do
-    assert TeacherBridge.split_for_path(
-             "data/runs/gemini-v18/1998-draw-go-vs-white-weenie/replays/g01.json.gz"
-           ) == :train
+  test "Dataset.split_for_deal keeps identical (matchup_id, seed) deals together and populates both splits" do
+    splits =
+      for seed <- 1..200 do
+        s1 = PremeMl.Dataset.split_for_deal("1998-draw-go-vs-white-weenie", seed)
+        s2 = PremeMl.Dataset.split_for_deal("1998-draw-go-vs-white-weenie", seed)
+        assert s1 == s2
+        s1
+      end
 
-    assert TeacherBridge.split_for_path(
-             "data/runs/gemini-v18/1998-draw-go-vs-white-weenie-r16/replays/g01.json.gz"
-           ) == :train
-
-    assert TeacherBridge.split_for_path(
-             "data/runs/gemini-v18/1998-draw-go-vs-white-weenie-r17/replays/g01.json.gz"
-           ) == :val
-
-    assert TeacherBridge.split_for_path(
-             "data/runs/gemini-v18/1998-draw-go-vs-white-weenie-r18/replays/g01.json.gz"
-           ) == :val
+    assert :train in splits
+    assert :val in splits
   end
 
   test "TeacherBridge decomposes joint combat distributions via exact chain-rule conditionals" do
@@ -109,6 +104,9 @@ defmodule PremeMl.NativeNNPipelineTest do
         )
 
       assert game.status == :finished
+      assert game.findings == []
+      assert game.audit_flags == []
+      assert game.prompt_retries == 0
     end
 
     # 1b. Value temperature calibration returns valid calibrated bundle
@@ -180,6 +178,8 @@ defmodule PremeMl.NativeNNPipelineTest do
     assert [report] = res.reports
     assert report.generation == 1
     assert report.self_play.games_ok >= 1
+    assert report.self_play.games_incomplete == 0
+    assert report.self_play.failures == []
     assert report.train_rows > 0
     assert Map.has_key?(report.eval, :vs_prev_pct)
     assert Map.has_key?(report.eval, :vs_heur_pct)

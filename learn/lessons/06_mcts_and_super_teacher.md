@@ -1,10 +1,12 @@
 # Lesson 06 — Rung 6: Multi-Ply MCTS, Ensembling & Super-Teacher Distillation (`MctsBot`, `SelfPlay`, `blend_scorers`)
 
-*Breaking the imitation ceiling to beat frontier cloud `Jev v18` (`55.80%` over 224 games) purely locally at `$0` inference.*
+*Breaking the imitation ceiling via multi-ply search, ensembling, and distillation.*
 
-**Code in `preme-ml`:**
-- [`lib/preme_ml/mcts_bot.ex`](../../lib/preme_ml/mcts_bot.ex) — Wave-batched multi-ply Minimax PUCT Information-Set MCTS with belief weighting and quiescence
-- [`lib/preme_ml/self_play.ex`](../../lib/preme_ml/self_play.ex) — AlphaZero-style Expert Iteration self-play loop & dataset merger
+> **Note:** `lib/preme_ml/mcts_bot.ex` and `lib/preme_ml/self_play.ex` were removed because their lookahead failed silently; their source remains in git at commit `b2c6209` (`git show b2c6209:lib/preme_ml/mcts_bot.ex`, `git show b2c6209:lib/preme_ml/self_play.ex`). `EntityBot.blend_scorers/1` remains in `lib/preme_ml/entity_bot.ex`. Past benchmark results cited in this lesson are **historical and unreliable**. The self-contained exercise for this lesson still runs via `mix preme_ml.learn --lesson 6`.
+
+**Code:**
+- `lib/preme_ml/mcts_bot.ex` *(removed; in git at `b2c6209`)* — Wave-batched multi-ply Minimax PUCT Information-Set MCTS with belief weighting and quiescence
+- `lib/preme_ml/self_play.ex` *(removed; in git at `b2c6209`)* — AlphaZero-style Expert Iteration self-play loop & dataset merger
 - [`lib/preme_ml/entity_bot.ex`](../../lib/preme_ml/entity_bot.ex) — `blend_scorers/1` cross-paradigm Product-of-Experts ensembling
 
 **Exercise:** [`learn/exercises/lesson_06.ex`](../exercises/lesson_06.ex) (`mix preme_ml.learn --lesson 6`)
@@ -32,7 +34,7 @@ At every tree node, we pick the child maximizing **PUCT** (Predictor + Upper Con
 
 $$\text{PUCT}(a) = \underbrace{V_{\text{actor}}(a)}_{\text{Exploitation}} + \underbrace{c_{\text{puct}} \cdot p_a \cdot \frac{\sqrt{N}}{1 + n_a + vl_a}}_{\text{Exploration}}$$
 
-Look at `select_puct_child/3` in [`lib/preme_ml/mcts_bot.ex`](../../lib/preme_ml/mcts_bot.ex):
+Look at `select_puct_child/3` in `lib/preme_ml/mcts_bot.ex` *(git `b2c6209`)*:
 
 ```elixir
 eff_n = ch.n + ch.vl
@@ -86,7 +88,7 @@ Wave of 2 Parallel Simulations (Before EXLA Returns):
 
 Suppose it's your turn and your opponent passed with **2 untapped Islands and cards in hand**. In real Magic, that publicly observed behavior makes it *much more likely* they're holding an instant or flash card than a random shuffle of their library predicts!
 
-Look at `world_belief_weight/3` in [`lib/preme_ml/mcts_bot.ex`](../../lib/preme_ml/mcts_bot.ex):
+Look at `world_belief_weight/3` in `lib/preme_ml/mcts_bot.ex` *(git `b2c6209`)*:
 - It checks ONLY public information (`opp_holding_open_mana?`: opponent has $\ge 2$ untapped lands and $\ge 1$ card in hand on our turn).
 - When inspecting each legally sampled determinized world, if that sample dealt an `:instant` or `:flash` card to opponent's hand, it weights that world **`1.25`** (otherwise **`0.85`**) during backpropagation! Zero hidden-info cheating, smarter counterspell awareness!
 

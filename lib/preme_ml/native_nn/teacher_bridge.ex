@@ -14,31 +14,15 @@ defmodule PremeMl.NativeNN.TeacherBridge do
     * Decomposes joint combat distributions (`:attackers`, `:blockers`) into `Native`
       sequential per-creature steps via exact chain-rule conditionals
       `P(a_i | assigned_{<i})`.
-    * Classifies `gemini-v18` round-1 un-suffixed folders + `r02..r16` as `:train`
-      and `r17..r18` as `:val` (strictly game/deal-level split, never touching
-      held-out `beat-gemini/final`).
+    * Splits strictly by deal `(matchup_id, seed)` via `PremeMl.Dataset.split_for_deal/3`,
+      so mirrored games of the same deal (even across different folders) always land
+      on the same side of `:train` vs `:val`.
   """
 
+  alias PremeMl.Dataset
   alias PremeMl.RecordingGate
   alias PremeMl.Native.State
   alias PremeMl.NativeState
-
-  @doc """
-  Classifies a `gemini-v18` replay path into `:train` (rounds 1..16, including
-  un-suffixed round-1 directories) or `:val` (rounds 17..18).
-  """
-  def split_for_path(path) when is_binary(path) do
-    dir = path |> Path.dirname() |> Path.dirname() |> Path.basename()
-
-    case Regex.run(~r/-r(\d+)$/, dir) do
-      [_, num_str] ->
-        if String.to_integer(num_str) >= 17, do: :val, else: :train
-
-      nil ->
-        # Round 1 directories have no -r01 suffix
-        :train
-    end
-  end
 
   @doc """
   Extracts native v2 training & validation rows from a list of `.json.gz` replay
@@ -52,12 +36,15 @@ defmodule PremeMl.NativeNN.TeacherBridge do
     * `:include_substituted?` — include decisions flagged `substituted?: true` or
       with non-nil `recovery` metadata (default `false`, excluding substituted
       decisions from imitation labels by default)
+    * `:val_mod` — hash modulo for validation split (default `10`, shared with `PremeMl.Dataset`)
   """
   def extract_replays(paths, {matches, setup}, opts \\ []) when is_list(paths) do
     teachers = Keyword.get(opts, :teachers, :all)
     concurrency = Keyword.get(opts, :max_concurrency, 6)
     max_replays = Keyword.get(opts, :max_replays, :all)
     include_substituted? = Keyword.get(opts, :include_substituted?, false)
+    val_mod = Keyword.get(opts, :val_mod, 10)
+    log? = Keyword.get(opts, :log?, true)
 
     digest = Preme.CardStore.snapshot_digest(setup[:card_store])
 
@@ -70,7 +57,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
       selected_paths
       |> Task.async_stream(
         fn path ->
-          extract_one(path, matches, setup, teachers, include_substituted?, digest)
+          extract_one(path, matches, setup, teachers, include_substituted?, digest, val_mod)
         end,
         max_concurrency: concurrency,
         timeout: 180_000,
@@ -98,10 +85,22 @@ defmodule PremeMl.NativeNN.TeacherBridge do
             |> Map.update!(vk, &(extra_v ++ &1))
             |> Map.update!(:status_counts, &Map.update(&1, status, 1, fn c -> c + 1 end))
 
-          _, acc ->
-            Map.update!(acc, :status_counts, &Map.update(&1, :error, 1, fn c -> c + 1 end))
+          {:exit, reason}, acc ->
+            Map.update!(
+              acc,
+              :status_counts,
+              &Map.update(&1, {:task_exit, reason}, 1, fn c -> c + 1 end)
+            )
         end
       )
+
+    if log? do
+      IO.puts(
+        "[TeacherBridge] games=#{results.games_total} complete=#{results.games_complete} | " <>
+          "train_rows=#{length(results.train_rows)} val_rows=#{length(results.val_rows)} | " <>
+          "status=#{inspect(results.status_counts)}"
+      )
+    end
 
     results
   end
@@ -286,14 +285,15 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
   # --- Single Replay Recovery ---
 
-  defp extract_one(path, matches, setup, teachers, include_substituted?, digest) do
+  defp extract_one(path, matches, setup, teachers, include_substituted?, digest, val_mod) do
     case RecordingGate.load(path, digest) do
       {:ok, r} ->
+        split = Dataset.split_for_deal(r.matchup_id, r.seed, val_mod)
         winner = get_in(r, [:result, :winner_player_id])
         outcome = get_in(r, [:result, :outcome])
 
         if outcome not in [:win, "win"] or not is_binary(winner) do
-          {:ok, split_for_path(path), :non_decisive, [], []}
+          {:ok, split, :non_decisive, [], []}
         else
           matched =
             Enum.find(matches, fn {mid, _, _} -> mid == r.matchup_id end) ||
@@ -304,28 +304,33 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
           case matched do
             {_mid, d1, d2} ->
-              replay_game(path, r, d1, d2, setup, winner, teachers, include_substituted?)
+              replay_game(split, r, d1, d2, setup, winner, teachers, include_substituted?)
 
             _ ->
-              {:ok, split_for_path(path), :unknown_matchup, [], []}
+              {:ok, split, :unknown_matchup, [], []}
           end
         end
 
       {:error, reason} ->
-        {:ok, split_for_path(path), {:verification_failed, reason}, [], []}
+        {:ok, :train, {:verification_failed, reason}, [], []}
     end
   end
 
-  defp replay_game(path, r, d1, d2, setup, winner, teachers, include_substituted?) do
+  defp replay_game(split, r, d1, d2, setup, winner, teachers, include_substituted?) do
     ds =
-      for b <- r.beats, d = b.decision, d.prompt_requests != [] do
+      for b <- r.beats, d = b.decision, is_map(d), d.prompt_requests != [] do
         d
       end
       |> Enum.flat_map(fn d ->
         if d.options == [] and is_list(d.sub_decisions) and
              length(d.sub_decisions) == length(d.prompt_requests) do
           Enum.zip_with(d.sub_decisions, d.prompt_requests, fn sub, pr ->
-            %{d | options: sub.options, prompt_requests: [pr]}
+            %{
+              d
+              | options: sub.options,
+                prompt_requests: [pr],
+                fallback?: Map.get(sub, :fallback?, false) or Map.get(d, :fallback?, false)
+            }
           end)
         else
           [d]
@@ -335,69 +340,35 @@ defmodule PremeMl.NativeNN.TeacherBridge do
     ref_ds = make_ref()
     ref_rows = make_ref()
     ref_ev = make_ref()
+    ref_mismatch = make_ref()
     Process.put(ref_ds, ds)
     Process.put(ref_rows, [])
     Process.put(ref_ev, [])
+    Process.put(ref_mismatch, nil)
     store = setup[:card_store]
 
     scorer = fn req ->
-      case Process.get(ref_ds) do
-        [] ->
-          throw(:extra)
+      case Process.get(ref_mismatch) do
+        nil ->
+          case score_replay_step(
+                 req,
+                 ref_ds,
+                 ref_rows,
+                 store,
+                 winner,
+                 teachers,
+                 include_substituted?
+               ) do
+            {:ok, answers} ->
+              {:ok, answers}
 
-        [d | rest] ->
-          Process.put(ref_ds, rest)
-          if req.proj.viewer_id != d.player_id or req.kind != d.kind, do: throw(:kind)
-          if not is_list(req.items) and d.metric != :yes_no, do: throw(:unindexed)
-          if length(d.prompt_requests) != 1, do: throw(:multi)
-          [pr] = d.prompt_requests
-
-          [{k, q}] =
-            case Map.to_list(req.questions) do
-              [_] = x -> x
-              _ -> throw(:shared)
-            end
-
-          if pr.questions != req.questions, do: throw(:questions)
-          if pr.observation != req.observation, do: throw(:observation)
-          chosen = Enum.find(d.options, & &1.chosen?) || throw(:missing)
-
-          {ans, chosen_key_or_bool} =
-            case q["type"] do
-              "choice" ->
-                matches = for {id, _, _, s} <- req.items, s == chosen.label, do: id
-                if matches == [], do: throw(:missing)
-                key = hd(matches)
-
-                {%{
-                   "probabilities" =>
-                     Map.new(q["criteria"], fn {id, _} ->
-                       {id, if(id == key, do: 1.0, else: 0.0)}
-                     end)
-                 }, if(length(matches) == 1, do: key, else: nil)}
-
-              "noul" ->
-                yes = String.starts_with?(chosen.label, ["Yes", "Top", "Pay", "Keep", "Discard"])
-                {%{"noul" => if(yes, do: 1.0, else: 0.0)}, yes}
-
-              _ ->
-                throw(:other)
-            end
-
-          substituted? =
-            Map.get(d, :substituted?, false) == true or not is_nil(Map.get(d, :recovery))
-
-          if teacher_allowed?(d.backend, teachers) and chosen_key_or_bool != nil and
-               is_nil(Map.get(d, :rolled_back_by)) and (include_substituted? or not substituted?) do
-            vt = if req.proj.viewer_id == winner, do: 1.0, else: 0.0
-            new_rows = convert_decision(req, d, chosen_key_or_bool, store, vt)
-
-            if new_rows != [] do
-              Process.put(ref_rows, new_rows ++ Process.get(ref_rows))
-            end
+            {:mismatch, reason} ->
+              Process.put(ref_mismatch, reason)
+              {:error, {:replay_mismatch, reason}}
           end
 
-          {:ok, %{k => ans}}
+        reason ->
+          {:error, {:replay_mismatch, reason}}
       end
     end
 
@@ -418,31 +389,163 @@ defmodule PremeMl.NativeNN.TeacherBridge do
         seat2_client_opts: [local_scorer: scorer]
       ] ++ setup
 
-    status =
+    {status, rows, extra_v} =
       try do
-        {:ok, out} = PremeAgents.play(d1, d2, opts)
+        st =
+          try do
+            case PremeAgents.play(d1, d2, opts) do
+              {:ok, out} ->
+                cond do
+                  mismatch = Process.get(ref_mismatch) ->
+                    mismatch
 
-        if Process.get(ref_ds) == [] and out.winner_player_id == winner,
-          do: :complete,
-          else: :partial
-      rescue
-        _ -> :exception
-      catch
-        :throw, why -> why
+                  total_fallbacks(out) > 0 ->
+                    :fallback
+
+                  Process.get(ref_ds) == [] and out.winner_player_id == winner ->
+                    :complete
+
+                  true ->
+                    :partial
+                end
+
+              {:error, reason} ->
+                Process.get(ref_mismatch) || {:play_error, reason}
+            end
+          rescue
+            e ->
+              {:exception, e.__struct__, Exception.message(e)}
+          end
+
+        {st, Enum.reverse(Process.get(ref_rows, [])), Enum.reverse(Process.get(ref_ev, []))}
+      after
+        Process.delete(ref_ds)
+        Process.delete(ref_rows)
+        Process.delete(ref_ev)
+        Process.delete(ref_mismatch)
       end
 
-    rows = Enum.reverse(Process.get(ref_rows, []))
-    extra_v = Enum.reverse(Process.get(ref_ev, []))
-    Process.delete(ref_ds)
-    Process.delete(ref_rows)
-    Process.delete(ref_ev)
-
     if status == :complete do
-      {:ok, split_for_path(path), status, rows, extra_v}
+      {:ok, split, status, rows, extra_v}
     else
-      {:ok, split_for_path(path), status, [], []}
+      {:ok, split, status, [], []}
     end
   end
+
+  defp score_replay_step(req, ref_ds, ref_rows, store, winner, teachers, include_substituted?) do
+    case Process.get(ref_ds) do
+      [] ->
+        {:mismatch, :extra}
+
+      [d | rest] ->
+        Process.put(ref_ds, rest)
+
+        with :ok <- check_not_fallback(d),
+             :ok <- check_kind(req, d),
+             :ok <- check_indexed(req, d),
+             {:ok, pr} <- check_single_prompt(d),
+             {:ok, k, q} <- check_single_question(req),
+             :ok <- check_questions_match(pr, req),
+             :ok <- check_observation_match(pr, req),
+             {:ok, chosen} <- check_chosen(d),
+             {:ok, ans, chosen_key_or_bool} <- build_replay_answer(q, req, chosen) do
+          substituted? =
+            Map.get(d, :substituted?, false) == true or not is_nil(Map.get(d, :recovery))
+
+          if teacher_allowed?(d.backend, teachers) and chosen_key_or_bool != nil and
+               is_nil(Map.get(d, :rolled_back_by)) and (include_substituted? or not substituted?) do
+            vt = if req.proj.viewer_id == winner, do: 1.0, else: 0.0
+            new_rows = convert_decision(req, d, chosen_key_or_bool, store, vt)
+
+            if new_rows != [] do
+              Process.put(ref_rows, new_rows ++ Process.get(ref_rows))
+            end
+          end
+
+          {:ok, %{k => ans}}
+        end
+    end
+  end
+
+  defp check_not_fallback(d) do
+    if Map.get(d, :fallback?, false) == true, do: {:mismatch, :fallback}, else: :ok
+  end
+
+  defp check_kind(req, d) do
+    if req.proj.viewer_id == d.player_id and req.kind == d.kind,
+      do: :ok,
+      else: {:mismatch, :kind}
+  end
+
+  defp check_indexed(req, d) do
+    if is_list(req.items) or d.metric == :yes_no, do: :ok, else: {:mismatch, :unindexed}
+  end
+
+  defp check_single_prompt(d) do
+    case d.prompt_requests do
+      [pr] -> {:ok, pr}
+      _ -> {:mismatch, :multi}
+    end
+  end
+
+  defp check_single_question(req) do
+    case Map.to_list(req.questions) do
+      [{k, q}] -> {:ok, k, q}
+      _ -> {:mismatch, :shared}
+    end
+  end
+
+  defp check_questions_match(pr, req) do
+    if pr.questions == req.questions, do: :ok, else: {:mismatch, :questions}
+  end
+
+  defp check_observation_match(pr, req) do
+    if pr.observation == req.observation, do: :ok, else: {:mismatch, :observation}
+  end
+
+  defp check_chosen(d) do
+    case Enum.find(d.options, & &1.chosen?) do
+      nil -> {:mismatch, :missing}
+      chosen -> {:ok, chosen}
+    end
+  end
+
+  defp build_replay_answer(%{"type" => "choice"} = q, %{items: items}, chosen)
+       when is_list(items) do
+    matches = for {id, _, _, s} <- items, s == chosen.label, do: id
+
+    case matches do
+      [] ->
+        {:mismatch, :missing}
+
+      [key | _] ->
+        ans = %{
+          "probabilities" =>
+            Map.new(q["criteria"], fn {id, _} ->
+              {id, if(id == key, do: 1.0, else: 0.0)}
+            end)
+        }
+
+        {:ok, ans, if(length(matches) == 1, do: key, else: nil)}
+    end
+  end
+
+  defp build_replay_answer(%{"type" => "choice"}, _req, _chosen), do: {:mismatch, :unindexed}
+
+  defp build_replay_answer(%{"type" => "noul"}, _req, chosen) do
+    yes = String.starts_with?(chosen.label, ["Yes", "Top", "Pay", "Keep", "Discard"])
+    {:ok, %{"noul" => if(yes, do: 1.0, else: 0.0)}, yes}
+  end
+
+  defp build_replay_answer(_q, _req, _chosen), do: {:mismatch, :other}
+
+  defp total_fallbacks(%{seat_stats: stats}) when is_map(stats) do
+    Enum.reduce(Map.values(stats), 0, fn seat_stat, acc ->
+      acc + Map.get(seat_stat, :fallbacks, 0)
+    end)
+  end
+
+  defp total_fallbacks(_), do: 0
 
   defp convert_decision(req, d, chosen_val, store, vt) do
     state = State.build(req.proj, [], store)

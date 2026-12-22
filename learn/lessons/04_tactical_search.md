@@ -2,8 +2,10 @@
 
 *Combining fast neural intuition ("System 1") with exact rules-engine lookahead ("System 2"), determinization, quiescence, and combat minimax.*
 
-**Code in `preme-ml`:**
-- [`lib/preme_ml/ismcts_bot.ex`](../../lib/preme_ml/ismcts_bot.ex) — Hidden-information-safe determinized lookahead, tactical stopping rules, static-padded batched value evaluation, logit fusion, and (Rung 7 upgrade) opponent combat minimax
+> **Note:** `lib/preme_ml/ismcts_bot.ex` was removed because its lookahead failed silently; the full source remains in git at commit `b2c6209` (`git show b2c6209:lib/preme_ml/ismcts_bot.ex`). Past benchmark results cited in this lesson are **historical and unreliable**. The self-contained exercise for this lesson still runs via `mix preme_ml.learn --lesson 4`.
+
+**Code in git (`b2c6209`):**
+- `lib/preme_ml/ismcts_bot.ex` *(removed; in git at `b2c6209`)* — Hidden-information-safe determinized lookahead, tactical stopping rules, static-padded batched value evaluation, logit fusion, and (Rung 7 upgrade) opponent combat minimax
 
 **Exercise:** [`learn/exercises/lesson_04.ex`](../exercises/lesson_04.ex) (`mix preme_ml.learn --lesson 4`)
 

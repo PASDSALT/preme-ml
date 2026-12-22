@@ -348,6 +348,7 @@ defmodule PremeMl.PhaseBTest do
         ledger_dir: tmp_dir("val_collect")
       )
 
+    assert collected.failures == []
     assert collected.summary.games_ok == 2
     assert length(collected.rows) > 0
   end

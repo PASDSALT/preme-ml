@@ -31,7 +31,7 @@ defmodule PremeMl.Native.Verification do
       File.rm_rf!(dir)
     end
   rescue
-    e -> {:error, {:verification_exception, Exception.message(e)}}
+    e -> {:error, {:verification_exception, e.__struct__, Exception.message(e)}}
   end
 
   # Session replay can deterministically repeat incorrect rollback attribution.

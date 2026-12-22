@@ -57,7 +57,7 @@ defmodule PremeMl.RecordingGate do
       _ -> {:error, :invalid_verification}
     end
   rescue
-    _ -> {:error, :unreadable_replay}
+    e -> {:error, {:unreadable_replay, e.__struct__, Exception.message(e)}}
   end
 
   defp fingerprint(bytes),
@@ -114,7 +114,7 @@ defmodule PremeMl.RecordingGate do
       other -> {:error, {:replay_failed, other}}
     end
   rescue
-    e -> {:error, {:invalid_recording, e.__struct__}}
+    e -> {:error, {:invalid_recording, e.__struct__, Exception.message(e)}}
   end
 
   defp align(r, attempts) do

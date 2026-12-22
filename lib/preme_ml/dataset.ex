@@ -7,7 +7,8 @@ defmodule PremeMl.Dataset do
     * Binary `noul` models (`noul_vec -> yes_prob`)
     * Bumblebee text-scoring models (`obs_text, opt_texts -> soft teacher probs`)
 
-  Splits strictly by game ID hash so no game leaks across train and validation.
+  Splits strictly by deal `(matchup_id, seed)` hash so both mirrored games of a
+  deal always stay on the same side of train and validation.
   """
 
   alias PremeMl.RecordingGate
@@ -34,6 +35,7 @@ defmodule PremeMl.Dataset do
     include_substituted? = Keyword.get(opts, :include_substituted?, false)
     policy_backends = Keyword.get(opts, :policy_backends)
     val_mod = Keyword.get(opts, :val_mod, 10)
+    log? = Keyword.get(opts, :log?, true)
 
     paths =
       run_dirs
@@ -82,7 +84,8 @@ defmodule PremeMl.Dataset do
           entity_value_train: [],
           entity_value_val: [],
           entity_policy_train: [],
-          entity_policy_val: []
+          entity_policy_val: [],
+          stats: empty_stats()
         },
         fn
           {{:ok, {:ok, g}}, _path}, acc ->
@@ -102,6 +105,7 @@ defmodule PremeMl.Dataset do
             |> Map.update!(t_key, &(g.texts ++ &1))
             |> Map.update!(ev_key, &(g.entity_values ++ &1))
             |> Map.update!(ep_key, &(g.entity_policies ++ &1))
+            |> Map.update!(:stats, &merge_stats(&1, g.stats))
 
           {{:ok, {:error, reason}}, path}, acc ->
             %{acc | rejected: [{path, reason} | acc.rejected]}
@@ -111,7 +115,72 @@ defmodule PremeMl.Dataset do
         end
       )
 
-    per_game
+    result = Map.put(per_game, :skipped, per_game.stats.skipped)
+
+    if log? do
+      IO.puts(format_stats(result))
+    end
+
+    result
+  end
+
+  @doc """
+  Formats dataset extraction usage and skip-reason counts as a human-readable line.
+  """
+  def format_stats(%{games: games, rejected: rejected, stats: stats}) do
+    "[Dataset] games=#{games} rejected=#{length(rejected)} | " <>
+      "decisions=#{stats.decisions_total} " <>
+      "(policy=#{stats.used_policy}, noul=#{stats.used_noul}, value=#{stats.used_value}) | " <>
+      "skipped={#{format_reason_counts(stats.skipped)}} | " <>
+      "value_skipped={#{format_reason_counts(stats.value_skipped)}}"
+  end
+
+  defp format_reason_counts(counts) when map_size(counts) == 0, do: "none"
+
+  defp format_reason_counts(counts) do
+    counts
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.map_join(", ", fn {k, v} -> "#{k}: #{v}" end)
+  end
+
+  defp empty_stats do
+    %{
+      decisions_total: 0,
+      used_policy: 0,
+      used_noul: 0,
+      used_value: 0,
+      skipped: %{},
+      value_skipped: %{}
+    }
+  end
+
+  defp merge_stats(a, b) do
+    %{
+      decisions_total: a.decisions_total + b.decisions_total,
+      used_policy: a.used_policy + b.used_policy,
+      used_noul: a.used_noul + b.used_noul,
+      used_value: a.used_value + b.used_value,
+      skipped: Map.merge(a.skipped, b.skipped, fn _k, v1, v2 -> v1 + v2 end),
+      value_skipped: Map.merge(a.value_skipped, b.value_skipped, fn _k, v1, v2 -> v1 + v2 end)
+    }
+  end
+
+  defp bump_skip(stats, reason) do
+    %{stats | skipped: Map.update(stats.skipped, reason, 1, &(&1 + 1))}
+  end
+
+  defp bump_value_skip(stats, reason) do
+    %{stats | value_skipped: Map.update(stats.value_skipped, reason, 1, &(&1 + 1))}
+  end
+
+  @doc """
+  Deterministic deal-level split (`:train` or `:val`) keyed strictly by
+  `(matchup_id, seed)` so both mirrored games of a deal (and any duplicate runs
+  of the same deal across folders) always land on the same side.
+  """
+  def split_for_deal(matchup_id, seed, val_mod \\ 10)
+      when is_integer(val_mod) and val_mod > 0 do
+    if :erlang.phash2({matchup_id, seed}, val_mod) == 0, do: :val, else: :train
   end
 
   def save!(dataset, path) do
@@ -145,15 +214,14 @@ defmodule PremeMl.Dataset do
         if outcome not in [:win, "win"] or not is_binary(winner) do
           {:error, :non_decisive}
         else
-          game_key = "#{replay.matchup_id}:#{replay.id}:#{replay.seed}"
-          split = if :erlang.phash2(game_key, val_mod) == 0, do: :val, else: :train
+          split = split_for_deal(replay.matchup_id, replay.seed, val_mod)
 
-          {_last_proj, values, policies, nouls, texts, e_vals, e_pols} =
+          {_last_proj, values, policies, nouls, texts, e_vals, e_pols, stats} =
             Enum.reduce(
               replay.beats,
-              {replay.initial_projection, [], [], [], [], [], []},
-              fn beat, {prev_proj, vs, ps, ns, ts, evs, eps} ->
-                {vs2, ps2, ns2, ts2, evs2, eps2} =
+              {replay.initial_projection, [], [], [], [], [], [], empty_stats()},
+              fn beat, {prev_proj, vs, ps, ns, ts, evs, eps, st} ->
+                {vs2, ps2, ns2, ts2, evs2, eps2, st2} =
                   extract_beat(
                     beat,
                     prev_proj,
@@ -165,11 +233,11 @@ defmodule PremeMl.Dataset do
                     teacher_only?,
                     include_substituted?,
                     policy_backends,
-                    {vs, ps, ns, ts, evs, eps}
+                    {vs, ps, ns, ts, evs, eps, st}
                   )
 
                 next_proj = Map.get(beat, :projection) || prev_proj
-                {next_proj, vs2, ps2, ns2, ts2, evs2, eps2}
+                {next_proj, vs2, ps2, ns2, ts2, evs2, eps2, st2}
               end
             )
 
@@ -181,7 +249,8 @@ defmodule PremeMl.Dataset do
              nouls: nouls,
              texts: texts,
              entity_values: e_vals,
-             entity_policies: e_pols
+             entity_policies: e_pols,
+             stats: stats
            }}
         end
 
@@ -215,32 +284,33 @@ defmodule PremeMl.Dataset do
          teacher_only?,
          include_substituted?,
          policy_backends,
-         {vs, ps, ns, ts, evs, eps}
+         {vs, ps, ns, ts, evs, eps, st}
        ) do
     dec = Map.get(beat, :decision)
-    proj = decision_projection(pre_proj, dec)
 
-    substituted? =
-      Map.get(dec || %{}, :substituted?, false) == true or
-        not is_nil(Map.get(dec || %{}, :recovery))
+    if not is_map(dec) do
+      {vs, ps, ns, ts, evs, eps, st}
+    else
+      st = %{st | decisions_total: st.decisions_total + 1}
+      proj = decision_projection(pre_proj, dec)
 
-    cond do
-      not is_map(dec) or not is_map(proj) ->
-        {vs, ps, ns, ts, evs, eps}
+      substituted? =
+        Map.get(dec, :substituted?, false) == true or not is_nil(Map.get(dec, :recovery))
 
-      Map.get(dec, :fallback?, false) == true ->
-        {vs, ps, ns, ts, evs, eps}
+      gate_skip =
+        cond do
+          not is_map(proj) -> :missing_projection
+          Map.get(dec, :fallback?, false) == true -> :fallback
+          not is_nil(Map.get(dec, :rolled_back_by)) -> :rolled_back
+          not include_substituted? and substituted? -> :substituted
+          teacher_only? and Map.get(dec, :backend) == :heuristic -> :heuristic_backend
+          true -> nil
+        end
 
-      not is_nil(Map.get(dec, :rolled_back_by)) ->
-        {vs, ps, ns, ts, evs, eps}
-
-      not include_substituted? and substituted? ->
-        {vs, ps, ns, ts, evs, eps}
-
-      teacher_only? and Map.get(dec, :backend) == :heuristic ->
-        {vs, ps, ns, ts, evs, eps}
-
-      true ->
+      if gate_skip != nil do
+        st2 = st |> bump_skip(gate_skip) |> bump_value_skip(gate_skip)
+        {vs, ps, ns, ts, evs, eps, st2}
+      else
         pid = Map.get(dec, :player_id)
         kind = Map.get(dec, :kind)
         metric = Map.get(dec, :metric)
@@ -258,7 +328,7 @@ defmodule PremeMl.Dataset do
           end
 
         # Value example from every non-trivial turn>=1 decision beat (includes both seats for coverage!)
-        {vs, evs} =
+        {vs, evs, st} =
           if turn >= 1 and kind not in [:play_draw, :mulligan, :mulligan_bottom] do
             s_vec = Features.state_features(proj, pid)
 
@@ -281,140 +351,207 @@ defmodule PremeMl.Dataset do
               end
 
             vs2 = if entities_only?, do: vs, else: [{s_vec, y_win} | vs]
-            {vs2, evs2}
+            {vs2, evs2, %{st | used_value: st.used_value + 1}}
           else
-            {vs, evs}
+            {vs, evs, bump_value_skip(st, :pregame_or_turn_zero)}
           end
 
-        case {metric, allow_policy?} do
-          {:probability, true} ->
+        cond do
+          not allow_policy? ->
+            {vs, ps, ns, ts, evs, eps, bump_skip(st, :filtered_backend)}
+
+          multi_step_decision?(dec) ->
+            {vs, ps, ns, ts, evs, eps, bump_skip(st, :multi_step)}
+
+          metric == :probability ->
             case extract_choice_example(proj, pid, dec, won?, collect_text?, entities) do
               {:ok, pol_ex, txt_ex, epol_ex} ->
                 ts2 = if txt_ex, do: [txt_ex | ts], else: ts
                 eps2 = if epol_ex, do: [epol_ex | eps], else: eps
                 ps2 = if entities_only?, do: ps, else: [pol_ex | ps]
-                {vs, ps2, ns, ts2, evs, eps2}
+                {vs, ps2, ns, ts2, evs, eps2, %{st | used_policy: st.used_policy + 1}}
 
-              :skip ->
-                {vs, ps, ns, ts, evs, eps}
+              {:skip, reason} ->
+                {vs, ps, ns, ts, evs, eps, bump_skip(st, reason)}
             end
 
-          {:yes_no, true} ->
+          metric == :yes_no ->
             case extract_noul_example(proj, pid, dec, won?) do
-              {:ok, noul_ex} -> {vs, ps, [noul_ex | ns], ts, evs, eps}
-              :skip -> {vs, ps, ns, ts, evs, eps}
+              {:ok, noul_ex} ->
+                {vs, ps, [noul_ex | ns], ts, evs, eps, %{st | used_noul: st.used_noul + 1}}
+
+              {:skip, reason} ->
+                {vs, ps, ns, ts, evs, eps, bump_skip(st, reason)}
             end
 
-          _ ->
-            {vs, ps, ns, ts, evs, eps}
+          true ->
+            {vs, ps, ns, ts, evs, eps, bump_skip(st, :unsupported_metric)}
         end
+      end
     end
+  end
+
+  defp multi_step_decision?(dec) do
+    opts = Map.get(dec, :options) || []
+    subs = Map.get(dec, :sub_decisions)
+    opts == [] and is_list(subs) and subs != [] and is_nil(Map.get(dec, :choice_probabilities))
   end
 
   defp extract_choice_example(proj, pid, dec, won?, collect_text?, entities) do
     kind = Map.get(dec, :kind)
     prs = Map.get(dec, :prompt_requests, []) || []
 
-    with true <- kind != :play_draw,
-         [%{questions: qs, observation: obs} | _] when is_map(qs) <- prs,
-         [{_qkey, qobj}] <- Map.to_list(qs),
-         crit when is_map(crit) and map_size(crit) in 2..16 <-
-           Map.get(qobj, "criteria") || Map.get(qobj, :criteria),
-         {:ok, aligned} <- align_choice(crit, dec) do
-      opt_texts = Enum.map(aligned, &elem(&1, 0))
-      probs = normalize_probs(Enum.map(aligned, &elem(&1, 1)))
-      {s_vec, combined_rows} = Features.featurize_options(proj, pid, kind, opt_texts)
+    if kind == :play_draw do
+      {:skip, :play_draw}
+    else
+      case prs do
+        [%{questions: qs, observation: obs} | _] when is_map(qs) ->
+          case Map.to_list(qs) do
+            [{_qkey, qobj}] ->
+              crit = Map.get(qobj, "criteria") || Map.get(qobj, :criteria)
 
-      pol_ex = %{
-        kind: kind,
-        rows: combined_rows,
-        probs: probs,
-        won?: won?
-      }
+              cond do
+                not is_map(crit) or map_size(crit) == 0 ->
+                  {:skip, :missing_options}
 
-      txt_ex =
-        if collect_text? do
+                map_size(crit) not in 2..16 ->
+                  {:skip, :option_count_out_of_range}
+
+                true ->
+                  case align_choice(crit, dec) do
+                    {:ok, aligned} ->
+                      build_choice_examples(
+                        proj,
+                        pid,
+                        kind,
+                        obs,
+                        aligned,
+                        won?,
+                        collect_text?,
+                        entities
+                      )
+
+                    :skip ->
+                      {:skip, choice_alignment_skip_reason(dec)}
+                  end
+              end
+
+            _ ->
+              {:skip, :prompt_mismatch}
+          end
+
+        _ ->
+          {:skip, :missing_prompt}
+      end
+    end
+  end
+
+  defp choice_alignment_skip_reason(%{choice_probabilities: probs}) when not is_nil(probs),
+    do: :alignment_mismatch
+
+  defp choice_alignment_skip_reason(dec) do
+    case Map.get(dec, :options) do
+      opts when is_list(opts) and opts != [] -> :alignment_mismatch
+      _ -> :missing_options
+    end
+  end
+
+  defp build_choice_examples(proj, pid, kind, obs, aligned, won?, collect_text?, entities) do
+    opt_texts = Enum.map(aligned, &elem(&1, 0))
+    probs = normalize_probs(Enum.map(aligned, &elem(&1, 1)))
+    {s_vec, combined_rows} = Features.featurize_options(proj, pid, kind, opt_texts)
+
+    pol_ex = %{
+      kind: kind,
+      rows: combined_rows,
+      probs: probs,
+      won?: won?
+    }
+
+    txt_ex =
+      if collect_text? do
+        %{
+          kind: kind,
+          obs: compact_obs(obs),
+          opt_texts: opt_texts,
+          rows: combined_rows,
+          probs: probs,
+          won?: won?
+        }
+      else
+        nil
+      end
+
+    epol_ex =
+      case entities do
+        {e_stats, e_texts} ->
           %{
             kind: kind,
-            obs: compact_obs(obs),
+            s_vec: s_vec,
+            e_stats: e_stats,
+            e_texts: e_texts,
+            opt_rows: combined_rows,
             opt_texts: opt_texts,
-            rows: combined_rows,
             probs: probs,
-            won?: won?
+            won?: won?,
+            weight: if(won?, do: 1.25, else: 0.85)
           }
-        else
+
+        {e_stats, e_texts, safe_names, zone_tags, ids} ->
+          opt_links =
+            EntityFeatures.indexed_links(opt_texts, safe_names, zone_tags, ids, 16)
+
+          %{
+            kind: kind,
+            s_vec: s_vec,
+            e_stats: e_stats,
+            e_texts: e_texts,
+            opt_rows: combined_rows,
+            opt_texts: opt_texts,
+            opt_links: opt_links,
+            probs: probs,
+            won?: won?,
+            weight: if(won?, do: 1.25, else: 0.85)
+          }
+
+        nil ->
           nil
-        end
+      end
 
-      epol_ex =
-        case entities do
-          {e_stats, e_texts} ->
-            %{
-              kind: kind,
-              s_vec: s_vec,
-              e_stats: e_stats,
-              e_texts: e_texts,
-              opt_rows: combined_rows,
-              opt_texts: opt_texts,
-              probs: probs,
-              won?: won?,
-              weight: if(won?, do: 1.25, else: 0.85)
-            }
-
-          {e_stats, e_texts, safe_names, zone_tags, ids} ->
-            opt_links =
-              EntityFeatures.indexed_links(opt_texts, safe_names, zone_tags, ids, 16)
-
-            %{
-              kind: kind,
-              s_vec: s_vec,
-              e_stats: e_stats,
-              e_texts: e_texts,
-              opt_rows: combined_rows,
-              opt_texts: opt_texts,
-              opt_links: opt_links,
-              probs: probs,
-              won?: won?,
-              weight: if(won?, do: 1.25, else: 0.85)
-            }
-
-          nil ->
-            nil
-        end
-
-      {:ok, pol_ex, txt_ex, epol_ex}
-    else
-      _ -> :skip
-    end
+    {:ok, pol_ex, txt_ex, epol_ex}
   end
 
   defp extract_noul_example(proj, pid, dec, won?) do
     opts = Map.get(dec, :options, []) || []
     kind = Map.get(dec, :kind)
 
-    question =
-      with [%{questions: qs} | _] <- Map.get(dec, :prompt_requests),
-           [%{"instructions" => text}] when is_binary(text) <- Map.values(qs) do
-        text
-      else
-        _ -> Map.get(dec, :question, "")
+    if opts == [] do
+      {:skip, :missing_options}
+    else
+      question =
+        with [%{questions: qs} | _] <- Map.get(dec, :prompt_requests),
+             [%{"instructions" => text}] when is_binary(text) <- Map.values(qs) do
+          text
+        else
+          _ -> Map.get(dec, :question, "")
+        end
+
+      yes_opt =
+        Enum.find(opts, fn o ->
+          lbl = String.downcase(to_string(Map.get(o, :label, "")))
+
+          String.starts_with?(lbl, "keep") or lbl == "yes" or String.starts_with?(lbl, "pay") or
+            lbl == "top"
+        end)
+
+      case yes_opt do
+        %{prob: p} when is_number(p) ->
+          vec = Features.noul_features(proj, pid, kind, question)
+          {:ok, %{kind: kind, vec: vec, prob: p * 1.0, won?: won?}}
+
+        _ ->
+          {:skip, :alignment_mismatch}
       end
-
-    yes_opt =
-      Enum.find(opts, fn o ->
-        lbl = String.downcase(to_string(Map.get(o, :label, "")))
-
-        String.starts_with?(lbl, "keep") or lbl == "yes" or String.starts_with?(lbl, "pay") or
-          lbl == "top"
-      end)
-
-    case yes_opt do
-      %{prob: p} when is_number(p) ->
-        vec = Features.noul_features(proj, pid, kind, question)
-        {:ok, %{kind: kind, vec: vec, prob: p * 1.0, won?: won?}}
-
-      _ ->
-        :skip
     end
   end
 

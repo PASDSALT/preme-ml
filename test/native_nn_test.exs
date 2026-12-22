@@ -375,6 +375,9 @@ defmodule PremeMl.NativeNNTest do
       )
 
     assert game.status == :finished
+    assert game.findings == []
+    assert game.audit_flags == []
+    assert game.prompt_retries == 0
   end
 
   test "Tensorizer handles passed lists, PREME events, color/pile prompts, and full card-vec tie-breaking" do

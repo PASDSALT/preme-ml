@@ -3,7 +3,6 @@ defmodule PremeMl.BotsTest do
 
   alias PremeMl.AxonBot
   alias PremeMl.Features
-  alias PremeMl.IsmctsBot
   alias PremeMl.ScholarBot
 
   test "ScholarBot trains on tiny dataset and scores choices + plays demo game" do
@@ -54,11 +53,6 @@ defmodule PremeMl.BotsTest do
 
     bundle = ScholarBot.train(ds, ridge_alpha: 10.0, value_max_iter: 20)
     scorer = ScholarBot.scorer(bundle)
-    value_fn = fn proj, vid -> ScholarBot.predict_value(bundle, proj, vid) end
-
-    # Also wrap Scholar inside IsmctsBot and play a complete Demo match vs Heuristic!
-    ismcts_scorer =
-      IsmctsBot.scorer(scorer, value_fn, num_worlds: 2, max_candidates: 3, rollout_steps: 8)
 
     {deck1, deck2, setup} = PremeAgents.Demo.setup()
 
@@ -70,15 +64,17 @@ defmodule PremeMl.BotsTest do
           seed: 42,
           max_turns: 12,
           seat1_backend: :local,
-          seat1_name: "Scholar-ISMCTS",
-          seat1_model: "preme-ml/test-ismcts",
-          seat1_client_opts: [local_scorer: ismcts_scorer],
+          seat1_name: "Scholar",
+          seat1_model: "preme-ml/test-scholar",
+          seat1_client_opts: [local_scorer: scorer],
           seat2_backend: :heuristic
         ] ++ setup
       )
 
     assert res.seat_stats["seat1"].fallbacks == 0
     assert res.seat_stats["seat1"].api_calls > 0
+    assert res.substitutions == 0
+    assert res.findings_count == 0
   end
 
   test "AxonBot value and set-context policy models build and infer cleanly" do

@@ -169,11 +169,33 @@ defmodule PremeMl.NativeTest do
     model = Ranker.fit(rows)
     assert map_size(model.weights) > 0
 
-    assert %{status: :finished} =
+    assert %{status: :finished, findings: [], audit_flags: [], prompt_retries: 0} =
              Native.play(store, ds, %{a: Native.seat(model), b: Native.seat(:teacher)},
                seed: 88,
                max_turns: 60
              )
+
+    assert {:error, {:verification_exception, mod, msg}} =
+             Native.Verification.check(
+               store,
+               :not_a_deck_map,
+               %{
+                 status: :finished,
+                 findings: [],
+                 audit_flags: [],
+                 steps: 0,
+                 turns: 0,
+                 seed: 1,
+                 turn_order: [:a, :b],
+                 outcome: {:win, :a},
+                 attempts: [],
+                 action_log: [],
+                 transcript: []
+               },
+               "digest"
+             )
+
+    assert is_atom(mod) and is_binary(msg) and byte_size(msg) > 0
 
     assert_raise MatchError, fn -> Ranker.fit([%{hd(rows) | answer: :invalid}]) end
     assert {:error, info} = Native.record(store, ds, teachers, max_steps: 1)

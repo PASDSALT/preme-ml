@@ -170,10 +170,10 @@ defmodule PremeMl.RunLedger do
       path
       |> File.read!()
       |> String.split("\n", trim: true)
-      |> Enum.flat_map(fn line ->
-        case Jason.decode(line) do
-          {:ok, map} when is_map(map) -> [map]
-          _ -> []
+      |> Enum.map(fn line ->
+        case Jason.decode!(line) do
+          map when is_map(map) -> map
+          other -> raise ArgumentError, "expected JSON object in #{path}, got: #{inspect(other)}"
         end
       end)
     else
@@ -206,7 +206,7 @@ defmodule PremeMl.RunLedger do
       _ -> nil
     end
   rescue
-    _ -> nil
+    ErlangError -> nil
   end
 
   # --- Coordinator Loop ---

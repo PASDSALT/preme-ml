@@ -133,6 +133,9 @@ defmodule PremeMl.TriageAndContractsTest do
     Process.delete(sink_ref)
 
     assert g.status in [:finished, :turn_limit, :step_limit]
+    assert g.findings == []
+    assert g.audit_flags == []
+    assert g.prompt_retries == 0
     assert is_list(g.attempts) and length(g.attempts) > 0
     assert is_binary(g.card_store_digest) and byte_size(g.card_store_digest) == 64
 

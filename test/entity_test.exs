@@ -179,62 +179,6 @@ defmodule PremeMl.EntityTest do
     File.rm!(tmp)
   end
 
-  test "MctsBot wave-batched multi-ply PUCT plays a clean zero-fallback Demo game" do
-    root_scorer = fn req ->
-      answers =
-        Map.new(req.questions, fn {qk, q} ->
-          case q["type"] do
-            "choice" ->
-              keys = q["criteria"] |> Map.keys() |> Enum.sort()
-              p = 1.0 / max(length(keys), 1)
-              {qk, %{"probabilities" => Map.new(keys, &{&1, p})}}
-
-            "noul" ->
-              {qk, %{"noul" => 0.7}}
-
-            "score" ->
-              {qk, %{"score" => 3.5}}
-          end
-        end)
-
-      {:ok, answers}
-    end
-
-    value_batch_fn = fn pairs -> Enum.map(pairs, fn _ -> 0.55 end) end
-
-    fast_policy_fn = fn _proj, _pid, _kind, opts ->
-      List.duplicate(1.0 / max(length(opts), 1), length(opts))
-    end
-
-    mcts_scorer =
-      PremeMl.MctsBot.scorer(root_scorer, value_batch_fn, fast_policy_fn,
-        num_worlds: 3,
-        num_waves: 2,
-        wave_size: 4,
-        max_depth: 3
-      )
-
-    {deck1, deck2, setup} = PremeAgents.Demo.setup()
-
-    {:ok, res} =
-      PremeAgents.play(
-        deck1,
-        deck2,
-        [
-          seed: 43,
-          max_turns: 10,
-          seat1_backend: :local,
-          seat1_name: "MctsTest",
-          seat1_model: "preme-ml/mcts-test",
-          seat1_client_opts: [local_scorer: mcts_scorer],
-          seat2_backend: :heuristic
-        ] ++ setup
-      )
-
-    assert res.seat_stats["seat1"].fallbacks == 0
-    assert res.seat_stats["seat1"].api_calls > 0
-  end
-
   test "EntityBot.blend_scorers performs weighted product-of-experts pooling" do
     s1 = fn _req ->
       {:ok,
@@ -389,7 +333,7 @@ defmodule PremeMl.EntityTest do
     refute Enum.any?(links, fn {k, e, _m} -> k == 1 and e != gftt_e end)
   end
 
-  test "Rung 7 EntityLinkBot builds and infers cleanly, and IsmctsBot combat_minimax plays demo game" do
+  test "Rung 7 EntityLinkBot builds and infers cleanly" do
     val_model =
       PremeMl.EntityLinkBot.build_value_model(Features.state_dim(),
         d_model: 32,
@@ -437,57 +381,5 @@ defmodule PremeMl.EntityTest do
 
     p_params = pi.(p_in, Axon.ModelState.empty())
     assert Nx.shape(pp.(p_params, p_in)) == {2, 8}
-
-    # Verify IsmctsBot with combat_minimax?: true plays a clean zero-fallback Demo game
-    root_scorer = fn req ->
-      answers =
-        Map.new(req.questions, fn {qk, q} ->
-          case q["type"] do
-            "choice" ->
-              ks = Map.keys(q["criteria"] || %{})
-              p = 1.0 / max(length(ks), 1)
-              {qk, %{"probabilities" => Map.new(ks, &{&1, p})}}
-
-            "noul" ->
-              {qk, %{"noul" => 0.7}}
-
-            "score" ->
-              {qk, %{"score" => 3.0}}
-          end
-        end)
-
-      {:ok, answers}
-    end
-
-    minimax_sc =
-      PremeMl.IsmctsBot.scorer(root_scorer, fn pairs -> Enum.map(pairs, fn _ -> 0.55 end) end,
-        mode: :tactical,
-        num_worlds: 2,
-        max_candidates: 3,
-        rollout_steps: 6,
-        proj_batch?: true,
-        combat_minimax?: true,
-        minimax_blocks: 3
-      )
-
-    {deck1, deck2, setup} = PremeAgents.Demo.setup()
-
-    {:ok, res} =
-      PremeAgents.play(
-        deck1,
-        deck2,
-        [
-          seed: 44,
-          max_turns: 12,
-          seat1_backend: :local,
-          seat1_name: "MinimaxTest",
-          seat1_model: "preme-ml/minimax-test",
-          seat1_client_opts: [local_scorer: minimax_sc],
-          seat2_backend: :heuristic
-        ] ++ setup
-      )
-
-    assert res.seat_stats["seat1"].fallbacks == 0
-    assert res.seat_stats["seat1"].api_calls > 0
   end
 end

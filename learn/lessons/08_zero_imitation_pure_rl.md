@@ -2,9 +2,11 @@
 
 *Throwing away every teacher replay and every heuristic rule: learning Magic: The Gathering completely from scratch using only binary win/loss `z ∈ {0, 1}`.*
 
-**Code in `preme-ml`:**
-- [`lib/preme_ml/pure_rl.ex`](../../lib/preme_ml/pure_rl.ex) — Tabula rasa initialization, Gumbel exploration, Counterfactual AWR, 60/40 historical league self-play, and tactical-only pure-neural lookahead
-- [`test/pure_rl_test.exs`](../../test/pure_rl_test.exs) — End-to-end offline tabula rasa self-play + Gen 1 training test
+> **Note:** `lib/preme_ml/pure_rl.ex` and `test/pure_rl_test.exs` were removed because the lookahead failed silently; the full source remains in git at commit `b2c6209` (`git show b2c6209:lib/preme_ml/pure_rl.ex`). Past benchmark results cited in this lesson are **historical and unreliable**. The self-contained exercise for this lesson still runs via `mix preme_ml.learn --lesson 8`.
+
+**Code in git (`b2c6209`):**
+- `lib/preme_ml/pure_rl.ex` *(removed; in git at `b2c6209`)* — Tabula rasa initialization, Gumbel exploration, Counterfactual AWR, 60/40 historical league self-play, and tactical-only pure-neural lookahead
+- `test/pure_rl_test.exs` *(removed; in git at `b2c6209`)* — End-to-end offline tabula rasa self-play + Gen 1 training test
 
 **Exercise:** [`learn/exercises/lesson_08.ex`](../exercises/lesson_08.ex) (`mix preme_ml.learn --lesson 8`)
 
@@ -48,7 +50,7 @@ flowchart LR
 
 During self-play, how do we sample diverse moves while still favoring higher-probability actions?
 
-Look at `add_gumbel_noise/2` in [`lib/preme_ml/pure_rl.ex`](../../lib/preme_ml/pure_rl.ex):
+Look at `add_gumbel_noise/2` in `lib/preme_ml/pure_rl.ex` *(git `b2c6209`)*:
 
 ```elixir
 defp add_gumbel_noise(prob_map, temp) do
@@ -95,7 +97,7 @@ When $A < 0$, maximizing $-\log \pi(a \mid s)$ is **unbounded below** — pushin
 
 Standard **Advantage-Weighted Regression (AWR)** uses positive exponential weights $w = \exp(\beta A)$ on the chosen move — which is super stable, **but** when $A < 0$, standard AWR still puts a small *positive* weight on the losing action!
 
-Look at `attach_awr_targets/4` in [`lib/preme_ml/pure_rl.ex`](../../lib/preme_ml/pure_rl.ex) — **Counterfactual AWR**:
+Look at `attach_awr_targets/4` in `lib/preme_ml/pure_rl.ex` *(git `b2c6209`)* — **Counterfactual AWR**:
 
 ```elixir
 # Positive advantage (A >= 0): reinforce taken move with exp(beta * A) clamped to [0.75, 4.0]

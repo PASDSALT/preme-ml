@@ -28,7 +28,17 @@ defmodule PremeMl.Triage do
   def scan_ledger(ledger_dirs) when is_list(ledger_dirs) do
     dirs = Enum.uniq(ledger_dirs)
     etf_paths = discover_etf_bundles(dirs)
-    bundle_events = Enum.flat_map(etf_paths, &extract_bundle_first_failure/1)
+
+    {bundle_events_rev, unreadable_rev} =
+      Enum.reduce(etf_paths, {[], []}, fn etf_path, {ev_acc, bad_acc} ->
+        case extract_bundle_first_failure(etf_path) do
+          {:ok, events} -> {Enum.reverse(events, ev_acc), bad_acc}
+          {:error, mod, msg} -> {ev_acc, [%{path: etf_path, error: {mod, msg}} | bad_acc]}
+        end
+      end)
+
+    bundle_events = Enum.reverse(bundle_events_rev)
+    unreadable_bundles = Enum.reverse(unreadable_rev)
 
     bundle_gids =
       bundle_events
@@ -50,6 +60,8 @@ defmodule PremeMl.Triage do
       ledger_dirs: dirs,
       total_bundles: length(etf_paths),
       total_bundle_failures: length(bundle_events),
+      unreadable_bundle_count: length(unreadable_bundles),
+      unreadable_bundles: unreadable_bundles,
       total_ledger_failures: length(ledger_failures),
       unmatched_starts: length(unmatched_starts),
       cluster_count: length(clusters),
@@ -121,7 +133,12 @@ defmodule PremeMl.Triage do
         do: Reproducer.verify_bundle(etf_path, store),
         else: :not_run
 
-    first = extract_bundle_first_failure(etf_path) |> List.first()
+    first =
+      case extract_bundle_first_failure(etf_path) do
+        {:ok, events} -> List.first(events)
+        {:error, _mod, _msg} -> nil
+      end
+
     finding_kind = if first, do: first.reason_signature, else: inspect(bundle.status)
     category = if first, do: first.category, else: :unknown
     digest = get_in(bundle, [:meta, :card_store_digest])
@@ -223,10 +240,13 @@ defmodule PremeMl.Triage do
       log_path
       |> File.read!()
       |> String.split("\n", trim: true)
-      |> Enum.flat_map(fn line ->
-        case Jason.decode(line) do
-          {:ok, map} when is_map(map) -> [map]
-          _ -> []
+      |> Enum.map(fn line ->
+        case Jason.decode!(line) do
+          map when is_map(map) ->
+            map
+
+          other ->
+            raise ArgumentError, "expected JSON object in #{log_path}, got: #{inspect(other)}"
         end
       end)
     else
@@ -286,21 +306,25 @@ defmodule PremeMl.Triage do
 
         case first_failure_descriptor(bundle) do
           nil ->
-            []
+            {:ok, []}
 
           desc ->
-            [
-              Map.merge(desc, %{
-                game_id: gid,
-                etf_path: etf_path,
-                steps: steps,
-                discovery_source: discovery
-              })
-            ]
+            {:ok,
+             [
+               Map.merge(desc, %{
+                 game_id: gid,
+                 etf_path: etf_path,
+                 steps: steps,
+                 discovery_source: discovery
+               })
+             ]}
         end
 
-      _ ->
-        []
+      {:ok, other} ->
+        {:error, ArgumentError, "unexpected ETF bundle structure: #{inspect(other, limit: 5)}"}
+
+      {:error, mod, msg} ->
+        {:error, mod, msg}
     end
   end
 
@@ -622,7 +646,7 @@ defmodule PremeMl.Triage do
   defp read_etf_safe(path) do
     {:ok, path |> File.read!() |> :erlang.binary_to_term()}
   rescue
-    _ -> :error
+    e -> {:error, e.__struct__, Exception.message(e)}
   end
 
   defp default_test_module_name(etf_path, bundle) do

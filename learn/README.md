@@ -2,6 +2,8 @@
 
 *A hands-on, code-first ML curriculum for expert programmers with little to no machine learning background — built entirely on the Elixir ML stack (`Nx`, `EXLA`, `Scholar`, `Axon`, `Polaris`, `Bumblebee`) and a real Magic: The Gathering game-AI ladder.*
 
+> **Note on retired code and historical results:** Lessons **04**, **06**, and **08** teach `IsmctsBot`, `MctsBot` / `SelfPlay`, and `PureRl`. Those four modules were removed from `lib/` because their lookahead failed silently, and their code remains available in git at commit `b2c6209`. The self-contained exercises for Lessons 04, 06, and 08 still run via `mix preme_ml.learn`. All past arena win rates and validation numbers cited across this curriculum are **historical and unreliable** (produced before `preme-agents` recording fixes and with those retired bots) and should not be treated as current baselines.
+
 ---
 
 ## Who This Is For
@@ -31,7 +33,7 @@ flowchart TD
     RL --> EV
 ```
 
-### Measured Win-Rate Climb Across the Ladder
+### Historical Win-Rate Climb Across the Ladder *(historical, unreliable — see note above)*
 
 ```text
 vs. Hand-Written Heuristic (1.6M Ladder Seeds, $0 local inference)
@@ -90,11 +92,11 @@ flowchart LR
 | **01** | [Rung 1: Classical Linear Models](lessons/01_classical_linear_models.md) | Standardization, Logistic Regression, Sigmoid, Accuracy/Brier/LogLoss, Ridge ($L_2$), Primal normal equations, Softmax, temperature, KL divergence | `Scholar`, `Nx.LinAlg.solve/2`, `ScholarBot` | `exercises/lesson_01.ex` |
 | **02** | [Rung 2: Neural Networks & Set-Context](lessons/02_neural_networks_and_sets.md) | Nonlinearity, `LayerNorm`, `SiLU`, Residual blocks, Autodiff (`value_and_grad`), AdamW, cosine decay, padding/masking (`-1e9`), Set-Context pooling, soft distillation | `Axon`, `Polaris`, `EXLA.jit`, `AxonBot` | `exercises/lesson_02.ex` |
 | **03** | [Rung 3: Pretrained Embeddings & Transfer](lessons/03_pretrained_embeddings.md) | Tokenization, BERT embeddings (`all-MiniLM-L6-v2`), mean pooling, L2 norm, cosine similarity, frozen backbone + head, `:text_only` vs `:hybrid`, ETS caching | `Bumblebee`, `Nx.Serving`, ETS, `BumblebeeBot` | `exercises/lesson_03.ex` |
-| **04** | [Rung 4: Tactical Search Meets Learning](lessons/04_tactical_search.md) | System 1 vs System 2, imperfect information & determinization, bounded rollouts, **quiescence**, prior+value logit fusion, static-padded batching, **combat minimax** | `Preme.Engine`, `IsmctsBot` | `exercises/lesson_04.ex` |
+| **04** | [Rung 4: Tactical Search Meets Learning](lessons/04_tactical_search.md) | System 1 vs System 2, imperfect information & determinization, bounded rollouts, **quiescence**, prior+value logit fusion, static-padded batching, **combat minimax** | `Preme.Engine`, `IsmctsBot` *(retired, git `b2c6209`)* | `exercises/lesson_04.ex` |
 | **05** | [Rung 5: Attention & Transformers](lessons/05_entity_attention.md) | Flat pooling bottleneck, entity tokens + `[CLS]`, Scaled Dot-Product Attention ($QK^T/\sqrt{d_k}$), Multi-Head Self-Attention, Cross-Attention, vocab tables, data alignment | `EntityFeatures`, `EntityBot` | `exercises/lesson_05.ex` |
-| **06** | [Rung 6: Multi-Ply MCTS & Super-Teacher](lessons/06_mcts_and_super_teacher.md) | SO-ISMCTS, PUCT, minimax sign-flip, wave batching & virtual loss, belief weights, Product-of-Experts ensembles, DAgger, breaking the imitation ceiling | `MctsBot`, `SelfPlay`, `blend_scorers` | `exercises/lesson_06.ex` |
+| **06** | [Rung 6: Multi-Ply MCTS & Super-Teacher](lessons/06_mcts_and_super_teacher.md) | SO-ISMCTS, PUCT, minimax sign-flip, wave batching & virtual loss, belief weights, Product-of-Experts ensembles, DAgger, breaking the imitation ceiling | `MctsBot` & `SelfPlay` *(retired, git `b2c6209`)*, `blend_scorers` | `exercises/lesson_06.ex` |
 | **07** | [Rung 7: Structural Grounding & OOD](lessons/07_structural_grounding.md) | Entity-binding bottleneck under card-name anonymization, sparse 4-bit link graphs, `:u8` bitmask unpacking, per-head attention bias, linked-entity gather, zero-shot OOD | `EntityLinkBot`, `EntityFeatures` v2 | `exercises/lesson_07.ex` |
-| **08** | [Zero-Imitation Pure RL](lessons/08_zero_imitation_pure_rl.md) | Tabula rasa RL, Gumbel exploration, credit assignment & Advantage ($z - V(s)$), Counterfactual AWR, self-play leagues, tactical-only ExIt, replay buffer drift | `PureRl`, ETS trajectories | `exercises/lesson_08.ex` |
+| **08** | [Zero-Imitation Pure RL](lessons/08_zero_imitation_pure_rl.md) | Tabula rasa RL, Gumbel exploration, credit assignment & Advantage ($z - V(s)$), Counterfactual AWR, self-play leagues, tactical-only ExIt, replay buffer drift | `PureRl` *(retired, git `b2c6209`)*, ETS trajectories | `exercises/lesson_08.ex` |
 | **09** | [Evaluation, DeckLab & Production Eng.](lessons/09_evaluation_and_engineering.md) | Mirror-paired duplicate bridge, paired A/B & exact two-sided McNemar test, 17Lands (`OH`/`GIH`/`IWD`) & selection bias, 2-stage tuning, flat `f32` streaming & VRAM hygiene, debugging field guide | `Bench`, `DeckLab`, `:binary.part/3` | `exercises/lesson_09.ex` |
 
 ---

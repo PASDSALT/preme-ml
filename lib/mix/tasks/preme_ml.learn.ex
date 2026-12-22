@@ -36,11 +36,13 @@ defmodule Mix.Tasks.PremeMl.Learn do
     {1, "01_classical_linear_models.md", "Rung 1: Linear Models, Logs, Logits & KL"},
     {2, "02_neural_networks_and_sets.md", "Rung 2: Neural Nets, Gradients & Set-Context"},
     {3, "03_pretrained_embeddings.md", "Rung 3: Pretrained Embeddings (BumblebeeBot)"},
-    {4, "04_tactical_search.md", "Rung 4: Tactical Search & Combat Minimax (IsmctsBot)"},
+    {4, "04_tactical_search.md",
+     "Rung 4: Tactical Search & Combat Minimax (IsmctsBot — retired, git b2c6209)"},
     {5, "05_entity_attention.md", "Rung 5: Entity-Attention Transformers (EntityBot)"},
-    {6, "06_mcts_and_super_teacher.md", "Rung 6: Multi-Ply MCTS & Super-Teacher (MctsBot)"},
+    {6, "06_mcts_and_super_teacher.md",
+     "Rung 6: Multi-Ply MCTS & Super-Teacher (MctsBot — retired, git b2c6209)"},
     {7, "07_structural_grounding.md", "Rung 7: Structural Grounding & OOD (EntityLinkBot)"},
-    {8, "08_zero_imitation_pure_rl.md", "Zero-Imitation Pure RL (PureRl)"},
+    {8, "08_zero_imitation_pure_rl.md", "Zero-Imitation Pure RL (PureRl — retired, git b2c6209)"},
     {9, "09_evaluation_and_engineering.md", "Evaluation, Binomial Stats, DeckLab & Streaming"}
   ]
 
@@ -144,10 +146,13 @@ defmodule Mix.Tasks.PremeMl.Learn do
       pad = String.pad_leading(Integer.to_string(num), 2, "0")
 
       Mix.shell().info(
-        "  Lesson #{pad} | #{String.pad_trailing(title, 52)} | learn/lessons/#{file}"
+        "  Lesson #{pad} | #{String.pad_trailing(title, 76)} | learn/lessons/#{file}"
       )
     end)
 
-    Mix.shell().info("\nRun `mix preme_ml.learn --lesson 0` to check your first exercise.\n")
+    Mix.shell().info(
+      "\nNote: Lessons 04, 06, and 08 teach retired modules removed from lib/ (preserved in git at b2c6209); their self-contained exercises still run.\n" <>
+        "Run `mix preme_ml.learn --lesson 0` to check your first exercise.\n"
+    )
   end
 end

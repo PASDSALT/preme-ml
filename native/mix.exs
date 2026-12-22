@@ -16,7 +16,9 @@ defmodule PremeNative.MixProject do
         {:preme, path: Path.expand(path), override: true}
 
       _ ->
-        {:preme, git: "https://github.com/PASDSALT/preme.git", ref: "2a308c8467c4affc30fd6fb053c58915cf3e6d30"}
+        {:preme,
+         git: "https://github.com/PASDSALT/preme.git",
+         ref: "2a308c8467c4affc30fd6fb053c58915cf3e6d30"}
     end
   end
 end

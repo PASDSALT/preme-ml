@@ -260,7 +260,7 @@ defmodule PremeMl.AxonBot do
             "score" ->
               q_text = Map.get(q, "instructions", "")
               p = score_noul(runtime, proj, viewer_id, kind, q_text)
-              {qk, %{"score" => 1.0 + 4.0 * p}}
+              {qk, %{"score" => PremeMl.prob_to_score(p)}}
           end
         end)
 

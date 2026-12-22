@@ -960,7 +960,7 @@ defmodule PremeMl.EntityBot do
 
             "score" ->
               p = score_noul(runtime, proj, viewer_id, kind, Map.get(q, "instructions", ""))
-              {qk, %{"score" => 1.0 + 4.0 * p}}
+              {qk, %{"score" => PremeMl.prob_to_score(p)}}
           end
         end)
 
@@ -1010,7 +1010,7 @@ defmodule PremeMl.EntityBot do
                   acc + w * score_noul(rt, proj, viewer_id, kind, q_text)
                 end)
 
-              {qk, %{"score" => 1.0 + 4.0 * p}}
+              {qk, %{"score" => PremeMl.prob_to_score(p)}}
           end
         end)
 
@@ -1072,7 +1072,8 @@ defmodule PremeMl.EntityBot do
               logits =
                 Enum.map(keys, fn k ->
                   Enum.reduce(results, 0.0, fn {ans, w}, acc ->
-                    p = get_in(ans, [qk, "probabilities", k]) || 1.0e-5
+                    probs_map = ans |> Map.fetch!(qk) |> Map.fetch!("probabilities")
+                    p = Map.fetch!(probs_map, k)
                     acc + w * :math.log(max(p, 1.0e-7))
                   end)
                 end)
@@ -1083,7 +1084,8 @@ defmodule PremeMl.EntityBot do
             "noul" ->
               p =
                 Enum.reduce(results, 0.0, fn {ans, w}, acc ->
-                  acc + w * (get_in(ans, [qk, "noul"]) || 0.5)
+                  val = ans |> Map.fetch!(qk) |> Map.fetch!("noul")
+                  acc + w * val
                 end)
 
               {qk, %{"noul" => p}}
@@ -1091,7 +1093,8 @@ defmodule PremeMl.EntityBot do
             "score" ->
               s =
                 Enum.reduce(results, 0.0, fn {ans, w}, acc ->
-                  acc + w * (get_in(ans, [qk, "score"]) || 3.0)
+                  val = ans |> Map.fetch!(qk) |> Map.fetch!("score")
+                  acc + w * val
                 end)
 
               {qk, %{"score" => s}}

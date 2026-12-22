@@ -29,6 +29,7 @@ defmodule PremeMl.DeckLab do
   alias Preme.Deck, as: EngineDeck
   alias Preme.Deck.Pool
   alias PremeAgents.Decks.Deck
+  alias PremeMl.RunLedger
 
   @doc """
   Applies card removals and additions to a `%PremeAgents.Decks.Deck{}`,
@@ -146,8 +147,10 @@ defmodule PremeMl.DeckLab do
       |> Enum.flat_map(fn {{opp_id, opp_deck}, o_idx} ->
         for pair_idx <- 1..pairs, seat_swap <- [false, true] do
           seed = seed_base + o_idx * 10_000 + pair_idx
+          my_seat = if seat_swap, do: "seat2", else: "seat1"
 
           %{
+            game_id: "decklab-#{opp_id}-p#{pair_idx}-#{my_seat}",
             key: {opp_id, pair_idx, seat_swap},
             opp_id: opp_id,
             opp_deck: opp_deck,
@@ -158,26 +161,37 @@ defmodule PremeMl.DeckLab do
         end
       end)
 
+    jobs_by_id = Map.new(jobs, &{&1.game_id, &1})
     t0 = System.monotonic_time(:millisecond)
 
-    games =
-      jobs
-      |> Task.async_stream(
-        fn job ->
+    ledger_out =
+      RunLedger.run_pool(
+        jobs,
+        fn job, _attempt_id ->
           run_playtest_game(deck, job, setup, pilot, opp_pilot, max_turns, collect_cards?)
         end,
+        ledger_dir: nil,
         max_concurrency: max_conc,
-        ordered: false,
-        timeout: timeout_ms,
-        on_timeout: :kill_task
+        timeout_ms: timeout_ms
       )
-      |> Enum.flat_map(fn
-        {:ok, {:ok, g}} -> [g]
-        _ -> []
+
+    games = ledger_out.results
+
+    failures =
+      Enum.map(ledger_out.failures, fn f ->
+        job = Map.fetch!(jobs_by_id, f.game_id)
+
+        Map.merge(f, %{
+          key: job.key,
+          opp_id: job.opp_id,
+          pair_idx: job.pair_idx,
+          seat_swap: job.seat_swap,
+          seed: job.seed
+        })
       end)
 
     elapsed_s = Float.round((System.monotonic_time(:millisecond) - t0) / 1000.0, 1)
-    summary = summarize_games(deck, games, elapsed_s)
+    summary = summarize_games(deck, games, length(jobs), failures, elapsed_s)
     card_stats = if collect_cards?, do: card_impact_report(deck, games), else: []
 
     Map.put(summary, :card_stats, card_stats)
@@ -267,16 +281,18 @@ defmodule PremeMl.DeckLab do
     max_conc = Keyword.get(opts, :max_concurrency, 8)
     max_turns = Keyword.get(opts, :max_turns, 60)
 
-    valid_variants =
-      candidate_specs
-      |> Enum.flat_map(fn spec ->
+    {valid_variants_rev, rejected_candidates_rev} =
+      Enum.reduce(candidate_specs, {[], []}, fn spec, {ok_acc, err_acc} ->
         label = Map.get(spec, :label) || Map.get(spec, :name) || "swap"
 
         case apply_swaps(base_deck, pool, Map.put(spec, :name, label)) do
-          {:ok, v_deck} -> [{label, v_deck, spec}]
-          {:error, _} -> []
+          {:ok, v_deck} -> {[{label, v_deck, spec} | ok_acc], err_acc}
+          {:error, reason} -> {ok_acc, [{label, reason} | err_acc]}
         end
       end)
+
+    valid_variants = Enum.reverse(valid_variants_rev)
+    rejected_candidates = Enum.reverse(rejected_candidates_rev)
 
     screen =
       compare_variants(
@@ -296,21 +312,22 @@ defmodule PremeMl.DeckLab do
     spec_by_label = Map.new(valid_variants, fn {l, _d, s} -> {l, s} end)
 
     # Greedily compose top non-conflicting positive swaps
-    {tuned_deck, applied_specs} =
+    {tuned_deck, applied_specs, skipped_swaps_rev} =
       screen.variants
       |> Enum.filter(&(&1.delta_pp >= min_delta))
-      |> Enum.reduce({base_deck, []}, fn v, {cur_deck, applied} ->
+      |> Enum.reduce({base_deck, [], []}, fn v, {cur_deck, applied, skipped} ->
         if length(applied) >= max_swaps do
-          {cur_deck, applied}
+          {cur_deck, applied, skipped}
         else
           spec = Map.fetch!(spec_by_label, v.label)
 
           case apply_swaps(cur_deck, pool, Map.put(spec, :name, "#{base_deck.name} (Tuned)")) do
             {:ok, next_deck} ->
-              {next_deck, applied ++ [%{label: v.label, delta_pp: v.delta_pp, spec: spec}]}
+              {next_deck, applied ++ [%{label: v.label, delta_pp: v.delta_pp, spec: spec}],
+               skipped}
 
-            {:error, _} ->
-              {cur_deck, applied}
+            {:error, reason} ->
+              {cur_deck, applied, [{v.label, reason} | skipped]}
           end
         end
       end)
@@ -338,6 +355,8 @@ defmodule PremeMl.DeckLab do
       base_deck: base_deck,
       tuned_deck: tuned_deck,
       applied_swaps: applied_specs,
+      rejected_candidates: rejected_candidates,
+      skipped_swaps: Enum.reverse(skipped_swaps_rev),
       screen: screen,
       verification: verification
     }
@@ -406,23 +425,37 @@ defmodule PremeMl.DeckLab do
 
   @doc "Formats a paired variant comparison table as readable text."
   def format_comparison(%{base_deck: base_deck, base: base, variants: variants}) do
+    base_failed = Map.get(base, :failed_games, 0)
+
     header =
       "=== DeckLab Paired Comparison: #{base_deck.name} ===\n" <>
         "  Base: #{base.wins}-#{base.losses}-#{base.draws} (#{base.win_pct}%) | " <>
-        "mull=#{base.mull_rate}% | screw=#{base.screw_rate}% | avg_t=#{base.avg_turns} | #{base.elapsed_s}s\n"
+        "mull=#{base.mull_rate}% | screw=#{base.screw_rate}% | avg_t=#{base.avg_turns} | " <>
+        "failed=#{base_failed} | #{base.elapsed_s}s\n"
 
     rows =
       Enum.map_join(variants, "\n", fn v ->
         sign = if v.delta_pp >= 0, do: "+", else: ""
         p_str = :io_lib.format("~.4f", [v.paired.mcnemar_p]) |> IO.iodata_to_binary()
+        v_failed = Map.get(v.result, :failed_games, 0)
 
         "  #{String.pad_trailing(v.label, 34)} | #{v.result.wins}-#{v.result.losses}-#{v.result.draws} " <>
           "(#{v.result.win_pct}%, #{sign}#{v.delta_pp} pp) | " <>
           "flips +#{v.paired.flips_won}/-#{v.paired.flips_lost} (p=#{p_str}) | " <>
-          "mull=#{v.result.mull_rate}% | screw=#{v.result.screw_rate}%"
+          "mull=#{v.result.mull_rate}% | screw=#{v.result.screw_rate}% | failed=#{v_failed}"
       end)
 
-    header <> rows
+    failure_lines =
+      ([{"Base", Map.get(base, :failures, [])}] ++
+         Enum.map(variants, fn v -> {v.label, Map.get(v.result, :failures, [])} end))
+      |> Enum.flat_map(fn {tag, fs} ->
+        Enum.map(fs, fn f -> "  FAILED [#{tag}] #{f.game_id} [#{f.status}]: #{f.reason}" end)
+      end)
+
+    case failure_lines do
+      [] -> header <> rows
+      lines -> header <> rows <> "\n" <> Enum.join(lines, "\n")
+    end
   end
 
   @doc "Formats a 17Lands-style per-card impact table (OH WR / GIH WR / IWD)."
@@ -509,62 +542,69 @@ defmodule PremeMl.DeckLab do
         seat2_client_opts: Map.get(p2, :client_opts, [])
       ] ++ setup
 
-    try do
-      if collect_cards? do
-        case PremeAgents.record(d1, d2, play_opts) do
-          {:ok, replay} ->
-            res = replay.result
-            outcome = classify_outcome(res.winner_player_id, my_seat)
-            tel = extract_telemetry(replay, my_seat)
+    if collect_cards? do
+      case PremeAgents.record(d1, d2, play_opts) do
+        {:ok, replay} ->
+          res = replay.result
+          outcome = classify_outcome(res.winner_player_id, my_seat)
+          tel = extract_telemetry(replay, my_seat)
+          s1_fb = get_in(res.seat_stats, ["seat1", :fallbacks]) || 0
+          s2_fb = get_in(res.seat_stats, ["seat2", :fallbacks]) || 0
 
-            {:ok,
-             %{
-               key: job.key,
-               opp_id: job.opp_id,
-               seed: job.seed,
-               my_seat: my_seat,
-               outcome: outcome,
-               turn_count: res.turn_count,
-               ended_reason: res.ended_reason,
-               fallbacks: get_in(res.seat_stats, [my_seat, :fallbacks]) || 0,
-               mulligans: tel.mulligans,
-               screwed?: tel.screwed?,
-               flooded?: tel.flooded?,
-               oh_cards: tel.oh_cards,
-               gih_cards: tel.gih_cards,
-               played_turns: tel.played_turns
-             }}
+          {:ok,
+           %{
+             key: job.key,
+             opp_id: job.opp_id,
+             seed: job.seed,
+             my_seat: my_seat,
+             outcome: outcome,
+             turn_count: res.turn_count,
+             ended_reason: res.ended_reason,
+             fallbacks: s1_fb + s2_fb,
+             my_fallbacks: get_in(res.seat_stats, [my_seat, :fallbacks]) || 0,
+             substitutions: Map.get(res, :substitutions, 0),
+             findings_count: Map.get(res, :findings_count, 0),
+             mulligans: tel.mulligans,
+             screwed?: tel.screwed?,
+             flooded?: tel.flooded?,
+             oh_cards: tel.oh_cards,
+             gih_cards: tel.gih_cards,
+             played_turns: tel.played_turns
+           }}
 
-          {:error, reason} ->
-            {:error, reason}
-        end
-      else
-        case PremeAgents.play(d1, d2, play_opts) do
-          {:ok, res} ->
-            {:ok,
-             %{
-               key: job.key,
-               opp_id: job.opp_id,
-               seed: job.seed,
-               my_seat: my_seat,
-               outcome: classify_outcome(res.winner_player_id, my_seat),
-               turn_count: res.turn_count,
-               ended_reason: res.ended_reason,
-               fallbacks: get_in(res.seat_stats, [my_seat, :fallbacks]) || 0,
-               mulligans: 0,
-               screwed?: false,
-               flooded?: false,
-               oh_cards: MapSet.new(),
-               gih_cards: MapSet.new(),
-               played_turns: %{}
-             }}
-
-          {:error, reason} ->
-            {:error, reason}
-        end
+        {:error, reason} ->
+          {:error, reason}
       end
-    rescue
-      e -> {:error, e}
+    else
+      case PremeAgents.play(d1, d2, play_opts) do
+        {:ok, res} ->
+          s1_fb = get_in(res.seat_stats, ["seat1", :fallbacks]) || 0
+          s2_fb = get_in(res.seat_stats, ["seat2", :fallbacks]) || 0
+
+          {:ok,
+           %{
+             key: job.key,
+             opp_id: job.opp_id,
+             seed: job.seed,
+             my_seat: my_seat,
+             outcome: classify_outcome(res.winner_player_id, my_seat),
+             turn_count: res.turn_count,
+             ended_reason: res.ended_reason,
+             fallbacks: s1_fb + s2_fb,
+             my_fallbacks: get_in(res.seat_stats, [my_seat, :fallbacks]) || 0,
+             substitutions: Map.get(res, :substitutions, 0),
+             findings_count: Map.get(res, :findings_count, 0),
+             mulligans: 0,
+             screwed?: false,
+             flooded?: false,
+             oh_cards: MapSet.new(),
+             gih_cards: MapSet.new(),
+             played_turns: %{}
+           }}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
     end
   end
 
@@ -690,7 +730,7 @@ defmodule PremeMl.DeckLab do
     }
   end
 
-  defp summarize_games(deck, games, elapsed_s) do
+  defp summarize_games(deck, games, scheduled_games, failures, elapsed_s) do
     wins = Enum.count(games, &(&1.outcome == :win))
     losses = Enum.count(games, &(&1.outcome == :loss))
     draws = Enum.count(games, &(&1.outcome == :draw))
@@ -714,10 +754,15 @@ defmodule PremeMl.DeckLab do
       if n > 0, do: Float.round(Enum.sum(Enum.map(games, & &1.turn_count)) / n, 1), else: 0.0
 
     fallbacks = Enum.sum(Enum.map(games, & &1.fallbacks))
+    substitutions = Enum.sum(Enum.map(games, & &1.substitutions))
+    findings = Enum.sum(Enum.map(games, & &1.findings_count))
 
     %{
       deck_name: deck.name,
+      scheduled_games: scheduled_games,
       total_games: n,
+      failed_games: length(failures),
+      failures: failures,
       wins: wins,
       losses: losses,
       draws: draws,
@@ -727,6 +772,8 @@ defmodule PremeMl.DeckLab do
       flood_rate: pct(flood_games, n),
       avg_turns: avg_turns,
       fallbacks: fallbacks,
+      substitutions: substitutions,
+      findings: findings,
       elapsed_s: elapsed_s,
       by_opp: by_opp,
       games: games

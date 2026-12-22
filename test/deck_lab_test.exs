@@ -58,9 +58,18 @@ defmodule PremeMl.DeckLabTest do
         collect_card_stats?: true
       )
 
+    assert cmp.base.scheduled_games == 4
     assert cmp.base.total_games == 4
+    assert cmp.base.failed_games == 0
+    assert cmp.base.failures == []
     assert cmp.base.fallbacks == 0
+    assert cmp.base.substitutions == 0
+    assert cmp.base.findings == 0
     assert length(cmp.variants) == 1
+    assert hd(cmp.variants).result.failed_games == 0
+    assert hd(cmp.variants).result.failures == []
+    assert hd(cmp.variants).result.fallbacks == 0
+    assert hd(cmp.variants).result.substitutions == 0
     assert length(cmp.base.card_stats) > 0
 
     # Ensure 17Lands telemetry captured opening hand & GIH counts
@@ -83,7 +92,11 @@ defmodule PremeMl.DeckLabTest do
       )
 
     assert length(tuned.applied_swaps) == 1
+    assert tuned.rejected_candidates == []
+    assert tuned.skipped_swaps == []
     assert tuned.verification != nil
+    assert tuned.verification.base.failed_games == 0
+    assert tuned.verification.base.fallbacks == 0
     assert tuned.tuned_deck.total_cards == deck1.total_cards
   end
 end

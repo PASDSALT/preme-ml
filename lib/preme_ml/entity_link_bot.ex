@@ -730,7 +730,7 @@ defmodule PremeMl.EntityLinkBot do
 
             "score" ->
               p = score_noul(runtime, proj, viewer_id, kind, Map.get(q, "instructions", ""))
-              {qk, %{"score" => 1.0 + 4.0 * p}}
+              {qk, %{"score" => PremeMl.prob_to_score(p)}}
           end
         end)
 
