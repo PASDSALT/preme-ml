@@ -5,6 +5,14 @@ defmodule PremeMl.NativeNNTest do
   alias PremeMl.Native.State
   alias PremeMl.NativeNN.{Runtime, Tensorizer, Trainer}
 
+  test "policy and value model initialization respects the supplied seed" do
+    for init <- [&Trainer.init_bundle/1, &Trainer.init_value_bundle/1] do
+      params = init.(preset: :tiny, seed: 31).params
+      assert params == init.(preset: :tiny, seed: 31).params
+      refute params == init.(preset: :tiny, seed: 32).params
+    end
+  end
+
   defp card_node(overrides) do
     Map.merge(
       %{

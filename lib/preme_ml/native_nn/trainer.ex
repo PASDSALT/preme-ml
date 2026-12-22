@@ -27,11 +27,9 @@ defmodule PremeMl.NativeNN.Trainer do
     seed = Keyword.get(opts, :seed, 42)
     model = Model.build_policy_value_model(preset: cfg)
     mode = if (cfg[:dropout] || 0.0) > 0.0, do: :train, else: :inference
-    {init_fn, _predict_fn} = Axon.build(model, mode: mode, compiler: compiler)
+    {init_fn, _predict_fn} = Axon.build(model, mode: mode, compiler: compiler, seed: seed)
 
     dummy_inputs = dummy_batch(1, 32, 16)
-    # Seed Erlang PRNG deterministically before Axon initialization
-    _ = :rand.seed(:exsss, {seed, seed + 1, seed + 2})
     params = init_fn.(dummy_inputs, Axon.ModelState.empty())
 
     %{
@@ -275,10 +273,9 @@ defmodule PremeMl.NativeNN.Trainer do
     seed = Keyword.get(opts, :seed, 42)
     model = Model.build_value_model(preset: cfg)
     mode = if (cfg[:dropout] || 0.0) > 0.0, do: :train, else: :inference
-    {init_fn, _predict_fn} = Axon.build(model, mode: mode, compiler: compiler)
+    {init_fn, _predict_fn} = Axon.build(model, mode: mode, compiler: compiler, seed: seed)
 
     dummy_inputs = dummy_value_batch(1, 32)
-    _ = :rand.seed(:exsss, {seed, seed + 1, seed + 2})
     params = init_fn.(dummy_inputs, Axon.ModelState.empty())
 
     %{
