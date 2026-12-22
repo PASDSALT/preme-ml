@@ -1,5 +1,5 @@
 %{
-  "preme": {:git, "https://github.com/PASDSALT/preme.git", "6545078f72023d371acb2dc9779df73dedef97ba", [ref: "6545078f72023d371acb2dc9779df73dedef97ba"]},
+  "preme": {:git, "https://github.com/PASDSALT/preme.git", "2a308c8467c4affc30fd6fb053c58915cf3e6d30", [ref: "2a308c8467c4affc30fd6fb053c58915cf3e6d30"]},
   "yamerl": {:hex, :yamerl, "0.10.0", "4ff81fee2f1f6a46f1700c0d880b24d193ddb74bd14ef42cb0bcf46e81ef2f8e", [:rebar3], [], "hexpm", "346adb2963f1051dc837a2364e4acf6eb7d80097c0f53cbdc3046ec8ec4b4e6e"},
   "yaml_elixir": {:hex, :yaml_elixir, "2.13.1", "61d47ba4d93731118ae9bd8f5c471979667f05f3fa2aaeb961aebb4932313dea", [:mix], [{:yamerl, "~> 0.10", [hex: :yamerl, repo: "hexpm", optional: false]}], "hexpm", "39744624c4521281e9ede8f5b8f7bf54654f874ec0626606ffe0f86e5c1e72b6"},
 }

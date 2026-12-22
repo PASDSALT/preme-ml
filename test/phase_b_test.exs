@@ -448,7 +448,27 @@ defmodule PremeMl.PhaseBTest do
       ]
     }
 
+    # An accepted cast can be rolled back by a later automatic payment step.
+    undone = %{
+      hd(replay.beats)
+      | index: 3,
+        seq: 4,
+        decision: Map.put(base_dec, :rolled_back_by, 8)
+    }
+
+    replay = %{replay | beats: replay.beats ++ [undone]}
     {:ok, _} = Replay.save!(replay, replay_path)
+
+    assert %{games: 0, rejected: [{^replay_path, :missing_verification}]} =
+             Dataset.extract([run_dir])
+
+    # Synthetic receipt isolates the label filters. Real v4 verification is covered by BenchRecordingTest.
+    hash = :crypto.hash(:sha256, File.read!(replay_path)) |> Base.encode16(case: :lower)
+
+    File.write!(
+      replay_path <> ".verification.json",
+      Jason.encode!(%{version: 2, status: "verified", sha256: hash, store_digest: "fixture"})
+    )
 
     ds_default = Dataset.extract([run_dir])
     assert length(ds_default.policy_train) + length(ds_default.policy_val) == 1

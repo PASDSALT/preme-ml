@@ -6,7 +6,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
   Safeguards:
     * Replays each game through `PremeAgents.play/3` with strict alignment checks
-      (matching viewer, kind, questions, and observation — dropping diverged suffixes).
+      (matching viewer, kind, questions, and observation — discarding the entire game on divergence).
     * Uses `PremeMl.NativeState.labels/2` for exact probability alignment (never
       greedy pretty-text joins).
     * Handles `metric: :yes_no` directly (`:mulligan`, `:confirm_may`, `:choose_kicker`,
@@ -19,7 +19,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
       held-out `beat-gemini/final`).
   """
 
-  alias PremeAgents.Replay
+  alias PremeMl.RecordingGate
   alias PremeMl.Native.State
   alias PremeMl.NativeState
 
@@ -59,6 +59,8 @@ defmodule PremeMl.NativeNN.TeacherBridge do
     max_replays = Keyword.get(opts, :max_replays, :all)
     include_substituted? = Keyword.get(opts, :include_substituted?, false)
 
+    digest = Preme.CardStore.snapshot_digest(setup[:card_store])
+
     selected_paths =
       paths
       |> Enum.sort()
@@ -68,7 +70,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
       selected_paths
       |> Task.async_stream(
         fn path ->
-          extract_one(path, matches, setup, teachers, include_substituted?)
+          extract_one(path, matches, setup, teachers, include_substituted?, digest)
         end,
         max_concurrency: concurrency,
         timeout: 180_000,
@@ -284,8 +286,8 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
   # --- Single Replay Recovery ---
 
-  defp extract_one(path, matches, setup, teachers, include_substituted?) do
-    case Replay.load(path) do
+  defp extract_one(path, matches, setup, teachers, include_substituted?, digest) do
+    case RecordingGate.load(path, digest) do
       {:ok, r} ->
         winner = get_in(r, [:result, :winner_player_id])
         outcome = get_in(r, [:result, :outcome])
@@ -309,8 +311,8 @@ defmodule PremeMl.NativeNN.TeacherBridge do
           end
         end
 
-      _ ->
-        {:ok, split_for_path(path), :load_error, [], []}
+      {:error, reason} ->
+        {:ok, split_for_path(path), {:verification_failed, reason}, [], []}
     end
   end
 
@@ -386,7 +388,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
             Map.get(d, :substituted?, false) == true or not is_nil(Map.get(d, :recovery))
 
           if teacher_allowed?(d.backend, teachers) and chosen_key_or_bool != nil and
-               (include_substituted? or not substituted?) do
+               is_nil(Map.get(d, :rolled_back_by)) and (include_substituted? or not substituted?) do
             vt = if req.proj.viewer_id == winner, do: 1.0, else: 0.0
             new_rows = convert_decision(req, d, chosen_key_or_bool, store, vt)
 
@@ -435,7 +437,11 @@ defmodule PremeMl.NativeNN.TeacherBridge do
     Process.delete(ref_rows)
     Process.delete(ref_ev)
 
-    {:ok, split_for_path(path), status, rows, extra_v}
+    if status == :complete do
+      {:ok, split_for_path(path), status, rows, extra_v}
+    else
+      {:ok, split_for_path(path), status, [], []}
+    end
   end
 
   defp convert_decision(req, d, chosen_val, store, vt) do

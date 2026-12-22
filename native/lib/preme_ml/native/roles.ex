@@ -30,6 +30,7 @@ defmodule PremeMl.Native.Roles do
 
   def resolve(%{kind: :declare_blockers, source: id}, nil), do: {:hold, id, nil}
   def resolve(%{kind: :declare_blockers, source: id}, [aid]), do: {:block, id, {:object, aid}}
+  def resolve(%{kind: :declare_blockers, source: id}, [aid | _]), do: {:block, id, {:object, aid}}
 
   def resolve(%{kind: :choose_targets, source: id}, []), do: {:hold, id, nil}
   def resolve(%{kind: :choose_targets, source: id}, nil), do: {:hold, id, nil}

@@ -1,12 +1,17 @@
 defmodule PremeMl.Native.Playout do
   @moduledoc """
   Engine stepping, full-game playouts, and value-bootstrapped horizon rollouts
-  with Runner-faithful mana payment, cancellation rollback, per-viewer filtered
-  events, trivial prompt handling, and pluggable per-seat policies.
+  backed by `Preme.Playtest.Auto`, `Preme.Playtest.Session`, and
+  `Preme.Engine.quiescent?/1`.
+
+  All automatic passes, trivial prompts, mana payment (`:auto` -> `:all_sources`
+  -> `:cancel`), and root cancellation/rollback tracking delegate directly to
+  PREME's engine contracts.
   """
-  alias Preme.{Engine, Events, PaymentPlanner, Projection, Prompt, Zones}
-  alias Preme.Playtest.{Policy, Runner}
+  alias Preme.{Engine, Events, PaymentPlanner, Projection, Prompt}
+  alias Preme.Playtest.{Attempt, Auto, Policy, Runner, Session}
   alias Preme.Playtest.Policy.Heuristic
+  alias Preme.Prompt.StackContext
 
   @doc """
   Executes a single engine action, rejecting if the engine returns an error or
@@ -34,17 +39,23 @@ defmodule PremeMl.Native.Playout do
           Engine.handle_action(g, pid, action, card_store: store)
       end
 
+    target = if allow_cancel?, do: :replay, else: cancel_target(g, action)
+
     case result do
-      {:ok, next, events} -> check(next, events, allow_cancel?)
-      {:awaiting_input, _, _, next, events} -> check(next, events, allow_cancel?)
+      {:ok, next, events} -> check(next, events, target)
+      {:awaiting_input, _, _, next, events} -> check(next, events, target)
       {:error, _} -> {:error, :rejected}
     end
   end
 
-  defp check(next, events, true), do: {:ok, next, events}
+  # A nested cast can emit CastSpell before the outer cancellation reverses it.
+  defp cancel_target(_, {:activate_mana_ability, oid, aid}), do: {:mana_ability, oid, aid}
+  defp cancel_target(g, _), do: StackContext.action_id(g.pending_prompt)
 
-  defp check(next, events, false) do
-    if Events.cancelled?(events), do: {:error, :cancelled}, else: {:ok, next}
+  defp check(next, events, :replay), do: {:ok, next, events}
+
+  defp check(next, events, target) do
+    if Events.cancelled?(events, target), do: {:error, :cancelled}, else: {:ok, next}
   end
 
   @doc """
@@ -55,21 +66,23 @@ defmodule PremeMl.Native.Playout do
   def points(world, viewer, action, store, budget, opts \\ []) do
     policies = normalize_policies(world.turn_order, opts[:policies], store)
 
-    with {:ok, gs, events} <- do_step_reject_cancel(world, viewer, action, store) do
-      acc = init_acc(policies, store, budget - 1, world, gs, events, action)
-      continue_terminal(gs, viewer, acc)
+    case start_root(world, viewer, action, store, policies, budget - 1) do
+      {:ok, gs, session, acc} ->
+        continue_terminal(gs, viewer, session, acc)
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
   @doc """
   Value-bootstrapped short-horizon rollout from `world` after applying `action`.
-  Advances with pluggable per-seat policies until one of:
-    * Root action cancels during payment/sub-prompts -> `{:error, :cancelled}`
-      (prevents unaffordable spells from masquerading as valid quiescent leaves!)
+  Advances via `Preme.Playtest.Auto.advance/3` + `Preme.Playtest.Session` with
+  pluggable per-seat policies until one of:
+    * Root action cancels (immediately or during sub-prompts/payment) -> `{:error, :cancelled}`
     * Game finishes -> `{:terminal, points}` (`1.0` / `0.5` / `0.0` for `viewer`)
     * Tactical quiescence reached (`quiescent?: true`, default) after root commit
-      and at least `min_steps` transitions: `pending_prompt == nil`, empty stack,
-      and `phase != :combat` -> `{:leaf, game_state}`
+      and at least `min_steps` transitions (`Preme.Engine.quiescent?/1`) -> `{:leaf, game_state}`
     * `horizon` engine steps elapsed (after root commit) -> `{:leaf, game_state}`
     * Unrecoverable stall -> `{:error, reason}`
   """
@@ -79,43 +92,341 @@ defmodule PremeMl.Native.Playout do
     quiescent? = Keyword.get(opts, :quiescent?, true)
     policies = normalize_policies(world.turn_order, opts[:policies], store)
 
-    case do_step(world, viewer, action, store, true) do
+    case start_root(world, viewer, action, store, policies, horizon) do
+      {:ok, gs, session, acc} ->
+        continue_horizon(gs, viewer, session, acc, 1, min_steps, quiescent?)
+
       {:error, reason} ->
         {:error, reason}
+    end
+  end
 
-      {:ok, gs, events} ->
-        if Events.cancelled?(events) do
-          {:error, :cancelled}
+  defp start_root(world, viewer, action, store, policies, budget) do
+    {result, rec, session} =
+      Session.run(Session.new(), world, viewer, action,
+        card_store: store,
+        source: :policy,
+        decision_ref: :root
+      )
+
+    with {:ok, gs, evs} <- result,
+         {:ok, _} <- check(gs, evs, cancel_target(world, action)) do
+      acc =
+        %{
+          policies: policies,
+          store: store,
+          left: budget,
+          steps_this_turn: 0,
+          last_turn: gs.turn_number,
+          root_attempt: rec.attempt_index,
+          recent_events: Map.new(gs.turn_order, &{&1, []})
+        }
+        |> record_filtered_events(world, gs, evs)
+
+      {:ok, gs, session, acc}
+    else
+      {:error, :cancelled} -> {:error, :cancelled}
+      _ -> {:error, :rejected}
+    end
+  end
+
+  defp root_open?(%Session{frames: frames}, root_idx) do
+    Enum.any?(frames, &(&1.root == root_idx))
+  end
+
+  defp root_cancelled?(attempts, root_idx) when is_list(attempts) do
+    Enum.any?(attempts, fn
+      %{outcome: {:cancelled, %{root_attempt: ^root_idx}}} -> true
+      %{outcome: {:cancelled, %{rolled_back_attempts: rb}}} -> root_idx in rb
+      _ -> false
+    end)
+  end
+
+  defp continue_terminal(%{status: :finished, outcome: outcome}, viewer, _session, _acc),
+    do: outcome_points(outcome, viewer)
+
+  defp continue_terminal(_g, _viewer, _session, %{left: left}) when left <= 0,
+    do: {:error, :limit}
+
+  defp continue_terminal(g, viewer, session, acc) do
+    {stop, session2} =
+      Auto.advance(g, session,
+        card_store: acc.store,
+        max_steps: acc.left,
+        smart_pass?: false
+      )
+
+    case stop do
+      {:finished, next_g, _attempts, _evs} ->
+        outcome_points(next_g.outcome, viewer)
+
+      {:decision_needed, d, next_g, _attempts, evs} ->
+        step_delta = max(0, session2.step - session.step)
+        acc2 = advance_bookkeeping(acc, g, next_g, evs, step_delta)
+
+        if acc2.left <= 0 do
+          {:error, :limit}
         else
-          root_committed? = root_committed_now?(gs, viewer)
+          case apply_policy_decision(next_g, d, session2, acc2) do
+            {:ok, next2, session3, acc3, _recs} ->
+              continue_terminal(next2, viewer, session3, acc3)
 
-          acc =
-            init_acc(policies, store, horizon, world, gs, events, action)
-            |> Map.put(:root_committed?, root_committed?)
-            |> Map.put(:root_viewer, viewer)
-
-          continue_horizon(gs, viewer, acc, 1, min_steps, quiescent?)
+            {:error, reason} ->
+              {:error, reason}
+          end
         end
+
+      {:stalled, :step_limit, _next_g, _attempts, _evs} ->
+        {:error, :limit}
+
+      {:stalled, reason, _next_g, _attempts, _evs} ->
+        {:error, reason}
+
+      {:crashed, reason, _next_g, _attempts, _evs} ->
+        {:error, reason}
     end
   end
 
-  defp root_committed_now?(gs, viewer) do
-    case gs.pending_prompt do
-      nil -> true
-      %Prompt{player_id: ^viewer} = p -> not Prompt.cancellable?(p)
-      %Prompt{} -> true
+  defp continue_horizon(%{status: :finished, outcome: outcome}, viewer, _session, _acc, _, _, _) do
+    case outcome_points(outcome, viewer) do
+      {:ok, pts} -> {:terminal, pts}
+      err -> err
     end
   end
 
-  defp do_step_reject_cancel(g, pid, action, store) do
-    case do_step(g, pid, action, store, true) do
-      {:ok, next, events} ->
-        if Events.cancelled?(events), do: {:error, :cancelled}, else: {:ok, next, events}
+  defp continue_horizon(g, _viewer, session, %{left: left} = acc, _taken, _min, _q)
+       when left <= 0 do
+    if root_open?(session, acc.root_attempt), do: {:error, :cancelled}, else: {:leaf, g}
+  end
 
-      err ->
-        err
+  defp continue_horizon(g, viewer, session, acc, taken, min_steps, quiescent?) do
+    open? = root_open?(session, acc.root_attempt)
+
+    if not open? and quiescent? and taken >= min_steps and Engine.quiescent?(g) do
+      {:leaf, g}
+    else
+      # Advance 1 automatic step at a time while waiting for quiescence so we never
+      # overshoot the exact Engine.quiescent?/1 boundary; otherwise batch up to `left`.
+      auto_budget = if quiescent? and not open?, do: 1, else: acc.left
+
+      {stop, session2} =
+        Auto.advance(g, session,
+          card_store: acc.store,
+          max_steps: auto_budget,
+          smart_pass?: false
+        )
+
+      case stop do
+        {:finished, next_g, attempts, _evs} ->
+          if root_cancelled?(attempts, acc.root_attempt) do
+            {:error, :cancelled}
+          else
+            case outcome_points(next_g.outcome, viewer) do
+              {:ok, pts} -> {:terminal, pts}
+              err -> err
+            end
+          end
+
+        {:decision_needed, d, next_g, attempts, evs} ->
+          if root_cancelled?(attempts, acc.root_attempt) do
+            {:error, :cancelled}
+          else
+            step_delta = max(0, session2.step - session.step)
+            acc2 = advance_bookkeeping(acc, g, next_g, evs, step_delta)
+            taken2 = taken + step_delta
+            open2? = root_open?(session2, acc2.root_attempt)
+
+            cond do
+              not open2? and quiescent? and taken2 >= min_steps and Engine.quiescent?(next_g) ->
+                {:leaf, next_g}
+
+              acc2.left <= 0 ->
+                if open2?, do: {:error, :cancelled}, else: {:leaf, next_g}
+
+              true ->
+                case apply_policy_decision(next_g, d, session2, acc2) do
+                  {:ok, next2, session3, acc3, recs} ->
+                    if root_cancelled?(recs, acc3.root_attempt) do
+                      {:error, :cancelled}
+                    else
+                      continue_horizon(
+                        next2,
+                        viewer,
+                        session3,
+                        acc3,
+                        taken2 + 1,
+                        min_steps,
+                        quiescent?
+                      )
+                    end
+
+                  {:error, _reason} ->
+                    if not open2? and taken2 >= min_steps,
+                      do: {:leaf, next_g},
+                      else: {:error, :stalled}
+                end
+            end
+          end
+
+        {:stalled, :step_limit, next_g, attempts, evs} ->
+          if root_cancelled?(attempts, acc.root_attempt) do
+            {:error, :cancelled}
+          else
+            step_delta = max(0, session2.step - session.step)
+            acc2 = advance_bookkeeping(acc, g, next_g, evs, step_delta)
+            taken2 = taken + step_delta
+            continue_horizon(next_g, viewer, session2, acc2, taken2, min_steps, quiescent?)
+          end
+
+        {_stalled_or_crashed, _reason, next_g, attempts, _evs} ->
+          if root_cancelled?(attempts, acc.root_attempt) do
+            {:error, :cancelled}
+          else
+            if not root_open?(session2, acc.root_attempt) and taken >= min_steps,
+              do: {:leaf, next_g},
+              else: {:error, :stalled}
+          end
+      end
     end
   end
+
+  defp apply_policy_decision(g, %{kind: :priority, player_id: p} = d, session, acc) do
+    view = Projection.for_player(g, p)
+    recent = Map.get(acc.recent_events, p, [])
+    {pmod, pctx0} = Map.fetch!(acc.policies, p)
+    pctx = Map.put(pctx0, :steps_this_turn, acc.steps_this_turn)
+    {action, next_pctx} = pmod.choose_action(view, d.legal_actions, recent, pctx)
+    acc = put_in(acc, [:policies, p], {pmod, next_pctx})
+    confirmed? = Attempt.confirmed?(action, d.legal_actions, d)
+
+    {result, rec, session2} =
+      Session.run(session, g, p, action,
+        card_store: acc.store,
+        source: :policy,
+        confirmed_legal?: confirmed?
+      )
+
+    case result do
+      {:ok, next, evs} ->
+        {:ok, next, session2, advance_bookkeeping(acc, g, next, evs, 1), [rec]}
+
+      {:error, _} ->
+        if action != :pass_priority and :pass_priority in d.legal_actions do
+          {fb_res, fb_rec, session3} =
+            Session.run(session2, g, p, :pass_priority,
+              card_store: acc.store,
+              source: :fallback,
+              confirmed_legal?: true
+            )
+
+          case fb_res do
+            {:ok, next, evs} ->
+              {:ok, next, session3, advance_bookkeeping(acc, g, next, evs, 1), [rec, fb_rec]}
+
+            _ ->
+              {:error, :rejected}
+          end
+        else
+          {:error, :rejected}
+        end
+
+      {:crash, _, _} ->
+        {:error, :crashed}
+    end
+  end
+
+  defp apply_policy_decision(g, %{kind: :prompt, player_id: p} = d, session, acc) do
+    prompt = g.pending_prompt
+    view = Projection.for_player(g, p)
+    recent = Map.get(acc.recent_events, p, [])
+    {pmod, pctx0} = Map.fetch!(acc.policies, p)
+    pctx = Map.put(pctx0, :steps_this_turn, acc.steps_this_turn)
+    proj_prompt = Map.put(d.prompt, :choice_spec, d.prompt_spec[:choice_spec])
+    {answer, next_pctx} = pmod.answer_prompt(view, proj_prompt, recent, pctx)
+
+    answer =
+      if pmod == Heuristic, do: Runner.affordable_entry_answer(g, prompt, answer), else: answer
+
+    acc = put_in(acc, [:policies, p], {pmod, next_pctx})
+
+    if prompt.kind == :pay_optional_cost and answer == true do
+      {result, rec, session2} =
+        Session.run(session, g, p, :auto_pay_optional,
+          card_store: acc.store,
+          source: :auto_pay
+        )
+
+      case result do
+        {:ok, next, evs} ->
+          {:ok, next, session2, advance_bookkeeping(acc, g, next, evs, 1), [rec]}
+
+        {:error, _} ->
+          try_prompt_answers(g, p, prompt.id, [true, false], session2, acc, [rec], :fallback)
+
+        {:crash, _, _} ->
+          {:error, :crashed}
+      end
+    else
+      fallbacks = fallback_answers(view, d.prompt, pctx, prompt)
+
+      candidates =
+        [answer | fallbacks]
+        |> Enum.uniq()
+        |> Enum.reject(&MapSet.member?(session.cancelled, {:respond, prompt.id, &1}))
+
+      try_prompt_answers(g, p, prompt.id, candidates, session, acc, [], :policy)
+    end
+  end
+
+  defp try_prompt_answers(_g, _p, _id, [], _session, _acc, _recs, _src), do: {:error, :rejected}
+
+  defp try_prompt_answers(g, p, id, [ans | rest], session, acc, recs, src) do
+    {result, rec, session2} =
+      Session.run(session, g, p, {:respond, id, ans},
+        card_store: acc.store,
+        source: src
+      )
+
+    case result do
+      {:ok, next, evs} ->
+        {:ok, next, session2, advance_bookkeeping(acc, g, next, evs, 1),
+         Enum.reverse([rec | recs])}
+
+      {:error, _} ->
+        try_prompt_answers(g, p, id, rest, session2, acc, [rec | recs], :fallback)
+
+      {:crash, _, _} ->
+        {:error, :crashed}
+    end
+  end
+
+  defp advance_bookkeeping(acc, before_g, after_g, evs, step_delta) do
+    steps_this_turn =
+      if after_g.turn_number == before_g.turn_number,
+        do: acc.steps_this_turn + step_delta,
+        else: 0
+
+    %{
+      acc
+      | left: acc.left - step_delta,
+        steps_this_turn: steps_this_turn,
+        last_turn: after_g.turn_number
+    }
+    |> record_filtered_events(before_g, after_g, evs)
+  end
+
+  defp record_filtered_events(acc, before_g, after_g, evs) when is_list(evs) and evs != [] do
+    filter = Projection.event_filter(evs, before_g, after_g)
+
+    next_ev =
+      Map.new(acc.recent_events, fn {pid, prev} ->
+        {pid, Enum.take(prev ++ filter.(pid), -12)}
+      end)
+
+    %{acc | recent_events: next_ev}
+  end
+
+  defp record_filtered_events(acc, _, _, _), do: acc
 
   defp normalize_policies(turn_order, nil, store) do
     Map.new(turn_order, fn pid -> {pid, {Heuristic, %{card_store: store}}} end)
@@ -137,296 +448,10 @@ defmodule PremeMl.Native.Playout do
     end)
   end
 
-  defp init_acc(policies, store, budget, before_g, after_g, events, action) do
-    init_events = Map.new(after_g.turn_order, &{&1, []})
-
-    %{
-      policies: policies,
-      store: store,
-      left: budget,
-      steps_this_turn: 0,
-      last_turn: after_g.turn_number,
-      cancelled_actions: MapSet.new(),
-      last_chosen_action: if(action == :pass_priority, do: nil, else: action),
-      recent_events: init_events,
-      root_committed?: true,
-      root_viewer: nil
-    }
-    |> record_filtered_events(before_g, after_g, events)
-  end
-
-  defp continue_terminal(%{status: :finished, outcome: outcome}, viewer, _acc),
-    do: outcome_points(outcome, viewer)
-
-  defp continue_terminal(_g, _viewer, %{left: left}) when left <= 0,
-    do: {:error, :limit}
-
-  defp continue_terminal(g, viewer, acc) do
-    case advance(g, acc) do
-      {:ok, next, next_acc} -> continue_terminal(next, viewer, next_acc)
-      {:error, reason} -> {:error, reason}
-    end
-  end
-
-  defp continue_horizon(%{status: :finished, outcome: outcome}, viewer, _acc, _taken, _min, _q) do
-    case outcome_points(outcome, viewer) do
-      {:ok, pts} -> {:terminal, pts}
-      err -> err
-    end
-  end
-
-  defp continue_horizon(_g, _viewer, %{root_cancelled?: true}, _taken, _min, _q),
-    do: {:error, :cancelled}
-
-  defp continue_horizon(g, _viewer, %{left: left, root_committed?: committed?}, _taken, _min, _q)
-       when left <= 0 do
-    if committed?, do: {:leaf, g}, else: {:error, :cancelled}
-  end
-
-  defp continue_horizon(g, viewer, acc, taken, min_steps, quiescent?) do
-    if acc.root_committed? and quiescent? and taken >= min_steps and quiescent_state?(g) do
-      {:leaf, g}
-    else
-      case advance(g, acc) do
-        {:ok, next, next_acc} ->
-          if Map.get(next_acc, :root_cancelled?, false) do
-            {:error, :cancelled}
-          else
-            continue_horizon(next, viewer, next_acc, taken + 1, min_steps, quiescent?)
-          end
-
-        {:error, _reason} ->
-          if acc.root_committed? and taken >= min_steps, do: {:leaf, g}, else: {:error, :stalled}
-      end
-    end
-  end
-
-  defp quiescent_state?(%Preme.GameState{pending_prompt: nil, phase: phase} = g)
-       when phase != :combat do
-    Zones.ids(g, :stack) == []
-  end
-
-  defp quiescent_state?(_), do: false
-
   defp outcome_points({:win, viewer}, viewer), do: {:ok, 1.0}
   defp outcome_points({:win, _}, _viewer), do: {:ok, 0.0}
   defp outcome_points(:draw, _viewer), do: {:ok, 0.5}
   defp outcome_points(_, _viewer), do: {:error, :outcome}
-
-  # --- Runner-faithful single-step advancement ---
-
-  defp advance(
-         %{pending_prompt: %Prompt{kind: :pay_mana, id: id, player_id: p} = prompt} = g,
-         acc
-       ) do
-    case do_step(g, p, :auto_pay_mana, acc.store, true) do
-      {:ok, next, evs} ->
-        {:ok, next, update_acc(acc, g, next, evs, nil)}
-
-      {:error, _} ->
-        case do_step(g, p, :auto_pay_all_sources, acc.store, true) do
-          {:ok, next, evs} ->
-            {:ok, next, update_acc(acc, g, next, evs, nil)}
-
-          {:error, _} ->
-            if Prompt.cancellable?(prompt) do
-              cancelled =
-                if acc.last_chosen_action && acc.last_chosen_action != :pass_priority,
-                  do: MapSet.put(acc.cancelled_actions, acc.last_chosen_action),
-                  else: acc.cancelled_actions
-
-              case do_step(g, p, {:respond, id, :cancel}, acc.store, true) do
-                {:ok, next, evs} ->
-                  acc2 = %{acc | cancelled_actions: cancelled}
-                  {:ok, next, update_acc(acc2, g, next, evs, nil)}
-
-                err ->
-                  err
-              end
-            else
-              {:error, :rejected}
-            end
-        end
-    end
-  end
-
-  defp advance(%{pending_prompt: %Prompt{player_id: p, id: id} = prompt} = g, acc) do
-    cond do
-      auto_empty_combat?(prompt) ->
-        submit_prompt(g, p, id, %{}, acc)
-
-      match?(%Prompt{kind: :opening_hand, options: %{candidates: []}}, prompt) ->
-        submit_prompt(g, p, id, [], acc)
-
-      match?({:ok, _}, trivial_prompt_answer(prompt)) ->
-        {:ok, ans} = trivial_prompt_answer(prompt)
-        submit_prompt(g, p, id, ans, acc)
-
-      true ->
-        advance_policy_prompt(g, prompt, acc)
-    end
-  end
-
-  defp advance(%{priority_player_id: p} = g, acc) when not is_nil(p) do
-    actions =
-      Engine.legal_actions(g, p)
-      |> Enum.reject(&(&1 != :pass_priority and MapSet.member?(acc.cancelled_actions, &1)))
-
-    if :pass_priority in actions and
-         Enum.all?(
-           actions,
-           &(&1 in [:pass_priority, :concede] or match?({:activate_mana_ability, _, _}, &1))
-         ) do
-      case do_step(g, p, :pass_priority, acc.store, true) do
-        {:ok, next, evs} -> {:ok, next, update_acc(acc, g, next, evs, :pass_priority)}
-        err -> err
-      end
-    else
-      view = Projection.for_player(g, p)
-      recent = Map.get(acc.recent_events, p, [])
-      {pmod, pctx0} = Map.fetch!(acc.policies, p)
-      pctx = Map.put(pctx0, :steps_this_turn, acc.steps_this_turn)
-      {action, next_pctx} = pmod.choose_action(view, actions, recent, pctx)
-      acc = put_in(acc, [:policies, p], {pmod, next_pctx})
-
-      case do_step(g, p, action, acc.store, true) do
-        {:ok, next, evs} ->
-          {:ok, next, update_acc(acc, g, next, evs, action)}
-
-        {:error, _} ->
-          if action != :pass_priority and :pass_priority in actions do
-            case do_step(g, p, :pass_priority, acc.store, true) do
-              {:ok, next, evs} -> {:ok, next, update_acc(acc, g, next, evs, :pass_priority)}
-              err -> err
-            end
-          else
-            {:error, :rejected}
-          end
-      end
-    end
-  end
-
-  defp advance(_, _), do: {:error, :stalled}
-
-  defp advance_policy_prompt(g, %Prompt{id: id, player_id: p} = prompt, acc) do
-    view = Projection.for_player(g, p)
-    recent = Map.get(acc.recent_events, p, [])
-    {pmod, pctx0} = Map.fetch!(acc.policies, p)
-    pctx = Map.put(pctx0, :steps_this_turn, acc.steps_this_turn)
-    {answer, next_pctx} = pmod.answer_prompt(view, view.pending_prompt, recent, pctx)
-
-    answer =
-      if pmod == Heuristic, do: Runner.affordable_entry_answer(g, prompt, answer), else: answer
-
-    acc = put_in(acc, [:policies, p], {pmod, next_pctx})
-
-    if prompt.kind == :pay_optional_cost and answer == true do
-      case do_step(g, p, :auto_pay_optional, acc.store, true) do
-        {:ok, next, evs} ->
-          {:ok, next, update_acc(acc, g, next, evs, nil)}
-
-        {:error, _} ->
-          try_answers(g, p, id, prompt, [true, false], acc)
-      end
-    else
-      fallbacks = fallback_answers(view, view.pending_prompt, pctx, prompt)
-
-      candidates =
-        [answer | fallbacks]
-        |> Enum.uniq()
-        |> Enum.reject(&MapSet.member?(acc.cancelled_actions, {:prompt_answer, id, &1}))
-
-      last_action =
-        if prompt.kind == :choose_cast_from_exile and answer != :done,
-          do: {:prompt_answer, id, answer},
-          else: acc.last_chosen_action
-
-      try_answers(g, p, id, prompt, candidates, %{acc | last_chosen_action: last_action})
-    end
-  end
-
-  defp try_answers(_g, _p, _id, _prompt, [], _acc), do: {:error, :rejected}
-
-  defp try_answers(g, p, id, prompt, [ans | rest], acc) do
-    case do_step(g, p, {:respond, id, ans}, acc.store, true) do
-      {:ok, next, evs} ->
-        {:ok, next, update_acc(acc, g, next, evs, nil)}
-
-      {:error, _} ->
-        try_answers(g, p, id, prompt, rest, acc)
-    end
-  end
-
-  defp submit_prompt(g, p, id, ans, acc) do
-    case do_step(g, p, {:respond, id, ans}, acc.store, true) do
-      {:ok, next, evs} -> {:ok, next, update_acc(acc, g, next, evs, nil)}
-      err -> err
-    end
-  end
-
-  defp update_acc(acc, before_g, after_g, evs, chosen_action) do
-    steps_this_turn =
-      if after_g.turn_number == before_g.turn_number, do: acc.steps_this_turn + 1, else: 0
-
-    cancelled_now? = Events.cancelled?(evs)
-    root_cancelled? = not acc.root_committed? and cancelled_now?
-
-    root_committed? =
-      cond do
-        acc.root_committed? -> true
-        cancelled_now? -> false
-        true -> root_committed_now?(after_g, acc.root_viewer)
-      end
-
-    {cancelled_next, next_last} =
-      cond do
-        cancelled_now? ->
-          cand = chosen_action || acc.last_chosen_action
-
-          c2 =
-            if cand != nil and cand != :pass_priority,
-              do: MapSet.put(acc.cancelled_actions, cand),
-              else: acc.cancelled_actions
-
-          {c2, nil}
-
-        after_g.pending_prompt == nil ->
-          {MapSet.new(), nil}
-
-        true ->
-          last =
-            if chosen_action != nil and chosen_action != :pass_priority,
-              do: chosen_action,
-              else: acc.last_chosen_action
-
-          {acc.cancelled_actions, last}
-      end
-
-    %{
-      acc
-      | left: acc.left - 1,
-        steps_this_turn: steps_this_turn,
-        last_turn: after_g.turn_number,
-        cancelled_actions: cancelled_next,
-        last_chosen_action: next_last,
-        root_committed?: root_committed?
-    }
-    |> Map.put(:root_cancelled?, root_cancelled?)
-    |> record_filtered_events(before_g, after_g, evs)
-  end
-
-  defp record_filtered_events(acc, before_g, after_g, evs) when is_list(evs) and evs != [] do
-    filter = Projection.event_filter(evs, before_g, after_g)
-
-    next_ev =
-      Map.new(acc.recent_events, fn {pid, prev} ->
-        {pid, Enum.take(prev ++ filter.(pid), -12)}
-      end)
-
-    %{acc | recent_events: next_ev}
-  end
-
-  defp record_filtered_events(acc, _, _, _), do: acc
 
   defp fallback_answers(view, proj_prompt, pctx, prompt) do
     {heur_ans, _} = Heuristic.default_prompt_answer(view, proj_prompt, pctx)
@@ -459,46 +484,4 @@ defmodule PremeMl.Native.Playout do
     cancel_opt = if Prompt.cancellable?(prompt), do: [:cancel], else: []
     [heur_ans | extras] ++ cancel_opt
   end
-
-  defp auto_empty_combat?(%Prompt{kind: kind, options: %{candidates: []}})
-       when kind in [:declare_attackers, :declare_blockers],
-       do: true
-
-  defp auto_empty_combat?(_), do: false
-
-  defp trivial_prompt_answer(%Prompt{
-         kind: :choose_targets,
-         options: %{legal_targets: [only], min_targets: 1, max_targets: 1}
-       }),
-       do: {:ok, [only]}
-
-  defp trivial_prompt_answer(%Prompt{
-         kind: :choose_mana,
-         options: %{allowed: [only], any_combination?: true, amount: n}
-       }),
-       do: {:ok, List.duplicate(only, n)}
-
-  defp trivial_prompt_answer(%Prompt{kind: :choose_mana, options: %{allowed: [only]}}),
-    do: {:ok, only}
-
-  defp trivial_prompt_answer(%Prompt{
-         kind: :choose_modes,
-         options: %{legal_modes: legal, min: m, max: m}
-       })
-       when is_list(legal) and length(legal) == m,
-       do: {:ok, legal}
-
-  defp trivial_prompt_answer(%Prompt{kind: :choose_starting_player, options: %{players: [only]}}),
-    do: {:ok, only}
-
-  defp trivial_prompt_answer(%Prompt{kind: :order_triggers, options: %{trigger_ids: [only]}}),
-    do: {:ok, [only]}
-
-  defp trivial_prompt_answer(%Prompt{
-         kind: :choose_replacement,
-         options: %{candidates: [%{id: id}]}
-       }),
-       do: {:ok, id}
-
-  defp trivial_prompt_answer(_), do: :none
 end

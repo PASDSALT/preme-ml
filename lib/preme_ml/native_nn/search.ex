@@ -14,7 +14,7 @@ defmodule PremeMl.NativeNN.Search do
       Value rows so `V_θ` stays calibrated on non-acting leaves.
   """
 
-  alias Preme.{CardStore, Engine, Events, Projection}
+  alias Preme.{CardStore, Combat, Engine, Projection}
   alias Preme.Playtest.Policy
   alias Preme.Playtest.Policy.Heuristic
   alias PremeMl.Native
@@ -101,105 +101,120 @@ defmodule PremeMl.NativeNN.Search do
       viewer = req.state.viewer
       policy_seat = Runtime.seat(rt)
 
-      # Pre-sample M worlds once (common random numbers across all candidates!)
-      sampled_worlds = for w <- 1..worlds, do: world_fn.(w)
+      # Pre-sample M worlds once (common random numbers across all candidates!).
+      # Handles `{:ok, gs} | {:error, _}` from World.sample_safe/4 cleanly; never
+      # falls back to true hidden state if determinization is unsupported.
+      sampled_worlds = sample_worlds(world_fn, worlds)
 
-      # Roll out every (world, candidate) pair to terminal or quiescent leaf
-      outcomes =
-        for c_idx <- cand_indices, {world, w_i} <- Enum.with_index(sampled_worlds) do
-          raw_a = Enum.fetch!(req.actions, c_idx)
-          eng_a = action_builder.(raw_a, world)
+      if sampled_worlds == [] do
+        top_p = Enum.max(prior_probs)
+        sel = Enum.find_index(prior_probs, &(&1 == top_p))
 
-          res =
-            Playout.step_horizon(world, viewer, eng_a, store,
-              horizon: horizon,
-              min_steps: 1,
-              quiescent?: quiescent?,
-              policies: policy_seat
-            )
+        %{
+          probabilities: prior_probs,
+          selected: sel,
+          value: Runtime.predict_value(rt, req.state, kind: req.kind),
+          q_values: %{},
+          searched_count: 0
+        }
+      else
+        # Roll out every (world, candidate) pair to terminal or quiescent leaf
+        outcomes =
+          for c_idx <- cand_indices, {world, w_i} <- Enum.with_index(sampled_worlds) do
+            raw_a = Enum.fetch!(req.actions, c_idx)
+            eng_a = action_builder.(raw_a, world)
 
-          {c_idx, w_i, res}
-        end
+            res =
+              Playout.step_horizon(world, viewer, eng_a, store,
+                horizon: horizon,
+                min_steps: 1,
+                quiescent?: quiescent?,
+                policies: policy_seat
+              )
 
-      # Batch-evaluate ALL non-terminal leaves grouped by prompt kind,
-      # from each leaf's acting player perspective to avoid OOD shift!
-      leaf_jobs =
-        outcomes
-        |> Enum.with_index()
-        |> Enum.flat_map(fn {{_c_idx, _w_i, res}, out_idx} ->
-          case res do
-            {:leaf, leaf_gs} ->
-              {leaf_state, flip?, leaf_kind} = leaf_perspective_state(leaf_gs, viewer, store)
-              [{out_idx, leaf_state, flip?, leaf_kind}]
-
-            _ ->
-              []
+            {c_idx, w_i, res}
           end
-        end)
 
-      leaf_vals = eval_leaf_jobs(rt, leaf_jobs)
-
-      # Aggregate smoothed Q_V(c) per candidate
-      by_cand =
-        outcomes
-        |> Enum.with_index()
-        |> Enum.reduce(%{}, fn {{c_idx, _w_i, res}, out_idx}, acc ->
-          val =
+        # Batch-evaluate ALL non-terminal leaves grouped by prompt kind,
+        # from each leaf's acting player perspective to avoid OOD shift!
+        leaf_jobs =
+          outcomes
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {{_c_idx, _w_i, res}, out_idx} ->
             case res do
-              {:terminal, pts} -> pts
-              {:leaf, _} -> Map.fetch!(leaf_vals, out_idx)
-              {:error, _} -> nil
+              {:leaf, leaf_gs} ->
+                {leaf_state, flip?, leaf_kind} = leaf_perspective_state(leaf_gs, viewer, store)
+                [{out_idx, leaf_state, flip?, leaf_kind}]
+
+              _ ->
+                []
             end
+          end)
 
-          if is_number(val),
-            do: Map.update(acc, c_idx, [val], &[val | &1]),
-            else: acc
-        end)
+        leaf_vals = eval_leaf_jobs(rt, leaf_jobs)
 
-      cond do
-        map_size(by_cand) == 0 ->
-          top_p = Enum.max(prior_probs)
-          sel = Enum.find_index(prior_probs, &(&1 == top_p))
-
-          %{
-            probabilities: prior_probs,
-            selected: sel,
-            value: Runtime.predict_value(rt, req.state, kind: req.kind),
-            q_values: %{},
-            searched_count: 0
-          }
-
-        map_size(by_cand) == 1 ->
-          # One surviving valid candidate (the other searched candidates cancelled/errored):
-          # zero out failed searched candidates and pick the valid survivor rather than a failed prior!
-          [{only_idx, vals}] = Map.to_list(by_cand)
-          q = (Enum.sum(vals) + 0.5) / (length(vals) + 1.0)
-          failed_set = MapSet.new(cand_indices -- [only_idx])
-
-          cleaned =
-            prior_probs
-            |> Enum.with_index()
-            |> Enum.map(fn {p0, idx} ->
-              cond do
-                MapSet.member?(failed_set, idx) -> 0.0
-                idx == only_idx -> max(p0, 1.0e-3)
-                true -> p0
+        # Aggregate smoothed Q_V(c) per candidate
+        by_cand =
+          outcomes
+          |> Enum.with_index()
+          |> Enum.reduce(%{}, fn {{c_idx, _w_i, res}, out_idx}, acc ->
+            val =
+              case res do
+                {:terminal, pts} -> pts
+                {:leaf, _} -> Map.fetch!(leaf_vals, out_idx)
+                {:error, _} -> nil
               end
-            end)
 
-          z = Enum.sum(cleaned)
-          final_probs = Enum.map(cleaned, &(&1 / max(z, 1.0e-12)))
+            if is_number(val),
+              do: Map.update(acc, c_idx, [val], &[val | &1]),
+              else: acc
+          end)
 
-          %{
-            probabilities: final_probs,
-            selected: only_idx,
-            value: q,
-            q_values: %{only_idx => q},
-            searched_count: 1
-          }
+        cond do
+          map_size(by_cand) == 0 ->
+            top_p = Enum.max(prior_probs)
+            sel = Enum.find_index(prior_probs, &(&1 == top_p))
 
-        true ->
-          combine_posterior(prior_probs, cand_indices, by_cand, prior_w, value_w)
+            %{
+              probabilities: prior_probs,
+              selected: sel,
+              value: Runtime.predict_value(rt, req.state, kind: req.kind),
+              q_values: %{},
+              searched_count: 0
+            }
+
+          map_size(by_cand) == 1 ->
+            # One surviving valid candidate (the other searched candidates cancelled/errored):
+            # zero out failed searched candidates and pick the valid survivor rather than a failed prior!
+            [{only_idx, vals}] = Map.to_list(by_cand)
+            q = (Enum.sum(vals) + 0.5) / (length(vals) + 1.0)
+            failed_set = MapSet.new(cand_indices -- [only_idx])
+
+            cleaned =
+              prior_probs
+              |> Enum.with_index()
+              |> Enum.map(fn {p0, idx} ->
+                cond do
+                  MapSet.member?(failed_set, idx) -> 0.0
+                  idx == only_idx -> max(p0, 1.0e-3)
+                  true -> p0
+                end
+              end)
+
+            z = Enum.sum(cleaned)
+            final_probs = Enum.map(cleaned, &(&1 / max(z, 1.0e-12)))
+
+            %{
+              probabilities: final_probs,
+              selected: only_idx,
+              value: q,
+              q_values: %{only_idx => q},
+              searched_count: 1
+            }
+
+          true ->
+            combine_posterior(prior_probs, cand_indices, by_cand, prior_w, value_w)
+        end
       end
     end
   end
@@ -230,81 +245,85 @@ defmodule PremeMl.NativeNN.Search do
       plans ->
         viewer = state.viewer
         policy_seat = Runtime.seat(rt)
-        sampled_worlds = for w <- 1..worlds, do: world_fn.(w)
+        sampled_worlds = sample_worlds(world_fn, worlds)
 
-        outcomes =
-          for {{plan, _lp}, p_idx} <- Enum.with_index(plans),
-              {world, w_i} <- Enum.with_index(sampled_worlds) do
-            res =
-              Playout.step_horizon(world, viewer, {:respond, prompt.id, plan}, store,
-                horizon: horizon,
-                min_steps: 1,
-                quiescent?: true,
-                policies: policy_seat
-              )
+        if sampled_worlds == [] do
+          elem(hd(plans), 0)
+        else
+          outcomes =
+            for {{plan, _lp}, p_idx} <- Enum.with_index(plans),
+                {world, w_i} <- Enum.with_index(sampled_worlds) do
+              res =
+                Playout.step_horizon(world, viewer, {:respond, prompt.id, plan}, store,
+                  horizon: horizon,
+                  min_steps: 1,
+                  quiescent?: true,
+                  policies: policy_seat
+                )
 
-            {p_idx, w_i, res}
-          end
-
-        leaf_jobs =
-          outcomes
-          |> Enum.with_index()
-          |> Enum.flat_map(fn {{_p_idx, _w_i, res}, out_idx} ->
-            case res do
-              {:leaf, leaf_gs} ->
-                {leaf_state, flip?, leaf_kind} = leaf_perspective_state(leaf_gs, viewer, store)
-                [{out_idx, leaf_state, flip?, leaf_kind}]
-
-              _ ->
-                []
+              {p_idx, w_i, res}
             end
-          end)
 
-        leaf_vals = eval_leaf_jobs(rt, leaf_jobs)
-
-        by_plan =
-          outcomes
-          |> Enum.with_index()
-          |> Enum.reduce(%{}, fn {{p_idx, _w_i, res}, out_idx}, acc ->
-            val =
+          leaf_jobs =
+            outcomes
+            |> Enum.with_index()
+            |> Enum.flat_map(fn {{_p_idx, _w_i, res}, out_idx} ->
               case res do
-                {:terminal, pts} -> pts
-                {:leaf, _} -> Map.fetch!(leaf_vals, out_idx)
-                {:error, _} -> nil
+                {:leaf, leaf_gs} ->
+                  {leaf_state, flip?, leaf_kind} = leaf_perspective_state(leaf_gs, viewer, store)
+                  [{out_idx, leaf_state, flip?, leaf_kind}]
+
+                _ ->
+                  []
               end
+            end)
 
-            if is_number(val),
-              do: Map.update(acc, p_idx, [val], &[val | &1]),
-              else: acc
-          end)
+          leaf_vals = eval_leaf_jobs(rt, leaf_jobs)
 
-        cond do
-          map_size(by_plan) == 0 ->
-            elem(hd(plans), 0)
+          by_plan =
+            outcomes
+            |> Enum.with_index()
+            |> Enum.reduce(%{}, fn {{p_idx, _w_i, res}, out_idx}, acc ->
+              val =
+                case res do
+                  {:terminal, pts} -> pts
+                  {:leaf, _} -> Map.fetch!(leaf_vals, out_idx)
+                  {:error, _} -> nil
+                end
 
-          map_size(by_plan) == 1 ->
-            [{only_idx, _}] = Map.to_list(by_plan)
-            elem(Enum.fetch!(plans, only_idx), 0)
+              if is_number(val),
+                do: Map.update(acc, p_idx, [val], &[val | &1]),
+                else: acc
+            end)
 
-          true ->
-            q_map =
-              Map.new(by_plan, fn {idx, vals} ->
-                {idx, (Enum.sum(vals) + 0.5) / (length(vals) + 1.0)}
-              end)
+          cond do
+            map_size(by_plan) == 0 ->
+              elem(hd(plans), 0)
 
-            logits_q = Map.new(q_map, fn {idx, q} -> {idx, safe_logit(q)} end)
-            mean_lq = Enum.sum(Map.values(logits_q)) / map_size(logits_q)
+            map_size(by_plan) == 1 ->
+              [{only_idx, _}] = Map.to_list(by_plan)
+              elem(Enum.fetch!(plans, only_idx), 0)
 
-            {{best_plan, _lp}, _best_idx} =
-              plans
-              |> Enum.with_index()
-              |> Enum.filter(fn {_, idx} -> Map.has_key?(q_map, idx) end)
-              |> Enum.max_by(fn {{_plan, log_p}, idx} ->
-                adv = clamp(logits_q[idx] - mean_lq, -2.5, 2.5)
-                prior_w * log_p + value_w * adv
-              end)
+            true ->
+              q_map =
+                Map.new(by_plan, fn {idx, vals} ->
+                  {idx, (Enum.sum(vals) + 0.5) / (length(vals) + 1.0)}
+                end)
 
-            best_plan
+              logits_q = Map.new(q_map, fn {idx, q} -> {idx, safe_logit(q)} end)
+              mean_lq = Enum.sum(Map.values(logits_q)) / map_size(logits_q)
+
+              {{best_plan, _lp}, _best_idx} =
+                plans
+                |> Enum.with_index()
+                |> Enum.filter(fn {_, idx} -> Map.has_key?(q_map, idx) end)
+                |> Enum.max_by(fn {{_plan, log_p}, idx} ->
+                  adv = clamp(logits_q[idx] - mean_lq, -2.5, 2.5)
+                  prior_w * log_p + value_w * adv
+                end)
+
+              best_plan
+          end
         end
     end
   end
@@ -357,21 +376,27 @@ defmodule PremeMl.NativeNN.Search do
             {row, row_idx} ->
               req = row.request
               expected = State.strip_derived_sickness(%{req.state | events: []})
-
-              actual =
-                State.build(Projection.for_player(gs, pid), [], store)
-                |> State.strip_derived_sickness()
+              views = Projection.for_players(gs, order)
+              actual = State.build(views[pid], [], store) |> State.strip_derived_sickness()
 
               if pid == req.state.viewer and actual == expected do
-                world_fn = fn w -> World.sample(gs, pid, {seed, i, w}) end
+                world_fn = fn w -> World.sample_safe(gs, pid, {seed, i, w}) end
                 builder = build_offline_action_builder(rt, action, req, store)
                 search_res = search_decision(rt, world_fn, req, builder, store, opts)
 
-                # Also collect opponent-perspective Value sample with real public Sickness & events!
+                # Also collect opponent-perspective Value sample from the same shared snapshot
+                # (skipping legacy Sickness tracker when engine Facts provide live summoning_sick?)
                 [opp] = order -- [pid]
-                opp_raw_view = Projection.for_player(gs, opp)
+                opp_raw_view = views[opp]
                 opp_recent = ev_map[opp] || []
-                {opp_enriched, _} = Sickness.update(sick_map[opp], opp_raw_view, opp_recent)
+
+                opp_enriched =
+                  if Enum.all?(opp_raw_view.battlefield, &is_boolean(&1[:summoning_sick?])) do
+                    opp_raw_view
+                  else
+                    elem(Sickness.update(sick_map[opp], opp_raw_view, opp_recent), 0)
+                  end
+
                 opp_state = State.build(opp_enriched, opp_recent, store)
                 opp_vt = outcome_points(game.outcome, opp)
 
@@ -435,36 +460,14 @@ defmodule PremeMl.NativeNN.Search do
   defp advance_replay_tracking(gs, next, evs, order, sick_map, ev_map) do
     filter = Projection.event_filter(evs, gs, next)
 
-    {next_evs, per_player_new} =
-      Enum.reduce(order, {ev_map, %{}}, fn p, {em, np} ->
-        fevs = filter.(p)
-        {Map.put(em, p, Enum.take((em[p] || []) ++ fevs, -12)), Map.put(np, p, fevs)}
+    next_evs =
+      Enum.reduce(order, ev_map, fn p, em ->
+        Map.put(em, p, Enum.take((em[p] || []) ++ filter.(p), -12))
       end)
 
-    board_or_turn_changed? =
-      next.turn_number != gs.turn_number or
-        Enum.any?(evs, fn
-          %Events.TurnStarted{} -> true
-          %Events.MoveZone{to: :battlefield} -> true
-          %Events.MoveZone{from: :battlefield} -> true
-          %Events.ControlChanged{} -> true
-          %Events.CreateToken{} -> true
-          _ -> false
-        end)
-
-    next_sick =
-      if board_or_turn_changed? do
-        Map.new(order, fn p ->
-          {_, tr} =
-            Sickness.update(sick_map[p], Projection.for_player(next, p), per_player_new[p])
-
-          {p, tr}
-        end)
-      else
-        sick_map
-      end
-
-    {next_sick, next_evs}
+    # PREME Projection.Facts populates live `:summoning_sick?` directly in
+    # `Projection.for_players/2`, so no per-transition Sickness tracking is needed.
+    {sick_map, next_evs}
   end
 
   defp select_contested(rows, steps, max_pos, seed, viewer_filter) do
@@ -538,17 +541,21 @@ defmodule PremeMl.NativeNN.Search do
 
     fn a, world ->
       base_plan = if is_nil(a), do: Map.delete(assigned, src), else: Map.put(assigned, src, a)
-      view = Projection.for_player(world, state.viewer)
-      prompt = view[:pending_prompt]
+      spec = Projection.describe_prompt(world, state.viewer)
 
       plan =
-        if is_map(prompt) and prompt.kind == kind do
-          complete_combat_from(rt, prompt, state, mode, src, base_plan, store)
+        if is_map(spec) and spec.kind == kind do
+          complete_combat_from(rt, spec, state, mode, src, base_plan, store)
         else
           base_plan
         end
 
-      final_plan = if mode == :block, do: Native.sanitize_menace(plan, state), else: plan
+      final_plan =
+        case extract_combat_offer(spec) do
+          %{} = offer -> Combat.repair_partial_plan(offer, plan) || plan
+          nil -> if mode == :block, do: Native.sanitize_menace(plan, state), else: plan
+        end
+
       {:respond, id, final_plan}
     end
   end
@@ -557,56 +564,102 @@ defmodule PremeMl.NativeNN.Search do
     do: fn a, _w -> {:respond, id, a} end
 
   defp complete_combat_from(rt, prompt, state, mode, after_src, init_plan, _store) do
+    offer = extract_combat_offer(prompt)
     opts = prompt.options
-    cands = opts.candidates || []
-    remaining = cands |> Enum.drop_while(&(&1 != after_src)) |> Enum.drop(1)
+    cands = if offer, do: offer.candidates, else: opts.candidates || []
+    {before_and_src, remaining} = split_after_source(cands, after_src)
     defender_lands = defender_lands(state)
 
-    remaining
-    |> Enum.with_index()
-    |> Enum.reduce(init_plan, fn {cid, idx}, plan ->
-      rem_blockers =
-        if mode == :block,
-          do: Enum.drop(remaining, idx + 1) |> Enum.map(&Map.fetch!(state.nodes, &1)),
-          else: []
-
-      choices = combat_choices(mode, opts, state, cid, plan, rem_blockers, defender_lands)
-
-      case choices do
-        [only] ->
-          if is_nil(only), do: plan, else: Map.put(plan, cid, only)
-
-        _ ->
-          req = %{state: state, kind: prompt.kind, source: cid, assigned: plan, actions: choices}
-          logits = Runtime.predict_logits(rt, req)
-          top = Enum.max(logits)
-          pick = Enum.fetch!(choices, Enum.find_index(logits, &(&1 == top)))
-          if is_nil(pick), do: plan, else: Map.put(plan, cid, pick)
+    init_offer_partial =
+      if offer do
+        Map.new(before_and_src, fn cid -> {cid, Map.get(init_plan, cid, :skip)} end)
+      else
+        %{}
       end
-    end)
+
+    {final_plan, _} =
+      remaining
+      |> Enum.with_index()
+      |> Enum.reduce({init_plan, init_offer_partial}, fn {cid, idx}, {plan, offer_partial} ->
+        rem_blockers =
+          if is_nil(offer) and mode == :block,
+            do: Enum.drop(remaining, idx + 1) |> Enum.map(&Map.fetch!(state.nodes, &1)),
+            else: []
+
+        choices =
+          combat_choices(
+            offer,
+            offer_partial,
+            mode,
+            opts,
+            state,
+            cid,
+            plan,
+            rem_blockers,
+            defender_lands
+          )
+
+        pick =
+          case choices do
+            [only] ->
+              only
+
+            _ ->
+              req = %{
+                state: state,
+                kind: prompt.kind,
+                source: cid,
+                assigned: plan,
+                actions: choices
+              }
+
+              logits = Runtime.predict_logits(rt, req)
+              top = Enum.max(logits)
+              Enum.fetch!(choices, Enum.find_index(logits, &(&1 == top)))
+          end
+
+        next_plan = if is_nil(pick), do: plan, else: Map.put(plan, cid, pick)
+        next_op = Map.put(offer_partial, cid, if(is_nil(pick), do: :skip, else: pick))
+        {next_plan, next_op}
+      end)
+
+    final_plan
   end
 
   defp generate_combat_plans(rt, view, prompt, state, mode, store, max_plans) do
+    offer = extract_combat_offer(prompt)
     opts = prompt.options
-    cands = opts.candidates || []
+    cands = if offer, do: offer.candidates, else: opts.candidates || []
     defender_lands = defender_lands(state)
 
     # 1. Greedy sequential π_θ plan + per-creature entropy for targeted perturbations
-    {greedy_plan, greedy_lp, step_info} =
+    {greedy_plan, _op, greedy_lp, step_info} =
       cands
       |> Enum.with_index()
-      |> Enum.reduce({%{}, 0.0, []}, fn {cid, idx}, {plan, lp, info} ->
+      |> Enum.reduce({%{}, %{}, 0.0, []}, fn {cid, idx}, {plan, offer_partial, lp, info} ->
         rem_blockers =
-          if mode == :block,
+          if is_nil(offer) and mode == :block,
             do: Enum.drop(cands, idx + 1) |> Enum.map(&Map.fetch!(state.nodes, &1)),
             else: []
 
-        choices = combat_choices(mode, opts, state, cid, plan, rem_blockers, defender_lands)
+        choices =
+          combat_choices(
+            offer,
+            offer_partial,
+            mode,
+            opts,
+            state,
+            cid,
+            plan,
+            rem_blockers,
+            defender_lands
+          )
 
         if length(choices) <= 1 do
           only = hd(choices)
           next_p = if is_nil(only), do: plan, else: Map.put(plan, cid, only)
-          {next_p, lp, info}
+          next_op = Map.put(offer_partial, cid, if(is_nil(only), do: :skip, else: only))
+          {next_p, next_op, lp, info}
         else
           req = %{state: state, kind: prompt.kind, source: cid, assigned: plan, actions: choices}
           probs = Runtime.predict_logits(rt, req) |> Ranker.softmax()
@@ -615,30 +668,33 @@ defmodule PremeMl.NativeNN.Search do
           a1 = Enum.fetch!(choices, i1)
           a2 = Enum.fetch!(choices, i2)
           next_p = if is_nil(a1), do: plan, else: Map.put(plan, cid, a1)
+          next_op = Map.put(offer_partial, cid, if(is_nil(a1), do: :skip, else: a1))
           gap = p1 - p2
-          {next_p, lp + :math.log(max(1.0e-6, p1)), [{gap, cid, plan, a2} | info]}
+          {next_p, next_op, lp + :math.log(max(1.0e-6, p1)), [{gap, cid, plan, a2} | info]}
         end
       end)
 
-    greedy_clean =
-      if mode == :block, do: Native.sanitize_menace(greedy_plan, state), else: greedy_plan
+    greedy_clean = repair_or_sanitize_combat(offer, greedy_plan, state, mode)
 
-    # 2. Empty / hold-all (respecting required_attackers for :attack)
+    # 2. Empty / hold-all (respecting required_attackers / offer constraints)
     hold_plan =
       case mode do
-        :attack -> Policy.default_attacks([], opts)
-        :block -> %{}
+        :attack -> repair_or_sanitize_combat(offer, Policy.default_attacks([], opts), state, mode)
+        :block -> repair_or_sanitize_combat(offer, %{}, state, mode)
       end
 
     # 3. Aggressive / heuristic alternative
     alt_plan =
       case mode do
         :attack ->
-          Policy.default_attacks(cands, opts)
+          repair_or_sanitize_combat(offer, Policy.default_attacks(cands, opts), state, mode)
 
         :block ->
           {h_plan, _} = Heuristic.answer_prompt(view, prompt, [], %{card_store: store})
-          sanitize_block_plan(h_plan, state, defender_lands)
+
+          if offer,
+            do: Combat.repair_partial_plan(offer, h_plan) || %{},
+            else: sanitize_block_plan(h_plan, state, defender_lands)
       end
 
     # 4. Top-2 most uncertain single-creature perturbations completed with π_θ
@@ -653,7 +709,7 @@ defmodule PremeMl.NativeNN.Search do
             else: Map.put(prefix_plan, cid, alt_a)
 
         completed = complete_combat_from(rt, prompt, state, mode, cid, seeded, store)
-        if mode == :block, do: Native.sanitize_menace(completed, state), else: completed
+        repair_or_sanitize_combat(offer, completed, state, mode)
       end)
 
     raw_plans =
@@ -667,7 +723,17 @@ defmodule PremeMl.NativeNN.Search do
           {[{plan, greedy_lp} | acc], cache}
         else
           {lp, cache2} =
-            score_combat_plan_prior(rt, prompt, state, mode, cands, plan, defender_lands, cache)
+            score_combat_plan_prior(
+              rt,
+              offer,
+              prompt,
+              state,
+              mode,
+              cands,
+              plan,
+              defender_lands,
+              cache
+            )
 
           {[{plan, lp} | acc], cache2}
         end
@@ -676,24 +742,37 @@ defmodule PremeMl.NativeNN.Search do
     Enum.reverse(scored_rev)
   end
 
-  defp score_combat_plan_prior(rt, prompt, state, mode, cands, plan, defender_lands, cache) do
+  defp score_combat_plan_prior(rt, offer, prompt, state, mode, cands, plan, defender_lands, cache) do
     opts = prompt.options
 
-    {_prefix, lp, next_cache} =
+    {_prefix, _op, lp, next_cache} =
       cands
       |> Enum.with_index()
-      |> Enum.reduce({%{}, 0.0, cache}, fn {cid, idx}, {prefix, lp_acc, c_map} ->
+      |> Enum.reduce({%{}, %{}, 0.0, cache}, fn {cid, idx}, {prefix, op, lp_acc, c_map} ->
         rem_blockers =
-          if mode == :block,
+          if is_nil(offer) and mode == :block,
             do: Enum.drop(cands, idx + 1) |> Enum.map(&Map.fetch!(state.nodes, &1)),
             else: []
 
-        choices = combat_choices(mode, opts, state, cid, prefix, rem_blockers, defender_lands)
+        choices =
+          combat_choices(
+            offer,
+            op,
+            mode,
+            opts,
+            state,
+            cid,
+            prefix,
+            rem_blockers,
+            defender_lands
+          )
+
         picked = Map.get(plan, cid)
         next_prefix = if is_nil(picked), do: prefix, else: Map.put(prefix, cid, picked)
+        next_op = Map.put(op, cid, if(is_nil(picked), do: :skip, else: picked))
 
         if length(choices) <= 1 do
-          {next_prefix, lp_acc, c_map}
+          {next_prefix, next_op, lp_acc, c_map}
         else
           cache_key = {cid, prefix, choices}
 
@@ -721,13 +800,46 @@ defmodule PremeMl.NativeNN.Search do
               pos -> max(1.0e-4, Enum.fetch!(probs, pos))
             end
 
-          {next_prefix, lp_acc + :math.log(p_step), c_map2}
+          {next_prefix, next_op, lp_acc + :math.log(p_step), c_map2}
         end
       end)
 
     # Clamp extreme total log-prior magnitudes so value advantage can still overturn
     # multi-creature heuristic/hold plans when leaf Value clearly favors them.
     {max(lp, -6.0), next_cache}
+  end
+
+  defp extract_combat_offer(%{choice_spec: {:combat_assign, %{} = offer}}), do: offer
+  defp extract_combat_offer(%{combat_offer: %{} = offer}), do: offer
+  defp extract_combat_offer(_), do: nil
+
+  defp repair_or_sanitize_combat(%{} = offer, plan, _state, _mode) do
+    Combat.repair_partial_plan(offer, plan) || plan
+  end
+
+  defp repair_or_sanitize_combat(nil, plan, state, :block),
+    do: Native.sanitize_menace(plan, state)
+
+  defp repair_or_sanitize_combat(nil, plan, _state, _mode), do: plan
+
+  defp split_after_source(cands, after_src) do
+    case Enum.split_while(cands, &(&1 != after_src)) do
+      {before, [^after_src | remaining]} -> {before ++ [after_src], remaining}
+      {all, []} -> {all, []}
+    end
+  end
+
+  defp sample_worlds(world_fn, worlds) do
+    for w <- 1..worlds, reduce: [] do
+      acc ->
+        case world_fn.(w) do
+          {:ok, %Preme.GameState{} = gs} -> [gs | acc]
+          %Preme.GameState{} = gs -> [gs | acc]
+          {:error, _} -> acc
+          _ -> acc
+        end
+    end
+    |> Enum.reverse()
   end
 
   defp sanitize_block_plan(plan, state, defender_lands) when is_map(plan) do
@@ -753,12 +865,25 @@ defmodule PremeMl.NativeNN.Search do
     Native.sanitize_menace(filtered, state)
   end
 
-  defp combat_choices(:attack, opts, _state, id, _plan, _rem, _lands) do
+  defp combat_choices(%{} = offer, offer_partial, _mode, _opts, _state, id, _plan, _rem, _lands) do
+    case Combat.legal_next_assignments(offer, offer_partial, id) do
+      [] ->
+        [nil]
+
+      xs ->
+        Enum.map(xs, fn
+          :skip -> nil
+          other -> other
+        end)
+    end
+  end
+
+  defp combat_choices(nil, _op, :attack, opts, _state, id, _plan, _rem, _lands) do
     targets = Policy.attack_targets(opts, id)
     if id in Map.get(opts, :required_attackers, []), do: targets, else: [nil | targets]
   end
 
-  defp combat_choices(:block, opts, state, id, plan, rem_blockers, defender_lands) do
+  defp combat_choices(nil, _op, :block, opts, state, id, plan, rem_blockers, defender_lands) do
     blocker = Map.fetch!(state.nodes, id)
 
     targets =

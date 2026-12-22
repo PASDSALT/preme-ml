@@ -37,7 +37,8 @@ defmodule PremeMl.NativeNN.Model do
     %{
       d_model: Keyword.get(opts, :d_model, base.d_model),
       num_heads: Keyword.get(opts, :num_heads, base.num_heads),
-      num_layers: Keyword.get(opts, :num_layers, base.num_layers)
+      num_layers: Keyword.get(opts, :num_layers, base.num_layers),
+      dropout: Keyword.get(opts, :dropout, Map.get(base, :dropout, 0.0)) * 1.0
     }
   end
 
@@ -49,6 +50,7 @@ defmodule PremeMl.NativeNN.Model do
     cfg = config(opts)
     d = cfg.d_model
     h = cfg.num_heads
+    drop = Map.get(cfg, :dropout, 0.0)
 
     {nodes_norm, node_mask, state_ctx, value_logit} = build_trunk(cfg)
 
@@ -77,6 +79,7 @@ defmodule PremeMl.NativeNN.Model do
       |> Axon.dense(d, name: "nt_pol_fuse")
       |> Axon.layer_norm(name: "nt_pol_fuse_ln")
       |> Axon.activation(:silu)
+      |> maybe_dropout(drop, "nt_pol_fuse_drop")
       |> mask_seq(act_mask, "nt_pol_fuse_mask")
 
     # 1-layer Board Cross-Attention: each candidate queries all contextualized board nodes
@@ -109,7 +112,8 @@ defmodule PremeMl.NativeNN.Model do
 
   # --- Shared Trunk ---
 
-  defp build_trunk(%{d_model: d, num_heads: h, num_layers: num_layers}) do
+  defp build_trunk(%{d_model: d, num_heads: h, num_layers: num_layers} = cfg) do
+    drop = Map.get(cfg, :dropout, 0.0)
     global_x = Axon.input("global_x", shape: {nil, Tensorizer.global_dim()})
     node_x = Axon.input("node_x", shape: {nil, nil, Tensorizer.node_dim()})
     node_mask = Axon.input("node_mask", shape: {nil, nil})
@@ -140,7 +144,7 @@ defmodule PremeMl.NativeNN.Model do
 
     seq =
       Enum.reduce(1..num_layers, seq0, fn idx, acc ->
-        edge_self_attn_block(acc, node_mask, edge_bits, "nt_sa#{idx}", d, h)
+        edge_self_attn_block(acc, node_mask, edge_bits, "nt_sa#{idx}", d, h, drop)
       end)
 
     # Post-trunk LayerNorm keeps node embeddings bounded before pooling & bilinear gather
@@ -161,6 +165,7 @@ defmodule PremeMl.NativeNN.Model do
       |> Axon.dense(d * 2, name: "nt_pool_fc1")
       |> Axon.layer_norm(name: "nt_pool_ln1")
       |> Axon.activation(:silu)
+      |> maybe_dropout(drop, "nt_pool_drop1")
       |> Axon.dense(d, name: "nt_pool_fc2")
       |> Axon.layer_norm(name: "nt_pool_ln2")
       |> Axon.activation(:silu)
@@ -177,8 +182,10 @@ defmodule PremeMl.NativeNN.Model do
       |> Axon.dense(d, name: "nt_val_fc1")
       |> Axon.layer_norm(name: "nt_val_ln1")
       |> Axon.activation(:silu)
+      |> maybe_dropout(drop, "nt_val_drop1")
       |> Axon.dense(div(d, 2), name: "nt_val_fc2")
       |> Axon.activation(:silu)
+      |> maybe_dropout(drop, "nt_val_drop2")
       |> Axon.dense(1, name: "nt_val_out")
       |> Axon.nx(fn t -> Nx.squeeze(t, axes: [-1]) end, name: "nt_val_squeeze")
 
@@ -187,7 +194,7 @@ defmodule PremeMl.NativeNN.Model do
 
   # --- Transformer Blocks ---
 
-  defp edge_self_attn_block(x, mask, edge_bits, prefix, d, num_heads) do
+  defp edge_self_attn_block(x, mask, edge_bits, prefix, d, num_heads, drop) do
     xn = Axon.layer_norm(x, name: "#{prefix}_ln1")
     q = Axon.dense(xn, d, name: "#{prefix}_q")
     k = Axon.dense(xn, d, name: "#{prefix}_k")
@@ -208,10 +215,17 @@ defmodule PremeMl.NativeNN.Model do
       |> Axon.layer_norm(name: "#{prefix}_ln2")
       |> Axon.dense(d * 2, name: "#{prefix}_ff1")
       |> Axon.activation(:silu)
+      |> maybe_dropout(drop, "#{prefix}_drop")
       |> Axon.dense(d, name: "#{prefix}_ff2")
 
     Axon.add(h1, ff) |> mask_seq(mask, "#{prefix}_m2")
   end
+
+  defp maybe_dropout(layer, rate, name) when is_number(rate) and rate > 0.0 do
+    Axon.dropout(layer, rate: rate, name: name)
+  end
+
+  defp maybe_dropout(layer, _rate, _name), do: layer
 
   defp cross_attn_block(q_in, kv_in, q_mask, kv_mask, prefix, d, num_heads) do
     qn = Axon.layer_norm(q_in, name: "#{prefix}_ln_q")
@@ -305,7 +319,7 @@ defmodule PremeMl.NativeNN.Model do
     m = Nx.reshape(key_mask, {b, 1, 1, lk})
     masked_scores = Nx.select(Nx.broadcast(m > 0.5, Nx.shape(scores)), scores, -1.0e9)
 
-    max_s = Nx.reduce_max(masked_scores, axes: [-1], keep_axes: true)
+    max_s = stop_grad(Nx.reduce_max(masked_scores, axes: [-1], keep_axes: true))
     exps = Nx.exp(masked_scores - max_s) * Nx.broadcast(m, Nx.shape(scores))
     weights = exps / Nx.max(Nx.sum(exps, axes: [-1], keep_axes: true), 1.0e-9)
 
@@ -329,7 +343,7 @@ defmodule PremeMl.NativeNN.Model do
     m = Nx.reshape(key_mask, {b, 1, 1, lk})
     masked_scores = Nx.select(Nx.broadcast(m > 0.5, Nx.shape(scores)), scores, -1.0e9)
 
-    max_s = Nx.reduce_max(masked_scores, axes: [-1], keep_axes: true)
+    max_s = stop_grad(Nx.reduce_max(masked_scores, axes: [-1], keep_axes: true))
     exps = Nx.exp(masked_scores - max_s) * Nx.broadcast(m, Nx.shape(scores))
     weights = exps / Nx.max(Nx.sum(exps, axes: [-1], keep_axes: true), 1.0e-9)
 
@@ -353,15 +367,20 @@ defmodule PremeMl.NativeNN.Model do
   end
 
   defnp safe_masked_mean_max(nodes, mask) do
+    {_b, n, _d} = Nx.shape(nodes)
     m3 = Nx.new_axis(mask, -1)
     cnt = Nx.sum(m3, axes: [1])
     mean_v = Nx.sum(nodes * m3, axes: [1]) / Nx.max(cnt, 1.0)
 
+    # Use stop_grad(argmax) one-hot gather instead of differentiating through
+    # Nx.reduce_max (avoids Nx grad's `0/0 = NaN` when XLA CUDA fuses LayerNorm
+    # differently between `x` and `reduce_max(x)`). Forward value is bit-identical.
     neg_inf = Nx.broadcast(-1.0e9, Nx.shape(nodes))
     masked_n = Nx.select(Nx.broadcast(m3 > 0.5, Nx.shape(nodes)), nodes, neg_inf)
-    raw_max = Nx.reduce_max(masked_n, axes: [1])
-    has_any = cnt > 0.5
-    max_v = Nx.select(Nx.broadcast(has_any, Nx.shape(raw_max)), raw_max, 0.0)
+    argmax_idx = stop_grad(Nx.argmax(masked_n, axis: 1, keep_axis: true))
+    slot_iota = Nx.iota({1, n, 1}, type: Nx.type(argmax_idx))
+    one_hot_max = Nx.as_type(Nx.equal(slot_iota, argmax_idx), :f32)
+    max_v = Nx.sum(nodes * one_hot_max * m3, axes: [1])
     {mean_v, max_v}
   end
 

@@ -20,7 +20,8 @@ defmodule PremeMl.NativeNN.ExpertIteration do
        the previous generation and `Heuristic` on disjoint mirror-paired seeds.
   """
 
-  alias Preme.{CardStore, Engine, Events, Projection}
+  alias Preme.{CardStore, Engine, Projection}
+  alias Preme.Playtest.Reproducer
   alias PremeMl.Native
   alias PremeMl.Native.{Playout, Sickness, State}
   alias PremeMl.NativeNN.{BatchServer, Match, Runtime, Search, Trainer}
@@ -259,10 +260,13 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     explore_eps = Keyword.get(opts, :explore_eps, 0.25)
     explore_max_turn = Keyword.get(opts, :explore_max_turn, 10)
     opp_samples_per_game = Keyword.get(opts, :opp_samples_per_game, 8)
+    subsample_per_game = Keyword.get(opts, :subsample_per_game)
     concurrency = Keyword.get(opts, :max_concurrency, 16)
     timeout_ms = Keyword.get(opts, :game_timeout_ms, 180_000)
     ledger_dir = Keyword.get(opts, :ledger_dir)
     min_turn = Keyword.get(opts, :min_turn, 1)
+    store_digest = CardStore.snapshot_digest(store)
+    git_rev = RunLedger.git_revision()
 
     jobs =
       for {{id, ds}, m_idx} <- Enum.with_index(matchups),
@@ -281,7 +285,7 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     ledger_out =
       RunLedger.run_pool(
         jobs,
-        fn %{decks: ds, seed: seed}, _attempt_id ->
+        fn %{game_id: gid, matchup_id: mid, decks: ds, seed: seed}, _attempt_id ->
           sc_a =
             Runtime.scorer(rt,
               dirichlet_eps: explore_eps,
@@ -303,17 +307,11 @@ defmodule PremeMl.NativeNN.ExpertIteration do
                  check_invariants?: false,
                  on_cancel: :drop_cancelled
                ) do
-            {:ok, %{game: %{outcome: {:win, _}}} = rec} ->
+            {:ok, %{game: %{outcome: {:win, _}} = g} = rec} ->
+              maybe_save_reproducer(ledger_dir, ds, g, gid, mid, store_digest, git_rev)
+
               acting_rows =
-                for r <- rec.rows, (r.request.state[:turn] || 0) >= min_turn do
-                  %{
-                    state: r.request.state,
-                    kind: r.request.kind,
-                    value_target: r.value_target,
-                    value_weight: 1.0 / max(1, r[:step_subcount] || 1),
-                    step_subcount: 1
-                  }
-                end
+                build_acting_value_rows(rec, min_turn, subsample_per_game, seed + 11_111)
 
               opp_rows =
                 if opp_samples_per_game > 0 do
@@ -331,10 +329,23 @@ defmodule PremeMl.NativeNN.ExpertIteration do
 
               {:ok, acting_rows ++ opp_rows}
 
-            {:ok, _draw_rec} ->
+            {:ok, %{game: g}} ->
+              maybe_save_reproducer(ledger_dir, ds, g, gid, mid, store_digest, git_rev)
               {:ok, []}
 
             {:error, info} ->
+              if is_map(info[:game]),
+                do:
+                  maybe_save_reproducer(
+                    ledger_dir,
+                    ds,
+                    info.game,
+                    gid,
+                    mid,
+                    store_digest,
+                    git_rev
+                  )
+
               {:error, info[:reason] || :record_failed}
           end
         end,
@@ -405,7 +416,14 @@ defmodule PremeMl.NativeNN.ExpertIteration do
                 [opp] = order -- [acting_p]
                 raw_v = Projection.for_player(gs, opp)
                 recent = em[opp] || []
-                {enriched, _} = Sickness.update(sm[opp], raw_v, recent)
+
+                enriched =
+                  if Enum.all?(raw_v.battlefield, &is_boolean(&1[:summoning_sick?])) do
+                    raw_v
+                  else
+                    elem(Sickness.update(sm[opp], raw_v, recent), 0)
+                  end
+
                 st = State.build(enriched, recent, store)
                 vt = if game.outcome == {:win, opp}, do: 1.0, else: 0.0
 
@@ -435,39 +453,89 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     end
   end
 
+  defp build_acting_value_rows(rec, min_turn, nil, _seed) do
+    for r <- rec.rows, (r.request.state[:turn] || 0) >= min_turn do
+      %{
+        state: r.request.state,
+        kind: r.request.kind,
+        value_target: r.value_target,
+        value_weight: 1.0 / max(1, r[:step_subcount] || 1),
+        step_subcount: 1
+      }
+    end
+  end
+
+  defp build_acting_value_rows(rec, min_turn, cap, seed) when is_integer(cap) and cap > 0 do
+    # De-correlate value training: pick at most `cap` distinct steps per game,
+    # preferring distinct turns first so one long game never dominates a batch.
+    unique_steps =
+      Enum.zip(rec.steps, rec.rows)
+      |> Enum.filter(fn {_step, r} -> (r.request.state[:turn] || 0) >= min_turn end)
+      |> Enum.uniq_by(&elem(&1, 0))
+
+    selected =
+      unique_steps
+      |> Enum.group_by(fn {_step, r} -> r.request.state[:turn] || 0 end)
+      |> Enum.flat_map(fn {_turn, pairs} ->
+        pairs
+        |> Enum.sort_by(fn {step, _} -> :erlang.phash2({seed, step}) end)
+        |> Enum.with_index()
+      end)
+      |> Enum.sort_by(fn {{step, _r}, rank_in_turn} ->
+        {rank_in_turn, :erlang.phash2({seed, step})}
+      end)
+      |> Enum.take(cap)
+      |> Enum.map(fn {{_step, r}, _} ->
+        %{
+          state: r.request.state,
+          kind: r.request.kind,
+          value_target: r.value_target,
+          value_weight: 1.0,
+          step_subcount: 1
+        }
+      end)
+
+    selected
+  end
+
   defp advance_opp_tracking(_gs, _next, [], _order, sm, em), do: {sm, em}
 
   defp advance_opp_tracking(gs, next, evs, order, sm, em) do
     filter = Projection.event_filter(evs, gs, next)
 
-    {em2, new_by_p} =
-      Enum.reduce(order, {em, %{}}, fn p, {m, np} ->
-        fevs = filter.(p)
-        {Map.put(m, p, Enum.take((m[p] || []) ++ fevs, -12)), Map.put(np, p, fevs)}
+    em2 =
+      Enum.reduce(order, em, fn p, m ->
+        Map.put(m, p, Enum.take((m[p] || []) ++ filter.(p), -12))
       end)
 
-    changed? =
-      next.turn_number != gs.turn_number or
-        Enum.any?(evs, fn
-          %Events.TurnStarted{} -> true
-          %Events.MoveZone{to: :battlefield} -> true
-          %Events.MoveZone{from: :battlefield} -> true
-          %Events.ControlChanged{} -> true
-          %Events.CreateToken{} -> true
-          _ -> false
-        end)
+    {sm, em2}
+  end
 
-    sm2 =
-      if changed? do
-        Map.new(order, fn p ->
-          {_, tr} = Sickness.update(sm[p], Projection.for_player(next, p), new_by_p[p])
-          {p, tr}
-        end)
-      else
-        sm
-      end
+  defp maybe_save_reproducer(nil, _decks, _g, _gid, _mid, _digest, _rev), do: :ok
 
-    {sm2, em2}
+  defp maybe_save_reproducer(ledger_dir, decks, g, gid, mid, digest, rev) do
+    findings = Map.get(g, :findings, [])
+
+    if findings != [] or g.status in [:crashed, :stalled] do
+      repro_dir = Path.join(ledger_dir, "repro")
+
+      result_map =
+        g
+        |> Map.put_new(:findings, findings)
+        |> Map.put_new(:audit_flags, [])
+        |> Map.put_new(:transcript, [])
+        |> Map.put_new(:action_log, [])
+
+      Reproducer.save_bundle(repro_dir, decks, result_map, %{
+        game_id: gid,
+        matchup_id: mid,
+        discovery_source: :game_first,
+        caller_rev: rev,
+        card_store_digest: digest
+      })
+    end
+
+    :ok
   end
 
   defp generate_generation_data(store, matchups, rt_cur, league_rts, opts) do
@@ -481,6 +549,8 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     explore_eps = Keyword.fetch!(opts, :explore_eps)
     concurrency = Keyword.fetch!(opts, :max_concurrency)
     ledger_dir = Keyword.get(opts, :ledger_dir)
+    store_digest = CardStore.snapshot_digest(store)
+    git_rev = RunLedger.git_revision()
 
     jobs =
       for {{id, ds}, m_idx} <- Enum.with_index(matchups),
@@ -510,7 +580,15 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     ledger_out =
       RunLedger.run_pool(
         jobs,
-        fn %{decks: ds, seed: seed, opp_kind: opp_kind, cur_seat: cur_seat}, _attempt_id ->
+        fn %{
+             game_id: gid,
+             matchup_id: mid,
+             decks: ds,
+             seed: seed,
+             opp_kind: opp_kind,
+             cur_seat: cur_seat
+           },
+           _attempt_id ->
           case run_self_play_game(
                  store,
                  ds,
@@ -523,7 +601,12 @@ defmodule PremeMl.NativeNN.ExpertIteration do
                  search_worlds,
                  search_horizon,
                  awr_beta,
-                 explore_eps
+                 explore_eps,
+                 ledger_dir,
+                 gid,
+                 mid,
+                 store_digest,
+                 git_rev
                ) do
             {:ok, rows, extra_v, stats} -> {:ok, {rows, extra_v, stats}}
             :skip -> {:error, :record_skipped}
@@ -575,7 +658,12 @@ defmodule PremeMl.NativeNN.ExpertIteration do
          search_worlds,
          search_horizon,
          awr_beta,
-         explore_eps
+         explore_eps,
+         ledger_dir,
+         gid,
+         mid,
+         store_digest,
+         git_rev
        ) do
     scorer_cur =
       Runtime.scorer(rt_cur, dirichlet_eps: explore_eps, explore_max_turn: 10, rng_key: seed)
@@ -617,6 +705,8 @@ defmodule PremeMl.NativeNN.ExpertIteration do
            on_cancel: :drop_cancelled
          ) do
       {:ok, rec} ->
+        maybe_save_reproducer(ledger_dir, ds, rec.game, gid, mid, store_digest, git_rev)
+
         {labeled, extra_v, s_stats} =
           if search_pos > 0 do
             Search.label_recording(rt_cur, store, ds, rec,
@@ -678,7 +768,10 @@ defmodule PremeMl.NativeNN.ExpertIteration do
         kept_extra_v = if is_heuristic_opp?, do: [], else: extra_v
         {:ok, weighted_rows, kept_extra_v, s_stats}
 
-      {:error, _} ->
+      {:error, info} ->
+        if is_map(info[:game]),
+          do: maybe_save_reproducer(ledger_dir, ds, info.game, gid, mid, store_digest, git_rev)
+
         :skip
     end
   end

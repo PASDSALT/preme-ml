@@ -10,12 +10,12 @@ defmodule PremeMl.Dataset do
   Splits strictly by game ID hash so no game leaks across train and validation.
   """
 
-  alias PremeAgents.Replay
+  alias PremeMl.RecordingGate
   alias PremeMl.EntityFeatures
   alias PremeMl.Features
 
   @doc """
-  Extracts examples in parallel from all `.json.gz` files matching `run_dirs`.
+  Extracts verified recordings. Files without matching verification receipts appear in `:rejected`.
 
   Options:
     * `:max_replays` — optional cap (default `:all`)
@@ -62,12 +62,15 @@ defmodule PremeMl.Dataset do
           val_mod
         ),
         max_concurrency: concurrency,
-        ordered: false,
-        timeout: 60_000
+        ordered: true,
+        timeout: 60_000,
+        on_timeout: :kill_task
       )
+      |> Stream.zip(paths)
       |> Enum.reduce(
         %{
           games: 0,
+          rejected: [],
           value_train: [],
           value_val: [],
           policy_train: [],
@@ -82,7 +85,7 @@ defmodule PremeMl.Dataset do
           entity_policy_val: []
         },
         fn
-          {:ok, {:ok, g}}, acc ->
+          {{:ok, {:ok, g}}, _path}, acc ->
             split = g.split
             v_key = if split == :val, do: :value_val, else: :value_train
             p_key = if split == :val, do: :policy_val, else: :policy_train
@@ -100,8 +103,11 @@ defmodule PremeMl.Dataset do
             |> Map.update!(ev_key, &(g.entity_values ++ &1))
             |> Map.update!(ep_key, &(g.entity_policies ++ &1))
 
-          _, acc ->
-            acc
+          {{:ok, {:error, reason}}, path}, acc ->
+            %{acc | rejected: [{path, reason} | acc.rejected]}
+
+          {other, path}, acc ->
+            %{acc | rejected: [{path, other} | acc.rejected]}
         end
       )
 
@@ -131,13 +137,13 @@ defmodule PremeMl.Dataset do
          policy_backends,
          val_mod
        ) do
-    case Replay.load(path) do
+    case RecordingGate.load(path) do
       {:ok, replay} ->
         winner = get_in(replay, [:result, :winner_player_id])
         outcome = get_in(replay, [:result, :outcome])
 
         if outcome not in [:win, "win"] or not is_binary(winner) do
-          :skip
+          {:error, :non_decisive}
         else
           game_key = "#{replay.matchup_id}:#{replay.id}:#{replay.seed}"
           split = if :erlang.phash2(game_key, val_mod) == 0, do: :val, else: :train
@@ -179,8 +185,8 @@ defmodule PremeMl.Dataset do
            }}
         end
 
-      _ ->
-        :skip
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -223,6 +229,9 @@ defmodule PremeMl.Dataset do
         {vs, ps, ns, ts, evs, eps}
 
       Map.get(dec, :fallback?, false) == true ->
+        {vs, ps, ns, ts, evs, eps}
+
+      not is_nil(Map.get(dec, :rolled_back_by)) ->
         {vs, ps, ns, ts, evs, eps}
 
       not include_substituted? and substituted? ->

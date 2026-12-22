@@ -66,6 +66,45 @@ defmodule PremeMl.Native.IR do
 
   def parse_keywords(_), do: []
 
+  @doc """
+  Parses PREME's structured `keyword_spec` entries (`%{kind: :protection, predicate: ...}`,
+  `%{kind: :ward, costs: ...}`) emitted by `Preme.Projection.Facts` into canonical
+  keyword tags without relying on display-string regexes.
+  """
+  def parse_keyword_spec(specs) when is_list(specs) do
+    specs
+    |> Enum.flat_map(fn
+      %{kind: :protection, predicate: pred} -> parse_spec_predicate(pred)
+      %{kind: :ward} -> [:ward]
+      _ -> []
+    end)
+    |> Enum.uniq()
+  end
+
+  def parse_keyword_spec(_), do: []
+
+  defp parse_spec_predicate(:everything), do: [:protection, {:protection, :everything}]
+  defp parse_spec_predicate(:multicolored), do: [:protection, {:protection, :multicolored}]
+  defp parse_spec_predicate(:monocolored), do: [:protection, {:protection, :monocolored}]
+  defp parse_spec_predicate(:colorless), do: [:protection, {:protection, :colorless}]
+  defp parse_spec_predicate(:colored), do: [:protection, {:protection, :colored}]
+
+  defp parse_spec_predicate(%{op: :color, args: [c]}) when is_atom(c),
+    do: [:protection, {:protection, c}]
+
+  defp parse_spec_predicate(%{op: :type, args: [t]}) when is_atom(t),
+    do: [:protection, {:protection, t}]
+
+  defp parse_spec_predicate(%{op: op, args: [xs]}) when op in [:or, :and] and is_list(xs) do
+    [:protection | Enum.flat_map(xs, &parse_spec_predicate/1)] |> Enum.uniq()
+  end
+
+  defp parse_spec_predicate(%{op: op, args: xs}) when op in [:or, :and] and is_list(xs) do
+    [:protection | Enum.flat_map(xs, &parse_spec_predicate/1)] |> Enum.uniq()
+  end
+
+  defp parse_spec_predicate(_), do: [:protection]
+
   defp parse_keyword(kw) when is_atom(kw), do: [kw]
 
   defp parse_keyword({:protection, :everything}), do: [:protection, {:protection, :everything}]
@@ -302,7 +341,10 @@ defmodule PremeMl.Native.IR do
       trigger_events: MapSet.new(),
       costs: MapSet.new(),
       effects: MapSet.new(),
-      keywords: MapSet.new(parse_keywords(card[:keywords] || []))
+      keywords:
+        MapSet.new(
+          parse_keywords(card[:keywords] || []) ++ parse_keyword_spec(card[:keyword_spec] || [])
+        )
     }
 
     acc =
@@ -310,19 +352,43 @@ defmodule PremeMl.Native.IR do
         merge_ability(a, ab, 0)
       end)
 
-    # If live abilities include a granted :mana ability not reflected in printed IR,
-    # mark :any mana color so granted mana abilities (e.g. Chromatic Lantern / Cryptolith) show up.
-    has_live_mana? = Enum.any?(card[:abilities] || [], &(&1[:kind] == :mana))
-
+    # Prefer PREME Projection.Facts live `repeatable_mana_colors` when present
+    # (captures Blood Moon / Urborg / layer-6 granted & lost mana abilities).
     acc =
-      if has_live_mana? and MapSet.size(acc.repeatable_mana_colors) == 0 do
-        %{
-          acc
-          | mana_colors: MapSet.put(acc.mana_colors, :any),
-            repeatable_mana_colors: MapSet.put(acc.repeatable_mana_colors, :any)
-        }
-      else
-        acc
+      case card[:repeatable_mana_colors] do
+        live_colors when is_list(live_colors) ->
+          live_set = MapSet.new(live_colors)
+
+          %{
+            acc
+            | repeatable_mana_colors: live_set,
+              mana_colors:
+                if(card[:zone] == :battlefield and MapSet.size(live_set) > 0,
+                  do: live_set,
+                  else: MapSet.union(acc.mana_colors, live_set)
+                ),
+              effects:
+                if(MapSet.size(live_set) > 0,
+                  do: MapSet.put(acc.effects, :ramp_mana),
+                  else: acc.effects
+                )
+          }
+
+        _ ->
+          # Fallback when synthetic card maps lack `repeatable_mana_colors`:
+          # if live abilities include a granted :mana ability not reflected in printed IR,
+          # mark :any mana color so granted mana abilities show up.
+          has_live_mana? = Enum.any?(card[:abilities] || [], &(&1[:kind] == :mana))
+
+          if has_live_mana? and MapSet.size(acc.repeatable_mana_colors) == 0 do
+            %{
+              acc
+              | mana_colors: MapSet.put(acc.mana_colors, :any),
+                repeatable_mana_colors: MapSet.put(acc.repeatable_mana_colors, :any)
+            }
+          else
+            acc
+          end
       end
 
     # Basic lands also function as mana sources even when printed abilities are empty
@@ -430,6 +496,10 @@ defmodule PremeMl.Native.IR do
         acc
       end
     end)
+  end
+
+  defp repeatable_mana_colors(%{repeatable_mana_colors: live}) when is_list(live) do
+    MapSet.new(live)
   end
 
   defp repeatable_mana_colors(card) do

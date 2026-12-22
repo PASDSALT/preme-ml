@@ -2,17 +2,18 @@ defmodule PremeMl.NativeNN.Match do
   @moduledoc """
   Hidden-information-safe match driver and mirror-paired ALL14 arena supporting
   both single-pass `Native.seat/2` policies AND online Value-Bootstrapped Search
-  seats (`search_seat/2`).
+  seats (`search_seat/2`), backed by `Preme.Playtest.Auto`, `Preme.Playtest.Session`,
+  and `Preme.Playtest.Reproducer` v4 bundles.
 
   Never passes `%Preme.GameState{}` to any scorer: search seats receive only a
-  closed `determinize_fn = fn seed -> Native.World.sample(state, pid, seed) end`.
+  closed `determinize_fn = fn seed -> Native.World.sample_safe(state, pid, seed) end`.
   """
 
-  alias Preme.{CardStore, Engine, Events, PaymentPlanner, Projection, Prompt}
-  alias Preme.Playtest.{Policy, Runner}
+  alias Preme.{CardStore, Engine, Projection, Prompt}
+  alias Preme.Playtest.{Attempt, Auto, Policy, Reproducer, Runner, Session}
   alias Preme.Playtest.Policy.Heuristic
   alias PremeMl.Native
-  alias PremeMl.Native.{Ranker, Sickness, State, World}
+  alias PremeMl.Native.{Ranker, State, World}
   alias PremeMl.NativeNN.{Runtime, Search}
   alias PremeMl.RunLedger
 
@@ -44,6 +45,8 @@ defmodule PremeMl.NativeNN.Match do
 
   Returns aggregate score, W-L-D, pair directions (ahead/behind/tied),
   exact two-sided paired sign test p-value, and per-matchup breakdown.
+  Automatically persists private `Preme.Playtest.Reproducer` v4 bundles under
+  `<ledger_dir>/repro/` whenever any game reports engine findings, crashes, or stalls.
   """
   def mirror_arena(store, matchups, seat_a, seat_b, opts \\ []) do
     pairs_per_matchup = Keyword.get(opts, :pairs, 2)
@@ -54,6 +57,8 @@ defmodule PremeMl.NativeNN.Match do
     game_timeout = Keyword.get(opts, :game_timeout_ms, 600_000)
     ledger_dir = Keyword.get(opts, :ledger_dir)
     resume? = Keyword.get(opts, :resume?, false)
+    store_digest = CardStore.snapshot_digest(store)
+    git_rev = RunLedger.git_revision()
 
     jobs =
       for {{id, ds}, m_idx} <- Enum.with_index(matchups),
@@ -77,13 +82,14 @@ defmodule PremeMl.NativeNN.Match do
     ledger_out =
       RunLedger.run_pool(
         jobs,
-        fn %{matchup_id: id, decks: ds, seed: seed, side: side}, _attempt_id ->
+        fn %{game_id: gid, matchup_id: id, decks: ds, seed: seed, side: side}, _attempt_id ->
           seats =
             if side == :a,
               do: %{a: seat_a, b: seat_b},
               else: %{a: seat_b, b: seat_a}
 
           g = play(store, ds, seats, [seed: seed] ++ game_opts)
+          maybe_save_reproducer(ledger_dir, ds, g, gid, id, store_digest, git_rev)
 
           pts =
             case {g.status, g.outcome} do
@@ -92,7 +98,16 @@ defmodule PremeMl.NativeNN.Match do
               _ -> 0.5
             end
 
-          {:ok, %{id: id, seed: seed, side: side, pts: pts, status: g.status, turns: g.turns}}
+          {:ok,
+           %{
+             id: id,
+             seed: seed,
+             side: side,
+             pts: pts,
+             status: g.status,
+             turns: g.turns,
+             findings_count: length(Map.get(g, :findings, []))
+           }}
         end,
         ledger_dir: ledger_dir,
         resume?: resume?,
@@ -104,7 +119,8 @@ defmodule PremeMl.NativeNN.Match do
             side: String.to_atom(m["side"]),
             pts: m["pts"] * 1.0,
             status: String.to_atom(m["status"]),
-            turns: m["turns"]
+            turns: m["turns"],
+            findings_count: m["findings_count"] || 0
           }
         end,
         max_concurrency: concurrency,
@@ -114,7 +130,8 @@ defmodule PremeMl.NativeNN.Match do
           base_seed: base_seed,
           max_turns: max_turns,
           max_steps: max_steps,
-          git_rev: RunLedger.git_revision()
+          card_store_digest: store_digest,
+          git_rev: git_rev
         }
       )
 
@@ -141,13 +158,14 @@ defmodule PremeMl.NativeNN.Match do
     end
   end
 
-  # --- Search-Capable Runner Loop ---
+  # --- Search-Capable Session + Auto Driver ---
 
   defp play_with_search(store, decks, seats, opts) do
     seed = Keyword.get(opts, :seed, 1)
     max_steps = Keyword.get(opts, :max_steps, 2000)
     max_turns = Keyword.get(opts, :max_turns, 60)
     order = Keyword.get_lazy(opts, :turn_order, fn -> Enum.sort(Map.keys(decks)) end)
+    on_attempt = Keyword.get(opts, :on_attempt)
 
     spec = %{
       turn_order: order,
@@ -160,208 +178,258 @@ defmodule PremeMl.NativeNN.Match do
     init_policies =
       Map.new(seats, fn
         {pid, {:search_seat, rt, sopts}} ->
-          {pid, {:search, rt, sopts, Sickness.new()}}
+          {pid, {:search, rt, sopts}}
 
         {pid, {mod, pctx}} ->
           {pid, {:policy, mod, Map.put_new(pctx, :card_store, store)}}
       end)
 
+    session0 = Session.new(on_attempt: on_attempt)
+
     acc = %{
       seed: seed,
+      turn_order: order,
       store: store,
       policies: init_policies,
       max_steps: max_steps,
       max_turns: max_turns,
       steps: 0,
       steps_this_turn: 0,
-      cancelled_actions: MapSet.new(),
-      last_chosen_action: nil,
+      decision_seq: 0,
       recent_events: Map.new(order, &{&1, []}),
-      prompt_retries: 0
+      prompt_retries: 0,
+      attempts_rev: [],
+      action_log_rev: [],
+      findings_rev: []
     }
 
     case Engine.new_game(spec) do
       {:awaiting_input, _, _, state, evs} ->
-        loop(state, record_events(acc, nil, state, evs))
+        loop(state, session0, record_events(acc, nil, state, evs))
 
       {:ok, state, evs} ->
-        loop(state, record_events(acc, nil, state, evs))
+        loop(state, session0, record_events(acc, nil, state, evs))
 
       {:error, reason} ->
-        %{seed: seed, status: :crashed, outcome: reason, turns: 0, steps: 0, prompt_retries: 0}
+        finalize(acc, :crashed, {:new_game_error, reason}, 0)
     end
   end
 
-  defp loop(%{status: :finished, outcome: outcome, turn_number: t}, acc) do
-    %{
-      seed: acc.seed,
-      status: :finished,
-      outcome: outcome,
-      turns: t,
-      steps: acc.steps,
-      prompt_retries: acc.prompt_retries
-    }
+  defp loop(%{status: :finished, outcome: outcome, turn_number: t}, _session, acc) do
+    finalize(acc, :finished, outcome, t)
   end
 
-  defp loop(%{turn_number: t}, %{max_turns: mt} = acc) when t > mt do
-    %{
-      seed: acc.seed,
-      status: :turn_limit,
-      outcome: nil,
-      turns: t,
-      steps: acc.steps,
-      prompt_retries: acc.prompt_retries
-    }
+  defp loop(%{turn_number: t}, _session, %{max_turns: mt} = acc) when t > mt do
+    finalize(acc, :turn_limit, nil, t)
   end
 
-  defp loop(%{turn_number: t}, %{steps: s, max_steps: ms} = acc) when s >= ms do
-    %{
-      seed: acc.seed,
-      status: :step_limit,
-      outcome: nil,
-      turns: t,
-      steps: s,
-      prompt_retries: acc.prompt_retries
-    }
+  defp loop(%{turn_number: t}, _session, %{steps: s, max_steps: ms} = acc) when s >= ms do
+    finalize(acc, :step_limit, nil, t)
   end
 
-  defp loop(%{pending_prompt: %Prompt{kind: :pay_mana, id: id, player_id: p} = prompt} = g, acc) do
-    res =
-      case PaymentPlanner.auto_pay(g, p, sources: :auto) do
-        {:error, _} -> PaymentPlanner.auto_pay(g, p, sources: :all_sources)
-        other -> other
-      end
+  defp loop(g, session, acc) do
+    remaining = max(1, acc.max_steps - acc.steps)
 
-    case res do
+    {stop, session2} =
+      Auto.advance(g, session,
+        card_store: acc.store,
+        max_steps: remaining,
+        smart_pass?: false
+      )
+
+    case stop do
+      {:finished, next_g, attempts, evs} ->
+        acc2 = absorb_auto(acc, g, next_g, attempts, evs)
+        finalize(acc2, :finished, next_g.outcome, next_g.turn_number)
+
+      {:decision_needed, d, next_g, attempts, evs} ->
+        acc2 = absorb_auto(acc, g, next_g, attempts, evs)
+
+        cond do
+          next_g.turn_number > acc2.max_turns ->
+            finalize(acc2, :turn_limit, nil, next_g.turn_number)
+
+          acc2.steps >= acc2.max_steps ->
+            finalize(acc2, :step_limit, nil, next_g.turn_number)
+
+          true ->
+            handle_decision(next_g, d, session2, acc2)
+        end
+
+      {:stalled, :step_limit, next_g, attempts, evs} ->
+        acc2 = absorb_auto(acc, g, next_g, attempts, evs)
+        finalize(acc2, :step_limit, nil, next_g.turn_number)
+
+      {:stalled, reason, next_g, attempts, evs} ->
+        acc2 = absorb_auto(acc, g, next_g, attempts, evs)
+        finalize(acc2, :stalled, reason, next_g.turn_number)
+
+      {:crashed, reason, next_g, attempts, evs} ->
+        acc2 =
+          absorb_auto(acc, g, next_g, attempts, evs)
+          |> add_crash_finding(List.last(attempts), next_g.turn_number)
+
+        finalize(acc2, :crashed, reason, next_g.turn_number)
+    end
+  end
+
+  defp handle_decision(g, %{kind: :priority, player_id: p} = d, session, acc) do
+    view = Projection.for_player(g, p)
+    recent = acc.recent_events[p] || []
+    dec_ref = acc.decision_seq + 1
+    {action, acc} = pick_priority_action(g, p, view, d.legal_actions, recent, acc)
+    acc = %{acc | decision_seq: dec_ref}
+    confirmed? = Attempt.confirmed?(action, d.legal_actions, d)
+
+    {result, rec, session2} =
+      Session.run(session, g, p, action,
+        card_store: acc.store,
+        decision_ref: dec_ref,
+        source: :policy,
+        confirmed_legal?: confirmed?
+      )
+
+    acc = push_attempt(acc, rec)
+
+    case result do
       {:ok, next, evs} ->
-        loop(next, advance_acc(acc, g, next, evs, nil))
+        acc =
+          if confirmed? and match?({:cancelled, _}, rec.outcome) do
+            add_finding(
+              acc,
+              :confirmed_legal_action_cancelled,
+              rec.step_before,
+              g.turn_number,
+              "Confirmed legal priority action cancelled",
+              %{player: p, action: action}
+            )
+          else
+            acc
+          end
 
-      {:awaiting_input, _, _, next, evs} ->
-        loop(next, advance_acc(acc, g, next, evs, nil))
+        loop(next, session2, advance_after_ok(acc, g, next, evs))
 
-      {:error, _} ->
-        if Prompt.cancellable?(prompt) do
-          cancelled =
-            if acc.last_chosen_action && acc.last_chosen_action != :pass_priority,
-              do: MapSet.put(acc.cancelled_actions, acc.last_chosen_action),
-              else: acc.cancelled_actions
+      {:error, reason} ->
+        acc =
+          if confirmed? do
+            add_finding(
+              acc,
+              :confirmed_legal_action_rejected,
+              rec.step_before,
+              g.turn_number,
+              "Confirmed legal priority action rejected: #{inspect(reason)}",
+              %{player: p, action: action, reason: reason}
+            )
+          else
+            acc
+          end
 
-          case Engine.handle_action(g, p, {:respond, id, :cancel}, card_store: acc.store) do
+        if action != :pass_priority and :pass_priority in d.legal_actions do
+          {fb_res, fb_rec, session3} =
+            Session.run(session2, g, p, :pass_priority,
+              card_store: acc.store,
+              decision_ref: dec_ref,
+              source: :fallback,
+              confirmed_legal?: true
+            )
+
+          acc = push_attempt(acc, fb_rec)
+
+          case fb_res do
             {:ok, next, evs} ->
-              loop(
-                next,
-                advance_acc(
-                  %{acc | cancelled_actions: cancelled, last_chosen_action: nil},
-                  g,
-                  next,
-                  evs,
-                  nil
-                )
-              )
+              loop(next, session3, advance_after_ok(acc, g, next, evs))
 
-            {:awaiting_input, _, _, next, evs} ->
-              loop(
-                next,
-                advance_acc(
-                  %{acc | cancelled_actions: cancelled, last_chosen_action: nil},
-                  g,
-                  next,
-                  evs,
-                  nil
-                )
-              )
+            {:error, fb_reason} ->
+              finalize(acc, :stalled, fb_reason, g.turn_number)
 
-            _ ->
-              %{
-                seed: acc.seed,
-                status: :stalled,
-                outcome: :cancel_failed,
-                turns: g.turn_number,
-                steps: acc.steps,
-                prompt_retries: acc.prompt_retries
-              }
+            {:crash, _, _} ->
+              acc = add_crash_finding(acc, fb_rec, g.turn_number)
+              finalize(acc, :crashed, fb_rec.outcome, g.turn_number)
           end
         else
-          %{
-            seed: acc.seed,
-            status: :stalled,
-            outcome: :unpayable,
-            turns: g.turn_number,
-            steps: acc.steps,
-            prompt_retries: acc.prompt_retries
-          }
+          finalize(acc, :stalled, {:action_rejected, action, reason}, g.turn_number)
         end
+
+      {:crash, _, _} ->
+        acc = add_crash_finding(acc, rec, g.turn_number)
+        finalize(acc, :crashed, rec.outcome, g.turn_number)
     end
   end
 
-  defp loop(%{pending_prompt: %Prompt{player_id: p, id: id} = prompt} = g, acc) do
-    cond do
-      auto_empty_combat?(prompt) ->
-        submit_direct(g, p, {:respond, id, %{}}, acc)
+  defp handle_decision(g, %{kind: :prompt, player_id: p} = d, session, acc) do
+    prompt = g.pending_prompt
+    view = Projection.for_player(g, p)
+    proj_prompt = Map.put(d.prompt, :choice_spec, d.prompt_spec[:choice_spec])
+    recent = acc.recent_events[p] || []
+    dec_ref = acc.decision_seq + 1
+    {answer, acc} = pick_prompt_answer(g, p, view, proj_prompt, recent, acc)
+    acc = %{acc | decision_seq: dec_ref}
 
-      match?(%Prompt{kind: :opening_hand, options: %{candidates: []}}, prompt) ->
-        submit_direct(g, p, {:respond, id, []}, acc)
+    if prompt.kind == :pay_optional_cost and answer == true do
+      {result, rec, session2} =
+        Session.run(session, g, p, :auto_pay_optional,
+          card_store: acc.store,
+          decision_ref: dec_ref,
+          source: :auto_pay
+        )
 
-      match?({:ok, _}, trivial_prompt_answer(prompt)) ->
-        {:ok, ans} = trivial_prompt_answer(prompt)
-        submit_direct(g, p, {:respond, id, ans}, acc)
+      acc = push_attempt(acc, rec)
 
-      true ->
-        handle_prompt(g, prompt, acc)
-    end
-  end
-
-  defp loop(%{status: :in_progress, priority_player_id: p} = g, acc) when not is_nil(p) do
-    legal =
-      Engine.legal_actions(g, p)
-      |> Enum.reject(&(&1 != :pass_priority and MapSet.member?(acc.cancelled_actions, &1)))
-
-    if :pass_priority in legal and
-         Enum.all?(
-           legal,
-           &(&1 in [:pass_priority, :concede] or match?({:activate_mana_ability, _, _}, &1))
-         ) do
-      submit_direct(g, p, :pass_priority, acc)
-    else
-      view = Projection.for_player(g, p)
-      recent = acc.recent_events[p] || []
-      {action, acc} = pick_priority_action(g, p, view, legal, recent, acc)
-      last = if action == :pass_priority, do: nil, else: action
-      acc = %{acc | last_chosen_action: last}
-
-      case Engine.handle_action(g, p, action, card_store: acc.store) do
+      case result do
         {:ok, next, evs} ->
-          loop(next, advance_acc(acc, g, next, evs, action))
-
-        {:awaiting_input, _, _, next, evs} ->
-          loop(next, advance_acc(acc, g, next, evs, action))
+          loop(next, session2, advance_after_ok(acc, g, next, evs))
 
         {:error, _} ->
-          if action != :pass_priority and :pass_priority in legal do
-            submit_direct(g, p, :pass_priority, acc)
-          else
-            %{
-              seed: acc.seed,
-              status: :stalled,
-              outcome: :action_rejected,
-              turns: g.turn_number,
-              steps: acc.steps,
-              prompt_retries: acc.prompt_retries
-            }
-          end
+          try_prompt_answers(g, p, prompt.id, [true, false], session2, acc, dec_ref, 1)
+
+        {:crash, _, _} ->
+          acc = add_crash_finding(acc, rec, g.turn_number)
+          finalize(acc, :crashed, rec.outcome, g.turn_number)
       end
+    else
+      fallbacks = build_fallback_answers(view, proj_prompt, prompt, acc.store)
+
+      cands =
+        [answer | fallbacks]
+        |> Enum.uniq()
+        |> Enum.reject(&MapSet.member?(session.cancelled, {:respond, prompt.id, &1}))
+
+      try_prompt_answers(g, p, prompt.id, cands, session, acc, dec_ref, 0)
     end
   end
 
-  defp loop(g, acc) do
-    %{
-      seed: acc.seed,
-      status: :stalled,
-      outcome: :unexpected,
-      turns: g.turn_number,
-      steps: acc.steps,
-      prompt_retries: acc.prompt_retries
-    }
+  defp try_prompt_answers(g, _p, _id, [], _session, acc, _dec_ref, _tries) do
+    finalize(acc, :stalled, :prompt_rejected, g.turn_number)
+  end
+
+  defp try_prompt_answers(g, p, id, [ans | rest], session, acc, dec_ref, tries) do
+    source = if tries == 0, do: :policy, else: :fallback
+
+    {result, rec, session2} =
+      Session.run(session, g, p, {:respond, id, ans},
+        card_store: acc.store,
+        decision_ref: dec_ref,
+        source: source
+      )
+
+    acc = push_attempt(acc, rec)
+
+    case result do
+      {:ok, next, evs} ->
+        acc2 =
+          if tries > 0,
+            do: %{acc | prompt_retries: acc.prompt_retries + 1},
+            else: acc
+
+        loop(next, session2, advance_after_ok(acc2, g, next, evs))
+
+      {:error, _} ->
+        try_prompt_answers(g, p, id, rest, session2, acc, dec_ref, tries + 1)
+
+      {:crash, _, _} ->
+        acc = add_crash_finding(acc, rec, g.turn_number)
+        finalize(acc, :crashed, rec.outcome, g.turn_number)
+    end
   end
 
   defp pick_priority_action(g, p, view, legal, recent, acc) do
@@ -377,10 +445,7 @@ defmodule PremeMl.NativeNN.Match do
 
         {action, put_in(acc, [:policies, p], {:policy, mod, next_ctx})}
 
-      {:search, rt, sopts, sick} ->
-        {enriched, next_sick} =
-          Sickness.update(sick, view, recent, Sickness.proven_awake_from_legal(legal))
-
+      {:search, rt, sopts} ->
         actions =
           Enum.reject(legal, &(&1 == :concede or match?({:activate_mana_ability, _, _}, &1)))
 
@@ -390,13 +455,13 @@ defmodule PremeMl.NativeNN.Match do
               only
 
             _ ->
-              state = State.build(enriched, recent, acc.store)
+              state = State.build(view, recent, acc.store)
               req = %{state: state, kind: :priority, source: nil, assigned: %{}, actions: actions}
               prior_logits = Runtime.predict_logits(rt, req)
               prior_probs = Ranker.softmax(prior_logits)
 
               if acc.steps_this_turn < 16 and Search.contested?(req, prior_probs, sopts) do
-                world_fn = fn w -> World.sample(g, p, {acc.seed, acc.steps, w}) end
+                world_fn = fn w -> World.sample_safe(g, p, {acc.seed, acc.steps, w}) end
 
                 res =
                   Search.search_decision(
@@ -415,36 +480,7 @@ defmodule PremeMl.NativeNN.Match do
               end
           end
 
-        {action, put_in(acc, [:policies, p], {:search, rt, sopts, next_sick})}
-    end
-  end
-
-  defp handle_prompt(g, %Prompt{id: id, player_id: p} = prompt, acc) do
-    view = Projection.for_player(g, p)
-    proj_prompt = view.pending_prompt
-    recent = acc.recent_events[p] || []
-    {answer, acc} = pick_prompt_answer(g, p, view, proj_prompt, recent, acc)
-
-    if prompt.kind == :pay_optional_cost and answer == true do
-      case PaymentPlanner.auto_pay(g, p, sources: :all_sources) do
-        {:ok, next, evs} ->
-          loop(next, advance_acc(acc, g, next, evs, nil))
-
-        {:awaiting_input, _, _, next, evs} ->
-          loop(next, advance_acc(acc, g, next, evs, nil))
-
-        {:error, _} ->
-          try_prompt_answers(g, p, id, prompt, [true, false], acc, 0)
-      end
-    else
-      fallbacks = build_fallback_answers(view, proj_prompt, prompt, acc.store)
-
-      cands =
-        [answer | fallbacks]
-        |> Enum.uniq()
-        |> Enum.reject(&MapSet.member?(acc.cancelled_actions, {:prompt_answer, id, &1}))
-
-      try_prompt_answers(g, p, id, prompt, cands, acc, 0)
+        {action, acc}
     end
   end
 
@@ -466,22 +502,19 @@ defmodule PremeMl.NativeNN.Match do
 
         {ans, put_in(acc, [:policies, p], {:policy, mod, next_ctx})}
 
-      {:search, rt, sopts, sick} ->
-        {enriched, next_sick} =
-          Sickness.update(sick, view, recent, Sickness.proven_awake_from_prompt(proj_prompt))
-
-        world_fn = fn w -> World.sample(g, p, {acc.seed, acc.steps, w}) end
+      {:search, rt, sopts} ->
+        world_fn = fn w -> World.sample_safe(g, p, {acc.seed, acc.steps, w}) end
 
         ans =
           cond do
             proj_prompt.kind in [:declare_attackers, :declare_blockers] ->
               mode = if proj_prompt.kind == :declare_attackers, do: :attack, else: :block
-              st = State.build(enriched, recent, acc.store)
+              st = State.build(view, recent, acc.store)
 
               Search.search_combat_plan(
                 rt,
                 world_fn,
-                enriched,
+                view,
                 proj_prompt,
                 st,
                 mode,
@@ -495,7 +528,7 @@ defmodule PremeMl.NativeNN.Match do
 
               case Native.Choices.choices(proj_prompt) do
                 [_ | _] = cands when length(cands) >= 2 ->
-                  st = State.build(enriched, recent, acc.store)
+                  st = State.build(view, recent, acc.store)
 
                   req = %{
                     state: st,
@@ -526,56 +559,117 @@ defmodule PremeMl.NativeNN.Match do
                   end
 
                 _ ->
-                  elem(Native.answer_prompt(enriched, proj_prompt, recent, nctx), 0)
+                  elem(Native.answer_prompt(view, proj_prompt, recent, nctx), 0)
               end
 
             true ->
               {Native, nctx} = Runtime.seat(rt, track_sickness?: false)
               nctx = Map.put(nctx, :card_store, acc.store)
-              elem(Native.answer_prompt(enriched, proj_prompt, recent, nctx), 0)
+              elem(Native.answer_prompt(view, proj_prompt, recent, nctx), 0)
           end
 
-        {ans, put_in(acc, [:policies, p], {:search, rt, sopts, next_sick})}
+        {ans, acc}
     end
   end
 
-  defp try_prompt_answers(g, _p, _id, _prompt, [], acc, _tries) do
+  defp absorb_auto(acc, before_g, after_g, attempts, evs) do
+    acc2 = Enum.reduce(attempts, acc, &push_attempt(&2, &1))
+    completed = Enum.count(attempts, &completed_outcome?(&1.outcome))
+
+    steps_this_turn =
+      if after_g.turn_number == before_g.turn_number,
+        do: acc2.steps_this_turn + completed,
+        else: 0
+
+    %{acc2 | steps: acc2.steps + completed, steps_this_turn: steps_this_turn}
+    |> record_events(before_g, after_g, evs)
+  end
+
+  defp advance_after_ok(acc, before_g, after_g, evs) do
+    steps_this_turn =
+      if after_g.turn_number == before_g.turn_number, do: acc.steps_this_turn + 1, else: 0
+
+    %{acc | steps: acc.steps + 1, steps_this_turn: steps_this_turn}
+    |> record_events(before_g, after_g, evs)
+  end
+
+  defp push_attempt(acc, rec) do
+    action_log_rev =
+      if completed_outcome?(rec.outcome),
+        do: [{rec.player_id, rec.action} | acc.action_log_rev],
+        else: acc.action_log_rev
+
+    %{acc | attempts_rev: [rec | acc.attempts_rev], action_log_rev: action_log_rev}
+  end
+
+  defp completed_outcome?(:ok), do: true
+  defp completed_outcome?({:cancelled, _}), do: true
+  defp completed_outcome?(_), do: false
+
+  defp add_finding(acc, kind, step, turn, detail, meta) do
+    f = %{kind: kind, step: step, turn: turn, detail: detail, meta: meta}
+    %{acc | findings_rev: [f | acc.findings_rev]}
+  end
+
+  defp add_crash_finding(
+         acc,
+         %{action: action, player_id: pid, step_before: step, outcome: {:crash, ex, _}},
+         turn
+       ) do
+    kind = Attempt.crash_kind(action)
+
+    add_finding(acc, kind, step, turn, "Engine/planner crash: #{inspect(ex)}", %{
+      player: pid,
+      action: action,
+      exception: ex
+    })
+  end
+
+  defp add_crash_finding(acc, _, _), do: acc
+
+  defp finalize(acc, status, outcome, turns) do
     %{
       seed: acc.seed,
-      status: :stalled,
-      outcome: :prompt_rejected,
-      turns: g.turn_number,
+      turn_order: acc.turn_order,
+      status: status,
+      outcome: outcome,
+      turns: turns,
       steps: acc.steps,
-      prompt_retries: acc.prompt_retries
+      prompt_retries: acc.prompt_retries,
+      attempts: Enum.reverse(acc.attempts_rev),
+      action_log: Enum.reverse(acc.action_log_rev),
+      findings: Enum.reverse(acc.findings_rev),
+      audit_flags: [],
+      transcript: [],
+      card_store_digest: CardStore.snapshot_digest(acc.store)
     }
   end
 
-  defp try_prompt_answers(g, p, id, prompt, [ans | rest], acc, tries) do
-    acc_step =
-      if prompt.kind == :choose_cast_from_exile and ans != :done,
-        do: %{acc | last_chosen_action: {:prompt_answer, id, ans}},
-        else: acc
+  defp maybe_save_reproducer(nil, _decks, _g, _gid, _mid, _digest, _rev), do: :ok
 
-    case Engine.handle_action(g, p, {:respond, id, ans}, card_store: acc.store) do
-      {:ok, next, evs} ->
-        acc2 =
-          if tries > 0,
-            do: %{acc_step | prompt_retries: acc_step.prompt_retries + 1},
-            else: acc_step
+  defp maybe_save_reproducer(ledger_dir, decks, g, gid, mid, digest, rev) do
+    findings = Map.get(g, :findings, [])
 
-        loop(next, advance_acc(acc2, g, next, evs, nil))
+    if findings != [] or g.status in [:crashed, :stalled] do
+      repro_dir = Path.join(ledger_dir, "repro")
 
-      {:awaiting_input, _, _, next, evs} ->
-        acc2 =
-          if tries > 0,
-            do: %{acc_step | prompt_retries: acc_step.prompt_retries + 1},
-            else: acc_step
+      result_map =
+        g
+        |> Map.put_new(:findings, findings)
+        |> Map.put_new(:audit_flags, [])
+        |> Map.put_new(:transcript, [])
+        |> Map.put_new(:action_log, [])
 
-        loop(next, advance_acc(acc2, g, next, evs, nil))
-
-      {:error, _} ->
-        try_prompt_answers(g, p, id, prompt, rest, acc, tries + 1)
+      Reproducer.save_bundle(repro_dir, decks, result_map, %{
+        game_id: gid,
+        matchup_id: mid,
+        discovery_source: :game_first,
+        caller_rev: rev,
+        card_store_digest: digest
+      })
     end
+
+    :ok
   end
 
   defp build_fallback_answers(_view, %{kind: :choose_squad}, _prompt, _store), do: [0]
@@ -636,65 +730,6 @@ defmodule PremeMl.NativeNN.Match do
 
   defp all_block_first_fallback(_), do: %{}
 
-  defp submit_direct(g, p, action, acc) do
-    case Engine.handle_action(g, p, action, card_store: acc.store) do
-      {:ok, next, evs} ->
-        loop(next, advance_acc(acc, g, next, evs, action))
-
-      {:awaiting_input, _, _, next, evs} ->
-        loop(next, advance_acc(acc, g, next, evs, action))
-
-      {:error, reason} ->
-        %{
-          seed: acc.seed,
-          status: :stalled,
-          outcome: reason,
-          turns: g.turn_number,
-          steps: acc.steps,
-          prompt_retries: acc.prompt_retries
-        }
-    end
-  end
-
-  defp advance_acc(acc, before_g, after_g, evs, action) do
-    steps_this_turn =
-      if after_g.turn_number == before_g.turn_number, do: acc.steps_this_turn + 1, else: 0
-
-    {cancelled_next, next_last} =
-      cond do
-        Events.cancelled?(evs) ->
-          cand = action || acc.last_chosen_action
-
-          c2 =
-            if cand != nil and cand != :pass_priority,
-              do: MapSet.put(acc.cancelled_actions, cand),
-              else: acc.cancelled_actions
-
-          {c2, nil}
-
-        after_g.pending_prompt == nil ->
-          {MapSet.new(), nil}
-
-        true ->
-          last =
-            if action != nil and action != :pass_priority,
-              do: action,
-              else: acc.last_chosen_action
-
-          {acc.cancelled_actions, last}
-      end
-
-    acc = %{
-      acc
-      | steps: acc.steps + 1,
-        steps_this_turn: steps_this_turn,
-        cancelled_actions: cancelled_next,
-        last_chosen_action: next_last
-    }
-
-    record_events(acc, before_g, after_g, evs)
-  end
-
   defp record_events(acc, before_g, after_g, evs) when is_list(evs) and evs != [] do
     ref_before = before_g || after_g
     filter = Projection.event_filter(evs, ref_before, after_g)
@@ -708,48 +743,6 @@ defmodule PremeMl.NativeNN.Match do
   end
 
   defp record_events(acc, _, _, _), do: acc
-
-  defp auto_empty_combat?(%Prompt{kind: k, options: %{candidates: []}})
-       when k in [:declare_attackers, :declare_blockers],
-       do: true
-
-  defp auto_empty_combat?(_), do: false
-
-  defp trivial_prompt_answer(%Prompt{
-         kind: :choose_targets,
-         options: %{legal_targets: [only], min_targets: 1, max_targets: 1}
-       }),
-       do: {:ok, [only]}
-
-  defp trivial_prompt_answer(%Prompt{
-         kind: :choose_mana,
-         options: %{allowed: [only], any_combination?: true, amount: n}
-       }),
-       do: {:ok, List.duplicate(only, n)}
-
-  defp trivial_prompt_answer(%Prompt{kind: :choose_mana, options: %{allowed: [only]}}),
-    do: {:ok, only}
-
-  defp trivial_prompt_answer(%Prompt{
-         kind: :choose_modes,
-         options: %{legal_modes: legal, min: m, max: m}
-       })
-       when is_list(legal) and length(legal) == m,
-       do: {:ok, legal}
-
-  defp trivial_prompt_answer(%Prompt{kind: :choose_starting_player, options: %{players: [only]}}),
-    do: {:ok, only}
-
-  defp trivial_prompt_answer(%Prompt{kind: :order_triggers, options: %{trigger_ids: [only]}}),
-    do: {:ok, [only]}
-
-  defp trivial_prompt_answer(%Prompt{
-         kind: :choose_replacement,
-         options: %{candidates: [%{id: id}]}
-       }),
-       do: {:ok, id}
-
-  defp trivial_prompt_answer(_), do: :none
 
   defp summarize_arena(results) do
     wins = Enum.count(results, &(elem(&1, 3) == 1.0))
@@ -805,7 +798,12 @@ defmodule PremeMl.NativeNN.Match do
     }
   end
 
+  defp comb(n, k) when k < 0 or k > n, do: 0
   defp comb(_n, 0), do: 1
-  defp comb(n, k) when k > n, do: 0
-  defp comb(n, k), do: div(Enum.reduce((n - k + 1)..n, 1, &*/2), Enum.reduce(1..k, 1, &*/2))
+  defp comb(n, n), do: 1
+
+  defp comb(n, k) do
+    k = min(k, n - k)
+    Enum.reduce(1..k, 1, fn i, acc -> div(acc * (n - i + 1), i) end)
+  end
 end

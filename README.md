@@ -4,6 +4,8 @@
 
 > **Note:** PREME ML is a training, inference, benchmarking, and playtesting library—it does not include pre-trained model weights, recorded replay datasets, card databases, or a web UI. The test suite runs offline using synthetic data and PREME Agents' built-in demo decks; training supervised models requires recorded `.json.gz` replays from PREME Agents, and benchmarking or playtesting with real cards requires a locally prepared PREME checkout and deck files.
 
+See [Recording verification](docs/RECORDING_VERIFICATION.md) for the required replay checks and how to verify existing v4 recordings.
+
 ## Start here for engine-native agents
 
 [Native policies](native/README.md) run directly on PREME's player
@@ -176,6 +178,6 @@ For fast local CPU-only experimentation without downloading MiniLM, substitute `
 
 PREME ML is an unofficial, independent project. Wizards of the Coast and Scryfall do not sponsor or endorse it. *Magic: The Gathering* and associated materials belong to their respective owners.
 
-Mix fetches dependencies separately, each under its own license: [preme-agents](https://github.com/PASDSALT/preme-agents) (MIT, pinned at `e4098fb`, pulling [preme](https://github.com/PASDSALT/preme) at `6545078`), plus [nx](https://hex.pm/packages/nx), [exla](https://hex.pm/packages/exla), [axon](https://hex.pm/packages/axon), [polaris](https://hex.pm/packages/polaris), [scholar](https://hex.pm/packages/scholar), [bumblebee](https://hex.pm/packages/bumblebee), and [jason](https://hex.pm/packages/jason) from Hex (all Apache 2.0), along with their transitive dependencies.
+Mix fetches dependencies separately, each under its own license: [preme-agents](https://github.com/PASDSALT/preme-agents) (MIT, pinned at `a028278`, pulling [preme](https://github.com/PASDSALT/preme) at `2a308c8`), plus [nx](https://hex.pm/packages/nx), [exla](https://hex.pm/packages/exla), [axon](https://hex.pm/packages/axon), [polaris](https://hex.pm/packages/polaris), [scholar](https://hex.pm/packages/scholar), [bumblebee](https://hex.pm/packages/bumblebee), and [jason](https://hex.pm/packages/jason) from Hex (all Apache 2.0), along with their transitive dependencies.
 
 See [engine-native decisions](docs/NATIVE_STATE.md) for indexed replay labels, structured observations and action previews.

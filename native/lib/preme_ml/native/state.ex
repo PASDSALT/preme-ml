@@ -2,13 +2,18 @@ defmodule PremeMl.Native.State do
   @moduledoc """
   Versioned graph built exclusively from an engine player projection and
   that seat's filtered events. IDs join nodes and edges within a decision.
-  Printed rules are supplemental and distinct from live characteristics.
+  Printed rules are supplemental (fetched via `Preme.CardStore.fetch_face_abilities/2`
+  and scrubbed via `Preme.IR.mechanical_abilities/1`) and distinct from live
+  engine characteristics (`summoning_sick?`, `repeatable_mana_colors`,
+  `keyword_spec`, and per-player `mana_supply`).
   """
+  alias Preme.{CardStore, Projection}
   alias PremeMl.Native.IR
 
   @fields ~w(owner_id controller_id kind face_down? tapped? damage_marked counters
     power toughness loyalty defense mana_cost mana_value types supertypes subtypes
-    colors keywords token? renowned? summoning_sick?)a
+    colors keywords keyword_spec repeatable_mana_colors token? renowned?
+    summoning_sick?)a
 
   @ability_fields ~w(id kind cost effect event condition targets keywords modes
     mode_count allow_repeat_modes? modifications statics filter other_filter
@@ -41,35 +46,10 @@ defmodule PremeMl.Native.State do
     # search candidates and never use the order of a searched library.
     prompt = view[:pending_prompt] || %{}
     opts = prompt[:options] || %{}
-
-    revealed =
-      case prompt[:kind] do
-        :search_library ->
-          ids = MapSet.new(opts[:candidates] || [])
-          Enum.filter(opts[:library] || [], &MapSet.member?(ids, &1.object_id))
-
-        :choose_pile ->
-          opts[:face_up] || []
-
-        k
-        when k in [
-               :scry,
-               :surveil,
-               :order_library_cards,
-               :order_graveyard_cards,
-               :choose_cast_from_exile
-             ] ->
-          opts[:cards]
-
-        k when k in [:pay_cost_objects, :sacrifice_objects, :choose_objects, :legend_rule] ->
-          (opts[:candidates] || opts[:cards] || []) ++ (opts[:revealed_hand] || [])
-
-        _ ->
-          []
-      end
+    revealed = prompt_revealed_cards(prompt, opts)
 
     cards =
-      for {zone, xs} <- [{:prompt, revealed || []}] ++ zones ++ public ++ private,
+      for {zone, xs} <- [{:prompt, revealed}] ++ zones ++ public ++ private,
           {c, i} <- Enum.with_index(xs),
           is_map(c),
           is_integer(c[:object_id]),
@@ -85,11 +65,17 @@ defmodule PremeMl.Native.State do
       Map.new(view.players, fn {pid, p} ->
         hand = if pid == me, do: length(List.wrap(p.hand)), else: count(p.hand)
 
+        mana_supply =
+          case p[:mana_supply] do
+            %{} = ms when map_size(ms) > 0 -> ms
+            _ -> IR.mana_supply(nodes, pid)
+          end
+
         {pid,
          Map.merge(Map.take(p, [:life, :counters, :mana_pool]), %{
            hand_size: hand,
            library_size: count(p.library),
-           mana_supply: IR.mana_supply(nodes, pid)
+           mana_supply: mana_supply
          })}
       end)
 
@@ -141,8 +127,21 @@ defmodule PremeMl.Native.State do
   end
 
   @doc """
+  Builds graphs for multiple viewers from a single shared characteristics
+  snapshot via `Preme.Projection.for_players/2`.
+  """
+  def build_for_players(game_state, viewers, events_by_player, store)
+      when is_list(viewers) and is_map(events_by_player) do
+    views = Projection.for_players(game_state, viewers)
+
+    Map.new(viewers, fn pid ->
+      {pid, build(Map.fetch!(views, pid), Map.get(events_by_player, pid, []), store)}
+    end)
+  end
+
+  @doc """
   Removes derived `:summoning_sick?` flags and recomputes `mana_supply` without
-  them, allowing `Rollout` replay verification to match `Runner`-captured states
+  them, allowing `Rollout` replay verification to match legacy captured states
   whose policy callbacks skipped auto-passed turns.
   """
   def strip_derived_sickness(%{nodes: nodes, players: players} = state) do
@@ -154,6 +153,46 @@ defmodule PremeMl.Native.State do
       end)
 
     %{state | nodes: clean_nodes, players: clean_players}
+  end
+
+  defp prompt_revealed_cards(%{kind: :search_library} = prompt, opts) do
+    ids = MapSet.new(opts[:candidates] || [])
+    source = prompt[:revealed_cards] || opts[:library] || []
+    Enum.filter(source, &(is_map(&1) and MapSet.member?(ids, &1[:object_id])))
+  end
+
+  defp prompt_revealed_cards(prompt, opts) do
+    from_facts =
+      case prompt[:revealed_cards] do
+        xs when is_list(xs) -> xs
+        _ -> []
+      end
+
+    from_opts =
+      case prompt[:kind] do
+        :choose_pile ->
+          opts[:face_up] || []
+
+        k
+        when k in [
+               :scry,
+               :surveil,
+               :order_library_cards,
+               :order_graveyard_cards,
+               :choose_cast_from_exile
+             ] ->
+          opts[:cards] || []
+
+        k when k in [:pay_cost_objects, :sacrifice_objects, :choose_objects, :legend_rule] ->
+          (opts[:candidates] || opts[:cards] || []) ++ (opts[:revealed_hand] || [])
+
+        _ ->
+          []
+      end
+
+    (from_facts ++ from_opts)
+    |> Enum.filter(&(is_map(&1) and is_integer(&1[:object_id])))
+    |> Enum.uniq_by(& &1.object_id)
   end
 
   defp maybe_put(map, _k, nil), do: map
@@ -172,6 +211,7 @@ defmodule PremeMl.Native.State do
     base =
       Map.take(ev, [
         :type,
+        :actor_player_id,
         :player_id,
         :active_player_id,
         :controller_id,
@@ -225,12 +265,11 @@ defmodule PremeMl.Native.State do
       with false <- c[:face_down?] == true,
            false <- c[:token?] == true,
            name when is_binary(name) <- c[:name],
-           {:ok, abilities} <- fetch_abilities(store, name) do
-        for a <- abilities, is_map(a) do
-          a
-          |> Map.take(@ability_fields)
-          |> mechanical(true)
-        end
+           {:ok, abilities} <- CardStore.fetch_face_abilities(store, name) do
+        abilities
+        |> Preme.IR.mechanical_abilities()
+        |> Enum.filter(&is_map/1)
+        |> Enum.map(&Map.take(&1, @ability_fields))
       else
         _ -> []
       end
@@ -239,96 +278,4 @@ defmodule PremeMl.Native.State do
     stack = Map.take(c[:stack_info] || %{}, [:kind, :ability_id, :x_value, :hybrid_choice])
     Map.merge(Map.take(c, @fields), %{abilities: live, printed: printed, stack: stack})
   end
-
-  defp fetch_abilities(store, name) do
-    case Preme.CardStore.fetch_by_name(store, name) do
-      {:ok, defn} ->
-        faces = defn.faces || []
-
-        if faces != [] and String.contains?(name, " // ") do
-          {:ok, Enum.flat_map(faces, &(&1.abilities || []))}
-        else
-          {:ok, defn.abilities || []}
-        end
-
-      _ ->
-        # Fallback for multi-face cards projected under a single face name (e.g. Adventure / MDFC back face)
-        Enum.find_value(Map.get(store, :by_name, %{}), :error, fn {full_name, defn} ->
-          if is_binary(full_name) and String.contains?(full_name, " // ") do
-            case Enum.find(defn.faces || [], &(&1.name == name)) do
-              %{abilities: abs} ->
-                {:ok, abs || []}
-
-              nil ->
-                if name in String.split(full_name, " // "),
-                  do: {:ok, defn.abilities || []},
-                  else: nil
-            end
-          else
-            nil
-          end
-        end)
-    end
-  end
-
-  # Keep operation tags, parameters, nesting, and structural IDs (ability/mode/target IDs).
-  # Strip display prose and scrub card-name tuples so no card names ever leak into IR.
-  # Allow strings ONLY in explicit mechanical positions (counter names & subtypes).
-  defp mechanical({:name, _}, _), do: {:name, nil}
-  defp mechanical({:set_name, _}, _), do: {:set_name, nil}
-  defp mechanical({:any_number_in_deck, _}, _), do: {:any_number_in_deck, nil}
-  defp mechanical({:max_in_deck, _, n}, _), do: {:max_in_deck, nil, n}
-  defp mechanical({:subtype, s}, _) when is_binary(s), do: {:subtype, s}
-  defp mechanical({:typecycling, s}, _) when is_binary(s), do: {:typecycling, s}
-
-  defp mechanical({:modify_counters, op, subj, kind, amt}, keep_id?) when is_binary(kind) do
-    {:modify_counters, mechanical(op, keep_id?), mechanical(subj, keep_id?), kind,
-     mechanical(amt, keep_id?)}
-  end
-
-  defp mechanical({:lki_counter_count, subj, kind}, keep_id?) when is_binary(kind) do
-    {:lki_counter_count, mechanical(subj, keep_id?), kind}
-  end
-
-  defp mechanical({:player_counter_cmp, kind, cmp, n}, keep_id?) when is_binary(kind) do
-    {:player_counter_cmp, kind, mechanical(cmp, keep_id?), mechanical(n, keep_id?)}
-  end
-
-  defp mechanical(x, keep_id?) when is_tuple(x),
-    do: x |> Tuple.to_list() |> Enum.map(&mechanical(&1, keep_id?)) |> List.to_tuple()
-
-  defp mechanical(x, keep_id?) when is_list(x),
-    do: Enum.map(x, &mechanical(&1, keep_id?))
-
-  defp mechanical(x, keep_id?) when is_map(x) do
-    strip_keys =
-      if keep_id?,
-        do: [:__struct__, :text, :name, :description, :label, :line],
-        else: [:__struct__, :text, :name, :description, :label, :line, :id]
-
-    for {k, v} <- Map.to_list(x),
-        is_atom(k),
-        k not in strip_keys,
-        into: %{} do
-      val =
-        cond do
-          k == :subtypes and is_list(v) ->
-            Enum.filter(v, &is_binary/1)
-
-          k == :counter_kind and is_binary(v) ->
-            v
-
-          k in [:modes, :targets] ->
-            mechanical(v, true)
-
-          true ->
-            mechanical(v, false)
-        end
-
-      {k, val}
-    end
-  end
-
-  defp mechanical(x, _) when is_atom(x) or is_number(x), do: x
-  defp mechanical(_, _), do: nil
 end

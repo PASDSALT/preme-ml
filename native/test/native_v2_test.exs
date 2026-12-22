@@ -448,16 +448,19 @@ defmodule PremeMl.NativeV2Test do
       kind: :choose_objects,
       player_id: :a,
       message: "Choose a card",
-      continuation: :done,
+      continuation: {Preme.Effects.LibraryActions, :handle_reveal_discard_choice, %{}},
       options: %{revealed_hand: [revealed_oid], candidates: [revealed_oid]}
     }
 
     g_prompt = %{g | pending_prompt: fake_prompt}
 
     for s <- 1..5 do
-      sampled = World.sample(g_prompt, :a, s)
+      assert {:ok, sampled} = World.sample_safe(g_prompt, :a, s)
       assert revealed_oid in sampled.zones[{:hand, :b}]
     end
+
+    # Sampling when the OTHER seat owns a non-combat prompt returns {:error, :other_player_choice}
+    assert {:error, :other_player_choice} = World.sample_safe(g_prompt, :b, 1)
 
     # Advance to player :a main phase with 0 lands on battlefield; force casting an unaffordable spell
     g_main =
@@ -587,8 +590,34 @@ defmodule PremeMl.NativeV2Test do
       )
 
     assert length(rec.rows) > 0
+    assert is_binary(rec.card_store_digest) and byte_size(rec.card_store_digest) == 64
+    assert is_list(rec.game.attempts) and match?([%{} | _], rec.game.attempts)
     assert Enum.all?(rec.rows, &(&1.value_target in [0.0, 0.5, 1.0]))
     assert Enum.all?(rec.rows, &(is_integer(&1.step_subcount) and &1.step_subcount >= 1))
+  end
+
+  test "Projection.Facts structured keyword_spec and repeatable_mana_colors populate IR directly" do
+    c =
+      make_card(1, %{
+        types: [:land],
+        subtypes: ["Forest"],
+        power: nil,
+        toughness: nil,
+        repeatable_mana_colors: [:R],
+        keyword_spec: [
+          %{kind: :protection, predicate: %{op: :color, args: [:blue]}},
+          %{kind: :ward, costs: [%{op: :mana, args: [%{generic: 2}]}]}
+        ]
+      })
+
+    st = State.build(%{base_view() | battlefield: [c]}, [], CardStore.new([]))
+    ir = IR.extract_card(st.nodes[1])
+
+    # Blood Moon override: live repeatable_mana_colors [:R] overrides printed Forest :G
+    assert MapSet.member?(ir.repeatable_mana_colors, :R)
+    refute MapSet.member?(ir.repeatable_mana_colors, :G)
+    assert MapSet.member?(ir.keywords, {:protection, :blue})
+    assert MapSet.member?(ir.keywords, :ward)
   end
 
   test "Playout.step_horizon returns quiescent leaf or terminal with pluggable policy" do

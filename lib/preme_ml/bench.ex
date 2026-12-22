@@ -6,6 +6,7 @@ defmodule PremeMl.Bench do
   recording ready for PREME TV.
   """
 
+  alias Preme.Playtest.Reproducer
   alias PremeAgents.Replay
   alias PremeMl.RunLedger
 
@@ -104,7 +105,7 @@ defmodule PremeMl.Bench do
     * `:pairs_per_matchup` — mirror pairs per matchup (2 games per pair, default 2 -> 4 games/matchup)
     * `:seed_base` — deterministic seed base (default `1_600_000`, matching Sprint 2 Heuristic anchor!)
     * `:max_concurrency` — parallel BEAM workers (default `8`)
-    * `:record_dir` — if set, saves `.json.gz` replays + `results.jsonl`
+    * `:record_dir` — if set, saves `.json.gz` replays, `results.jsonl` and private v4 bundles for every game with a ledger
     * `:max_turns` — turn limit (default `60`)
   """
   def run_series(loaded_ms, setup, prof_a, prof_b, opts \\ []) do
@@ -165,7 +166,7 @@ defmodule PremeMl.Bench do
           with true <- File.exists?(path),
                {:ok, cached} <- Replay.load(path) do
             {s1, s2} = if job.swap?, do: {prof_b, prof_a}, else: {prof_a, prof_b}
-            {:ok, build_result_row(job, s1, s2, cached.result, 0)}
+            {:ok, build_result_row(job, s1, s2, cached.result, 0, cached.result)}
           else
             _ -> :miss
           end
@@ -178,7 +179,7 @@ defmodule PremeMl.Bench do
       RunLedger.run_pool(
         jobs,
         fn job, _attempt_id ->
-          run_one(job, setup, prof_a, prof_b, record_dir, resume?, max_turns)
+          run_one(job, setup, prof_a, prof_b, record_dir, ledger_dir, resume?, max_turns)
         end,
         ledger_dir: ledger_dir,
         resume?: resume?,
@@ -255,11 +256,13 @@ defmodule PremeMl.Bench do
       s1_tokens: map["s1_tokens"] || 0,
       s2_tokens: map["s2_tokens"] || 0,
       s1_fallbacks: map["s1_fallbacks"] || 0,
-      s2_fallbacks: map["s2_fallbacks"] || 0
+      s2_fallbacks: map["s2_fallbacks"] || 0,
+      substitutions: map["substitutions"] || 0,
+      findings_count: map["findings_count"] || 0
     }
   end
 
-  defp run_one(job, setup, prof_a, prof_b, record_dir, resume?, max_turns) do
+  defp run_one(job, setup, prof_a, prof_b, record_dir, ledger_dir, resume?, max_turns) do
     {s1, s2} = if job.swap?, do: {prof_b, prof_a}, else: {prof_a, prof_b}
     gid = job.game_id
 
@@ -283,34 +286,77 @@ defmodule PremeMl.Bench do
     t0 = System.monotonic_time(:millisecond)
 
     try do
-      res =
-        if record_dir do
-          path = Path.join([record_dir, "replays", "#{gid}.json.gz"])
+      {res, diag_summary} =
+        cond do
+          record_dir != nil ->
+            path = Path.join([record_dir, "replays", "#{gid}.json.gz"])
 
-          with true <- resume?,
-               true <- File.exists?(path),
-               {:ok, cached} <- Replay.load(path) do
-            cached.result
-          else
-            _ ->
-              {:ok, replay} = PremeAgents.record(job.deck1, job.deck2, play_opts)
-              {:ok, _bytes} = Replay.save!(replay, path)
-              replay.result
-          end
-        else
-          {:ok, r} = PremeAgents.play(job.deck1, job.deck2, play_opts)
-          r
+            with true <- resume?,
+                 true <- File.exists?(path),
+                 {:ok, cached} <- Replay.load(path) do
+              {cached.result, cached.result}
+            else
+              _ ->
+                {:ok, replay, diag} =
+                  PremeAgents.record_with_diagnostics(job.deck1, job.deck2, play_opts)
+
+                bundle =
+                  save_diag_reproducer(ledger_dir || Path.join(record_dir, "ledger"), job, diag)
+
+                {:ok, _bytes} = Replay.save!(replay, path)
+                PremeMl.RecordingGate.certify(path, bundle, setup[:card_store], replay)
+
+                {replay.result,
+                 %{
+                   substitutions: diag.substitutions,
+                   findings_count: length(diag.findings)
+                 }}
+            end
+
+          ledger_dir != nil ->
+            {:ok, replay, diag} =
+              PremeAgents.record_with_diagnostics(job.deck1, job.deck2, play_opts)
+
+            if diag.findings != [] or diag.status in [:crashed, :stalled] or
+                 diag.substitutions > 0 or
+                 Enum.any?(diag.attempts, &(&1.outcome != :ok)) do
+              save_diag_reproducer(ledger_dir, job, diag)
+            end
+
+            {replay.result,
+             %{
+               substitutions: diag.substitutions,
+               findings_count: length(diag.findings)
+             }}
+
+          true ->
+            {:ok, r} = PremeAgents.play(job.deck1, job.deck2, play_opts)
+            {r, %{substitutions: 0, findings_count: 0}}
         end
 
       dt = System.monotonic_time(:millisecond) - t0
-      {:ok, build_result_row(job, s1, s2, res, dt)}
+      {:ok, build_result_row(job, s1, s2, res, dt, diag_summary)}
     rescue
       e ->
         {:error, Exception.message(e)}
     end
   end
 
-  defp build_result_row(job, s1, s2, res, dt) do
+  defp save_diag_reproducer(ledger_dir, job, diag) do
+    repro_dir = Path.join(ledger_dir, "repro")
+    # Mirror games share seeds. Keep their v4 bundles separate even on identical failures.
+    game_dir = Path.join(repro_dir, job.game_id)
+
+    Reproducer.save_bundle(game_dir, diag.decks, diag, %{
+      game_id: job.game_id,
+      matchup_id: job.matchup_id,
+      discovery_source: :game_first,
+      caller_rev: RunLedger.git_revision(),
+      card_store_digest: diag.card_store_digest
+    })
+  end
+
+  defp build_result_row(job, s1, s2, res, dt, diag_summary) do
     w_pid = res.winner_player_id
 
     winner_side =
@@ -347,7 +393,9 @@ defmodule PremeMl.Bench do
       s1_tokens: Map.get(s1_stats, :input_tokens, 0),
       s2_tokens: Map.get(s2_stats, :input_tokens, 0),
       s1_fallbacks: Map.get(s1_stats, :fallbacks, 0),
-      s2_fallbacks: Map.get(s2_stats, :fallbacks, 0)
+      s2_fallbacks: Map.get(s2_stats, :fallbacks, 0),
+      substitutions: Map.get(diag_summary, :substitutions, 0),
+      findings_count: Map.get(diag_summary, :findings_count, 0)
     }
   end
 

@@ -867,7 +867,8 @@ defmodule PremeMl.NativeNN.Tensorizer do
 
       if bucket != nil do
         actor =
-          e[:player_id] || e[:controller_id] || e[:active_player_id] || e[:target_player_id] ||
+          e[:actor_player_id] || e[:player_id] || e[:controller_id] || e[:active_player_id] ||
+            e[:target_player_id] ||
             if(e[:type] == :control_changed, do: e[:to], else: nil)
 
         cond do

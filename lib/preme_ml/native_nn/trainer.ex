@@ -26,7 +26,8 @@ defmodule PremeMl.NativeNN.Trainer do
     compiler = Keyword.get(opts, :compiler, EXLA)
     seed = Keyword.get(opts, :seed, 42)
     model = Model.build_policy_value_model(preset: cfg)
-    {init_fn, _predict_fn} = Axon.build(model, compiler: compiler)
+    mode = if (cfg[:dropout] || 0.0) > 0.0, do: :train, else: :inference
+    {init_fn, _predict_fn} = Axon.build(model, mode: mode, compiler: compiler)
 
     dummy_inputs = dummy_batch(1, 32, 16)
     # Seed Erlang PRNG deterministically before Axon initialization
@@ -74,7 +75,14 @@ defmodule PremeMl.NativeNN.Trainer do
     log_fn = Keyword.get(opts, :log_fn, fn _ -> :ok end)
 
     bundle0 = Keyword.get_lazy(opts, :init_bundle, fn -> init_bundle(opts) end)
-    cfg = bundle0.cfg
+
+    cfg =
+      case Keyword.fetch(opts, :dropout) do
+        {:ok, dr} -> Map.put(bundle0.cfg, :dropout, dr * 1.0)
+        :error -> Map.put_new(bundle0.cfg, :dropout, 0.0)
+      end
+
+    train_mode? = (cfg[:dropout] || 0.0) > 0.0
 
     # Encode all rows into bucketed host-RAM examples (keeping max_a = 64 for training)
     extra_val_rows = Keyword.get(opts, :extra_value_rows, [])
@@ -107,17 +115,28 @@ defmodule PremeMl.NativeNN.Trainer do
 
     {opt_init, opt_update} = optimizer
     pv_model = Model.build_policy_value_model(preset: cfg)
-    {_pv_init, pv_predict} = Axon.build(pv_model, compiler: compiler)
 
-    params0 = bundle0.params
-    opt_state0 = opt_init.(params0)
+    {pv_init, pv_train_predict} =
+      if train_mode?,
+        do: Axon.build(pv_model, mode: :train, compiler: compiler),
+        else: Axon.build(pv_model, compiler: compiler)
+
+    {_pv_eval_init, pv_predict} =
+      if train_mode?,
+        do: Axon.build(pv_model, mode: :inference, compiler: compiler),
+        else: {pv_init, pv_train_predict}
+
+    params0 =
+      ensure_model_state(bundle0.params, pv_init, dummy_batch(1, 32, 16), seed, train_mode?)
+
+    opt_state0 = opt_init.(Axon.ModelState.trainable_parameters(params0))
 
     # Compile one step_fn using defn (XLA specializes cleanly per {N, A} bucket)
     step_fn =
       Nx.Defn.jit(
         fn params, opt_state, inputs, targets ->
           train_step(
-            pv_predict,
+            pv_train_predict,
             opt_update,
             params,
             opt_state,
@@ -125,7 +144,8 @@ defmodule PremeMl.NativeNN.Trainer do
             targets,
             value_loss_coef,
             entropy_coef,
-            label_smoothing
+            label_smoothing,
+            train_mode?
           )
         end,
         compiler: compiler
@@ -204,6 +224,7 @@ defmodule PremeMl.NativeNN.Trainer do
       end
 
     bundle0
+    |> Map.put(:cfg, cfg)
     |> Map.put(:params, chosen_params)
     |> Map.put(:value_temp, val_temp)
     |> Map.put(:metrics, %{
@@ -253,7 +274,8 @@ defmodule PremeMl.NativeNN.Trainer do
     compiler = Keyword.get(opts, :compiler, EXLA)
     seed = Keyword.get(opts, :seed, 42)
     model = Model.build_value_model(preset: cfg)
-    {init_fn, _predict_fn} = Axon.build(model, compiler: compiler)
+    mode = if (cfg[:dropout] || 0.0) > 0.0, do: :train, else: :inference
+    {init_fn, _predict_fn} = Axon.build(model, mode: mode, compiler: compiler)
 
     dummy_inputs = dummy_value_batch(1, 32)
     _ = :rand.seed(:exsss, {seed, seed + 1, seed + 2})
@@ -293,7 +315,14 @@ defmodule PremeMl.NativeNN.Trainer do
     log_fn = Keyword.get(opts, :log_fn, fn _ -> :ok end)
 
     bundle0 = Keyword.get_lazy(opts, :init_bundle, fn -> init_value_bundle(opts) end)
-    cfg = bundle0.cfg
+
+    cfg =
+      case Keyword.fetch(opts, :dropout) do
+        {:ok, dr} -> Map.put(bundle0.cfg, :dropout, dr * 1.0)
+        :error -> Map.put_new(bundle0.cfg, :dropout, 0.0)
+      end
+
+    train_mode? = (cfg[:dropout] || 0.0) > 0.0
 
     train_encoded = encode_value_only_rows(train_rows)
     val_encoded = encode_value_only_rows(val_rows)
@@ -323,22 +352,34 @@ defmodule PremeMl.NativeNN.Trainer do
 
     {opt_init, opt_update} = optimizer
     val_model = Model.build_value_model(preset: cfg)
-    {_val_init, val_predict} = Axon.build(val_model, compiler: compiler)
 
-    params0 = bundle0.params
-    opt_state0 = opt_init.(params0)
+    {val_init, val_train_predict} =
+      if train_mode?,
+        do: Axon.build(val_model, mode: :train, compiler: compiler),
+        else: Axon.build(val_model, compiler: compiler)
+
+    {_val_eval_init, val_predict} =
+      if train_mode?,
+        do: Axon.build(val_model, mode: :inference, compiler: compiler),
+        else: {val_init, val_train_predict}
+
+    params0 =
+      ensure_model_state(bundle0.params, val_init, dummy_value_batch(1, 32), seed, train_mode?)
+
+    opt_state0 = opt_init.(Axon.ModelState.trainable_parameters(params0))
 
     step_fn =
       Nx.Defn.jit(
         fn params, opt_state, inputs, targets ->
           value_train_step(
-            val_predict,
+            val_train_predict,
             opt_update,
             params,
             opt_state,
             inputs,
             targets,
-            label_smoothing
+            label_smoothing,
+            train_mode?
           )
         end,
         compiler: compiler
@@ -402,6 +443,7 @@ defmodule PremeMl.NativeNN.Trainer do
       end
 
     bundle0
+    |> Map.put(:cfg, cfg)
     |> Map.put(:params, chosen_params)
     |> Map.put(:value_temp, val_temp)
     |> Map.put(:metrics, %{
@@ -478,11 +520,15 @@ defmodule PremeMl.NativeNN.Trainer do
           opt_state,
           inputs,
           targets,
-          label_smoothing
+          label_smoothing,
+          train_mode?
         ) do
+    trainable = Axon.ModelState.trainable_parameters(params)
+
     {loss, grads} =
-      value_and_grad(params, fn p ->
-        v_logit = val_predict.(p, inputs)
+      value_and_grad(trainable, fn tp ->
+        full_p = Axon.ModelState.update(params, tp)
+        v_logit = unwrap_prediction(val_predict.(full_p, inputs), train_mode?)
         val_y = targets["val_y"]
         val_w = targets["val_w"]
         y_smooth = val_y * (1.0 - label_smoothing) + 0.5 * label_smoothing
@@ -492,8 +538,9 @@ defmodule PremeMl.NativeNN.Trainer do
         Nx.sum(bce * val_w) / denom
       end)
 
-    {updates, next_opt_state} = opt_update.(grads, opt_state, params)
-    next_params = Polaris.Updates.apply_updates(params, updates)
+    {updates, next_opt_state} = opt_update.(grads, opt_state, trainable)
+    next_trainable = Polaris.Updates.apply_updates(trainable, updates)
+    next_params = Axon.ModelState.update(params, next_trainable, advance_dropout_state(params))
     {next_params, next_opt_state, loss}
   end
 
@@ -506,23 +553,30 @@ defmodule PremeMl.NativeNN.Trainer do
           targets,
           value_loss_coef,
           entropy_coef,
-          label_smoothing
+          label_smoothing,
+          train_mode?
         ) do
+    trainable = Axon.ModelState.trainable_parameters(params)
+
     {loss, grads} =
-      value_and_grad(params, fn p ->
+      value_and_grad(trainable, fn tp ->
+        full_p = Axon.ModelState.update(params, tp)
+
         compute_loss(
           pv_predict,
-          p,
+          full_p,
           inputs,
           targets,
           value_loss_coef,
           entropy_coef,
-          label_smoothing
+          label_smoothing,
+          train_mode?
         )
       end)
 
-    {updates, next_opt_state} = opt_update.(grads, opt_state, params)
-    next_params = Polaris.Updates.apply_updates(params, updates)
+    {updates, next_opt_state} = opt_update.(grads, opt_state, trainable)
+    next_trainable = Polaris.Updates.apply_updates(trainable, updates)
+    next_params = Axon.ModelState.update(params, next_trainable, advance_dropout_state(params))
     {next_params, next_opt_state, loss}
   end
 
@@ -533,9 +587,12 @@ defmodule PremeMl.NativeNN.Trainer do
           targets,
           value_loss_coef,
           entropy_coef,
-          label_smoothing
+          label_smoothing,
+          train_mode?
         ) do
-    %{policy_logits: logits, value_logit: v_logit} = pv_predict.(params, inputs)
+    %{policy_logits: logits, value_logit: v_logit} =
+      unwrap_prediction(pv_predict.(params, inputs), train_mode?)
+
     act_mask = inputs["act_mask"]
     target_probs = targets["probs"]
     pol_w = targets["pol_w"]
@@ -544,7 +601,7 @@ defmodule PremeMl.NativeNN.Trainer do
 
     # NaN-safe masked log-softmax over valid legal actions
     masked_logits = Nx.select(act_mask > 0.5, logits, -1.0e9)
-    max_l = Nx.reduce_max(masked_logits, axes: [-1], keep_axes: true)
+    max_l = stop_grad(Nx.reduce_max(masked_logits, axes: [-1], keep_axes: true))
     shifted = masked_logits - max_l
     exps = Nx.exp(shifted) * act_mask
     sum_exp = Nx.max(Nx.sum(exps, axes: [-1], keep_axes: true), 1.0e-9)
@@ -1023,6 +1080,41 @@ defmodule PremeMl.NativeNN.Trainer do
 
     Nx.from_binary(bin, :f32, backend: Nx.BinaryBackend) |> Nx.reshape(shape)
   end
+
+  deftransformp(unwrap_prediction(out, true), do: out.prediction)
+  deftransformp(unwrap_prediction(out, false), do: out)
+
+  deftransformp advance_dropout_state(%Axon.ModelState{data: data, state: state})
+                when is_map(state) and map_size(state) > 0 do
+    Map.new(state, fn {layer, keys} ->
+      layer_map = Map.fetch!(data, layer)
+
+      updated_layer =
+        Map.new(keys, fn
+          "key" ->
+            split = Nx.Random.split(Map.fetch!(layer_map, "key"))
+            {"key", split[1]}
+
+          other_k ->
+            {other_k, Map.fetch!(layer_map, other_k)}
+        end)
+
+      {layer, updated_layer}
+    end)
+  end
+
+  deftransformp(advance_dropout_state(_ms), do: %{})
+
+  defp ensure_model_state(params, init_fn, dummy_inputs, seed, true) do
+    if map_size(params.state || %{}) == 0 do
+      _ = :rand.seed(:exsss, {seed, seed + 17, seed + 31})
+      init_fn.(dummy_inputs, params) |> to_binary_backend()
+    else
+      params
+    end
+  end
+
+  defp ensure_model_state(params, _init_fn, _dummy_inputs, _seed, false), do: params
 
   defp to_binary_backend(%Axon.ModelState{data: data} = ms),
     do: %{ms | data: to_binary_backend(data)}

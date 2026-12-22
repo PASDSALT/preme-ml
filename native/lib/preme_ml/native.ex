@@ -69,9 +69,17 @@ defmodule PremeMl.Native do
   end
 
   defp maybe_track_sickness(view, events, proven_awake, %{track_sickness?: true} = ctx) do
-    tracker = Map.get(ctx, :sickness) || Sickness.new()
-    {enriched, next_tracker} = Sickness.update(tracker, view, events, proven_awake)
-    {enriched, Map.put(ctx, :sickness, next_tracker)}
+    # PREME Projection.Facts populates live `:summoning_sick?` on every battlefield
+    # permanent; skip the legacy fallback tracker whenever the engine supplied it.
+    bf = view[:battlefield]
+
+    if is_list(bf) and Enum.all?(bf, &is_boolean(&1[:summoning_sick?])) do
+      {view, ctx}
+    else
+      tracker = Map.get(ctx, :sickness) || Sickness.new()
+      {enriched, next_tracker} = Sickness.update(tracker, view, events, proven_awake)
+      {enriched, Map.put(ctx, :sickness, next_tracker)}
+    end
   end
 
   defp maybe_track_sickness(view, _events, _proven_awake, ctx), do: {view, ctx}
@@ -171,42 +179,58 @@ defmodule PremeMl.Native do
     if is_function(ctx[:combat_planner], 5) and ctx.scorer != :teacher do
       {ctx.combat_planner.(view, prompt, state, mode, ctx), ctx}
     else
+      offer =
+        case prompt[:choice_spec] do
+          {:combat_assign, %{} = o} -> o
+          _ -> prompt[:combat_offer]
+        end
+
       baseline = if ctx.scorer == :teacher, do: teacher.(), else: %{}
       defender_lands = defender_battlefield_lands(state)
-      candidates = opts.candidates
+      candidates = if offer, do: offer.candidates, else: opts.candidates
 
       # Buffer on_decision rows during :declare_blockers so any row invalidated
-      # by sanitize_menace is dropped rather than contradicting the committed plan.
-      {plan, buffered_rows} =
+      # by menace fallback is dropped rather than contradicting the committed plan.
+      {plan, _offer_partial, buffered_rows} =
         candidates
         |> Enum.with_index()
-        |> Enum.reduce({%{}, []}, fn {id, idx}, {plan, rows_acc} ->
+        |> Enum.reduce({%{}, %{}, []}, fn {id, idx}, {plan, offer_partial, rows_acc} ->
           remaining_blockers =
-            if mode == :block,
+            if is_nil(offer) and mode == :block,
               do: Enum.drop(candidates, idx + 1) |> Enum.map(&Map.fetch!(state.nodes, &1)),
               else: []
 
           choices =
-            case mode do
-              :attack ->
-                targets = Policy.attack_targets(opts, id)
+            if offer do
+              Preme.Combat.legal_next_assignments(offer, offer_partial, id)
+              |> Enum.map(fn
+                :skip -> nil
+                other -> other
+              end)
+            else
+              case mode do
+                :attack ->
+                  targets = Policy.attack_targets(opts, id)
 
-                if id in Map.get(opts, :required_attackers, []),
-                  do: targets,
-                  else: [nil | targets]
+                  if id in Map.get(opts, :required_attackers, []),
+                    do: targets,
+                    else: [nil | targets]
 
-              :block ->
-                blocker = Map.fetch!(state.nodes, id)
+                :block ->
+                  blocker = Map.fetch!(state.nodes, id)
 
-                targets =
-                  for aid <- opts.attackers,
-                      attacker = Map.fetch!(state.nodes, aid),
-                      possible_block?(blocker, attacker, defender_lands),
-                      menace_feasible?(attacker, aid, plan, remaining_blockers, defender_lands),
-                      do: [aid]
+                  targets =
+                    for aid <- opts.attackers,
+                        attacker = Map.fetch!(state.nodes, aid),
+                        possible_block?(blocker, attacker, defender_lands),
+                        menace_feasible?(attacker, aid, plan, remaining_blockers, defender_lands),
+                        do: [aid]
 
-                [nil | targets]
+                  [nil | targets]
+              end
             end
+
+          choices = if choices == [], do: [nil], else: choices
 
           request = %{
             state: state,
@@ -218,7 +242,7 @@ defmodule PremeMl.Native do
 
           teacher_fn = fn ->
             ans = baseline[id]
-            if ans in choices, do: ans, else: nil
+            if ans in choices, do: ans, else: hd(choices)
           end
 
           row_ref = make_ref()
@@ -235,12 +259,22 @@ defmodule PremeMl.Native do
           next_rows = if captured, do: [{id, captured} | rows_acc], else: rows_acc
 
           case chosen do
-            nil -> {plan, next_rows}
-            answer -> {Map.put(plan, id, answer), next_rows}
+            nil -> {plan, Map.put(offer_partial, id, :skip), next_rows}
+            answer -> {Map.put(plan, id, answer), Map.put(offer_partial, id, answer), next_rows}
           end
         end)
 
-      final_plan = if mode == :block, do: sanitize_menace(plan, state), else: plan
+      final_plan =
+        cond do
+          offer != nil ->
+            Preme.Combat.repair_partial_plan(offer, plan) || plan
+
+          mode == :block ->
+            sanitize_menace(plan, state)
+
+          true ->
+            plan
+        end
 
       if mode == :block and is_function(ctx.on_decision, 1) do
         buffered_rows

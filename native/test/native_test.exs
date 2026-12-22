@@ -231,6 +231,20 @@ defmodule PremeMl.NativeTest do
     assert_received :order_triggers
   end
 
+  test "suspended prompts prevent world sampling" do
+    {_store, ds} = decks()
+
+    {:awaiting_input, pid, prompt, g, _} =
+      Preme.Engine.new_game(%{turn_order: [:a, :b], decks: ds, seed: 6})
+
+    suspended = %{g | suspended_prompts: [prompt]}
+    assert {:error, :suspended_prompts} = Native.World.sample_safe(suspended, pid, 123)
+
+    assert_raise ArgumentError, ~r/:suspended_prompts/, fn ->
+      Native.World.sample(suspended, pid, 123)
+    end
+  end
+
   test "sampled worlds preserve visible cards, hand sizes, zones and randomize hidden cards" do
     {store, ds} = decks()
 

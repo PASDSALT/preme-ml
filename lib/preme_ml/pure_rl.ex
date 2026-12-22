@@ -279,8 +279,8 @@ defmodule PremeMl.PureRl do
           {sc1, sc2} = if swap, do: {sc_opp, sc_cur}, else: {sc_cur, sc_opp}
 
           try do
-            {:ok, res} =
-              PremeAgents.play(
+            {:ok, replay, diag} =
+              PremeAgents.record_with_diagnostics(
                 d1,
                 d2,
                 [
@@ -300,22 +300,45 @@ defmodule PremeMl.PureRl do
                 ] ++ setup
               )
 
-            {:ok, gid, res.winner_player_id, res.turn_count, res.ended_reason}
+            # ETS rows precede execution and lack per-attempt references. Reject the
+            # entire trajectory if any proposal could have been replaced or undone.
+            gate =
+              cond do
+                diag.substitutions > 0 or
+                    Enum.any?(diag.attempts, &match?(%{outcome: {:cancelled, _}}, &1)) ->
+                  {:error, :recovery}
+
+                Enum.any?(replay.beats, &(&1.decision && &1.decision[:fallback?])) ->
+                  {:error, :fallback}
+
+                true ->
+                  PremeMl.Native.Verification.check(
+                    setup[:card_store],
+                    diag.decks,
+                    diag,
+                    diag.card_store_digest
+                  )
+              end
+
+            res = replay.result
+            {:ok, gid, res.winner_player_id, res.turn_count, res.ended_reason, gate}
           rescue
-            _ -> {:error, gid}
+            e -> {:error, gid, Exception.message(e)}
           end
         end,
         max_concurrency: max_conc,
-        ordered: false,
+        ordered: true,
         timeout: 120_000,
         on_timeout: :kill_task
       )
-      |> Enum.flat_map(fn
-        {:ok, {:ok, gid, w, turns, reason}} -> [{gid, w, turns, reason}]
-        _ -> []
+      |> Stream.zip(jobs)
+      |> Enum.map(fn
+        {{:ok, {:ok, gid, w, turns, reason, gate}}, _} -> {gid, w, turns, reason, gate}
+        {{:ok, {:error, gid, why}}, _} -> {gid, nil, 0, nil, {:error, why}}
+        {{:exit, why}, job} -> {elem(job, 0), nil, 0, nil, {:error, why}}
       end)
 
-    decisive = Enum.filter(outcomes, fn {_gid, w, _t, _r} -> w in ["seat1", "seat2"] end)
+    decisive = for {gid, w, t, r, :ok} <- outcomes, w in ["seat1", "seat2"], do: {gid, w, t, r}
 
     # Strict game-level 90/10 split so Value/Policy validation NEVER leaks across the same game!
     init_acc = %{v_tr: [], v_va: [], p_tr: [], p_va: [], n_tr: [], n_va: []}
@@ -377,6 +400,7 @@ defmodule PremeMl.PureRl do
 
     stats = %{
       total_games: length(outcomes),
+      rejected: for({gid, _, _, _, {:error, why}} <- outcomes, do: {gid, why}),
       decisive_games: length(decisive),
       avg_turns: avg_turns,
       elapsed_s: dt_s,
