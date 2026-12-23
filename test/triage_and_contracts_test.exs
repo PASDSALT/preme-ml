@@ -101,7 +101,6 @@ defmodule PremeMl.TriageAndContractsTest do
       combat: %{},
       blocked: [],
       prompt: %{},
-      events: [],
       nodes: %{10 => node.(:a, my_power), 20 => node.(:b, opp_power)},
       edges: []
     }

@@ -27,7 +27,6 @@ defmodule PremeMl.Native.GraphPolicyTest do
       phase: :combat,
       turn: 7,
       step: :declare_blockers,
-      events: [],
       nodes: %{a => card.(1), b => card.(1), c => card.(5)},
       edges: [{c, :blocks, {:object, b}}]
     }

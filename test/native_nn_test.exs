@@ -83,7 +83,6 @@ defmodule PremeMl.NativeNNTest do
       combat: %{},
       blocked: [],
       prompt: %{},
-      events: [],
       nodes: %{
         a => card_node(%{controller_id: :b, owner_id: :b, power: 1, toughness: 1}),
         b => card_node(%{controller_id: :b, owner_id: :b, power: 1, toughness: 1}),
@@ -125,7 +124,6 @@ defmodule PremeMl.NativeNNTest do
       combat: %{},
       blocked: [],
       prompt: %{},
-      events: [],
       nodes: %{
         10 => card_node(%{controller_id: :a, owner_id: :a, power: 2, toughness: 2}),
         20 =>
@@ -273,7 +271,6 @@ defmodule PremeMl.NativeNNTest do
       combat: %{},
       blocked: [],
       prompt: %{},
-      events: [],
       nodes: %{},
       edges: []
     }

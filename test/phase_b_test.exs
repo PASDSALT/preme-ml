@@ -81,7 +81,6 @@ defmodule PremeMl.PhaseBTest do
       combat: %{},
       blocked: [],
       prompt: %{},
-      events: [],
       nodes: %{
         10 => card_node(%{controller_id: :a, owner_id: :a, power: my_power, toughness: my_power}),
         20 =>

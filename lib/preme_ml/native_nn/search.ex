@@ -479,7 +479,7 @@ defmodule PremeMl.NativeNN.Search do
 
                     {row, row_idx} ->
                       req = row.request
-                      expected = State.strip_derived_sickness(%{req.state | events: []})
+                      expected = State.strip_derived_sickness(req.state)
                       views = Projection.for_players(gs, order)
 
                       actual =
