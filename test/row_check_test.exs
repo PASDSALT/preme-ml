@@ -219,6 +219,16 @@ defmodule PremeMl.RowCheckTest do
       File.write!(file, old)
     end
 
+    receipt = Path.join(dir, "row-check.json")
+    original = File.read!(receipt)
+
+    File.write!(
+      receipt,
+      Jason.encode!(Map.put(Jason.decode!(original), "commit", String.duplicate("0", 40)))
+    )
+
+    assert_raise ArgumentError, fn -> RowCheck.load_fixture!(dir, store) end
+    File.write!(receipt, original)
     extra = Path.join(dir, "replays/extra.json.gz")
     File.cp!(hd(RowCheck.paths(dir)), extra)
     assert_raise ArgumentError, fn -> RowCheck.load_fixture!(dir, store) end
@@ -277,6 +287,8 @@ defmodule PremeMl.RowCheckTest do
 
     for corrupt <- [
           rest,
+          [Map.put(row, :value_weight, 0.0) | rest],
+          [Map.put(row, :policy_weight, 0.0) | rest],
           [row, row | rest],
           [%{row | value_target: 1 - row.value_target} | rest],
           [%{row | answer: :wrong} | rest],

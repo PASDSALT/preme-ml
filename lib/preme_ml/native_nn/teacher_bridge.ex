@@ -67,18 +67,11 @@ defmodule PremeMl.NativeNN.TeacherBridge do
     do: build_for_check(paths, suite, Keyword.put(opts, :fixture?, true))
 
   @doc false
-  def checked_game!(path, suite, mode, bundle, replay, source) do
+  def build_game!(path, suite, mode, replay, source) do
     result = build_for_check([path], suite, log?: false, fixture?: mode == :fixture)
 
     unless result.status_counts == %{complete: 1} and result.sources == [source],
       do: raise("bridge refused #{replay.id}: #{inspect(result.status_counts)}")
-
-    PremeMl.RowCheck.check!(
-      bundle,
-      replay,
-      elem(suite, 1)[:card_store],
-      result.train_rows ++ result.val_rows
-    )
 
     Map.take(result, [:train_rows, :val_rows])
   end

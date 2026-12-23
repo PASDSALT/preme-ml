@@ -79,9 +79,18 @@ defmodule PremeMl.RowCheck do
         bundle = bp |> File.read!() |> :erlang.binary_to_term()
 
         result =
-          PremeMl.NativeNN.TeacherBridge.checked_game!(path, suite, mode, bundle, replay, source)
+          PremeMl.NativeNN.TeacherBridge.build_game!(path, suite, mode, replay, source)
 
-        rows = result.train_rows ++ result.val_rows
+        # Compute the deal assignment independently of the bridge.
+        validation? = :erlang.phash2({replay.matchup_id, replay.seed}, 10) == 0
+
+        {rows, other} =
+          if validation?,
+            do: {result.val_rows, result.train_rows},
+            else: {result.train_rows, result.val_rows}
+
+        unless other == [], do: raise("wrong split for #{id}")
+        check!(bundle, replay, store, rows)
 
         game = %{
           file: Path.basename(path),
@@ -141,6 +150,8 @@ defmodule PremeMl.RowCheck do
   defp read_batch!(dir, store, mode) do
     digest = Preme.CardStore.snapshot_digest(store)
 
+    {current, _} = checkout()
+
     with {:ok, json} <- File.read(Path.join(dir, @receipt)),
          {:ok,
           %{
@@ -148,11 +159,11 @@ defmodule PremeMl.RowCheck do
             "version" => 2,
             "games" => [_ | _] = games,
             "store_digest" => ^digest,
-            "commit" => rev
+            "commit" => ^current
           } = stamp} <- Jason.decode(json),
          true <-
            mode == "fixture" or
-             (stamp["clean"] == true and is_binary(rev) and byte_size(rev) == 40),
+             stamp["clean"] == true,
          true <- Enum.map(games, & &1["file"]) == Enum.map(paths(dir), &Path.basename/1),
          {:ok, bytes} <- File.read(Path.join(dir, @rows)),
          true <- RecordingGate.fingerprint(bytes) == stamp["rows_sha256"] do
@@ -454,6 +465,8 @@ defmodule PremeMl.RowCheck do
     chars = Preme.Layers.evaluate_all(st)
 
     for {id, p} <- st.players do
+      equal!(:unknown_player_keys, Map.keys(s.players[id]) -- @player_fields, [])
+
       want = %{
         life: p.life,
         counters: p.counters,
@@ -550,6 +563,16 @@ defmodule PremeMl.RowCheck do
 
   defp verify_row!(row, {kind, source, assigned, answer, choices}, st, a, winner, count, store) do
     rq = row.request
+    fields = compared_fields()
+
+    for {map, allowed} <- [
+          {row, [:request | fields.row]},
+          {rq, [:state | fields.request]},
+          {rq.state, fields.state}
+        ] do
+      equal!(:unknown_keys, Map.keys(map) -- allowed, [])
+    end
+
     board!(rq.state, st, a.player_id, store)
     equal!(:step_subcount, row.step_subcount, count)
     equal!(:teacher, row.teacher, :local)
