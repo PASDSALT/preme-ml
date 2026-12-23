@@ -281,6 +281,7 @@ defmodule PremeMl.RowCheck do
     controlled = for id <- bf, chars[id].controller_id == player, do: {st.objects[id], chars[id]}
     lands = Enum.filter(controlled, fn {_, c} -> :land in c.types end)
 
+    # Last-known information may carry a name, but only live visible objects expose IDs.
     sources =
       for {o, c} <- controlled,
           not o.tapped?,
@@ -402,13 +403,24 @@ defmodule PremeMl.RowCheck do
           is_integer(t),
           do: {id, :attached_to, {:object, t}}
 
+    equal!(
+      :edges,
+      Enum.sort(s.edges),
+      Enum.sort(attachments ++ attacks ++ blocks ++ stack_links(st, ids))
+    )
+  end
+
+  @doc false
+  def stack_links(st, ids) do
     stack = for id <- st.zones[:stack] || [], do: {id, st.objects[id].stack_data || %{}}
 
+    # Last-known information may carry a name, but only live visible objects expose IDs.
     sources =
       for {id, data} <- stack,
           st.objects[id].kind == :ability,
           src = Map.get(data, :source_object_id),
           is_integer(src),
+          src in ids,
           src != id,
           do: {id, :source, {:object, src}}
 
@@ -417,13 +429,11 @@ defmodule PremeMl.RowCheck do
           {_, refs} <- Map.get(data, :targets) || %{},
           {type, _} = ref <- List.wrap(refs),
           type in [:object, :player],
-          do: {id, :targets, ref}
+          do:
+            {id, :targets,
+             if(type == :object and elem(ref, 1) not in ids, do: {:object, nil}, else: ref)}
 
-    equal!(
-      :edges,
-      Enum.sort(s.edges),
-      Enum.sort(attachments ++ attacks ++ blocks ++ sources ++ targets)
-    )
+    sources ++ targets
   end
 
   defp question_source(kind, _) when kind in [:priority, :mulligan_decision, :mulligan_bottom],

@@ -890,7 +890,10 @@ defmodule PremeMl.NativeNNPipelineTest do
       actions: [{:play_land, lo}, :pass_priority, {:cast_spell, bo, %{using: :normal}}]
     }
 
-    prior_probs = PremeMl.Native.Ranker.softmax(Runtime.predict_logits(rt, req))
+    # Search pass and the broken spell only. A land rollout can also cast the
+    # spell on its next action, making the number of crashes policy-dependent.
+    logits = [0.0, 1.0, 2.0]
+    prior_probs = PremeMl.Native.Ranker.softmax(logits)
     assert Enum.at(prior_probs, 2) > 0.0
 
     for q? <- [true, false] do
@@ -901,6 +904,8 @@ defmodule PremeMl.NativeNNPipelineTest do
           req,
           fn a, _ -> a end,
           store,
+          prior_logits: logits,
+          max_candidates: 2,
           worlds: 4,
           horizon: 8,
           quiescent?: q?

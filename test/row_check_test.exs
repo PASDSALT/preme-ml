@@ -334,4 +334,19 @@ defmodule PremeMl.RowCheckTest do
     assert row.request.source == 1
     assert_in_delta Enum.at(row.probabilities, row.selected), 0.8, 1.0e-6
   end
+
+  test "a stack ability only links to live visible sources, retaining its other targets" do
+    ability = %{
+      kind: :ability,
+      stack_data: %{source_object_id: 286, targets: %{a: [{:object, 246}]}}
+    }
+
+    state = %{zones: %{stack: [257]}, objects: %{257 => ability}}
+    assert RowCheck.stack_links(state, [257, 246]) == [{257, :targets, {:object, 246}}]
+
+    assert RowCheck.stack_links(state, [257, 246, 286]) ==
+             [{257, :source, {:object, 286}}, {257, :targets, {:object, 246}}]
+
+    assert RowCheck.stack_links(state, [257]) == [{257, :targets, {:object, nil}}]
+  end
 end
