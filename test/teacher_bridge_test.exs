@@ -230,6 +230,13 @@ defmodule PremeMl.TeacherBridgeTest do
        %{tmp_dir: dir} do
     {clean_path, replay, suite, digest} = record_clean_game(dir)
 
+    unknown = %{replay | seed: 31_000_001, matchup_id: "unknown"}
+    p = write_verified_replay(dir, "unknown", unknown, digest)
+
+    assert TeacherBridge.build_fixture([p], suite, log?: false).status_counts == %{
+             unknown_matchup: 1
+           }
+
     bad = Map.put(replay, :unrecorded_options, [{"seat2", :deck_strategy}])
     p = write_verified_replay(dir, "seat-option", bad, digest)
 

@@ -408,11 +408,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
           {:ok, split, :non_decisive, [], rejected_bridge_stats(total_decs)}
         else
           matched =
-            Enum.find(matches, fn {mid, _, _} -> mid == r.matchup_id end) ||
-              (
-                m_idx = div(r.seed - 31_000_000, 1000)
-                if m_idx >= 0, do: Enum.at(matches, m_idx), else: nil
-              )
+            Enum.find(matches, fn {mid, _, _} -> mid == r.matchup_id end)
 
           case matched do
             {_mid, d1, d2} ->
@@ -852,6 +848,24 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
   defp total_fallbacks(_), do: 0
 
+  defp decision_row(state, kind, source, actions, sel, probs, vt, teacher) do
+    assigned = if kind == :mulligan_bottom, do: [], else: %{}
+    request = %{state: state, kind: kind, source: source, assigned: assigned, actions: actions}
+
+    {:ok,
+     [
+       %{
+         request: request,
+         selected: sel,
+         answer: Enum.fetch!(actions, sel),
+         probabilities: probs,
+         value_target: vt,
+         step_subcount: 1,
+         teacher: teacher
+       }
+     ]}
+  end
+
   @doc false
   def convert_decision(req, d, chosen_val, store, vt) do
     state = State.build(req.proj, [], store)
@@ -869,24 +883,16 @@ defmodule PremeMl.NativeNN.TeacherBridge do
             probs = [p_keep, 1.0 - p_keep]
             sel = if chosen_val, do: 0, else: 1
 
-            {:ok,
-             [
-               %{
-                 request: %{
-                   state: state,
-                   kind: :mulligan_decision,
-                   source: nil,
-                   assigned: %{},
-                   actions: [:keep, :mulligan]
-                 },
-                 selected: sel,
-                 answer: if(chosen_val, do: :keep, else: :mulligan),
-                 probabilities: probs,
-                 value_target: vt,
-                 step_subcount: 1,
-                 teacher: d.backend
-               }
-             ]}
+            decision_row(
+              state,
+              :mulligan_decision,
+              nil,
+              [:keep, :mulligan],
+              sel,
+              probs,
+              vt,
+              d.backend
+            )
 
           :error ->
             {:skip, :missing_yes_probability}
@@ -901,24 +907,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
             probs = [1.0 - p_yes, p_yes]
             sel = if chosen_val, do: 1, else: 0
 
-            {:ok,
-             [
-               %{
-                 request: %{
-                   state: state,
-                   kind: native_kind,
-                   source: source,
-                   assigned: %{},
-                   actions: [false, true]
-                 },
-                 selected: sel,
-                 answer: chosen_val,
-                 probabilities: probs,
-                 value_target: vt,
-                 step_subcount: 1,
-                 teacher: d.backend
-               }
-             ]}
+            decision_row(state, native_kind, source, [false, true], sel, probs, vt, d.backend)
 
           :error ->
             {:skip, :missing_yes_probability}
@@ -935,24 +924,16 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
           sel = if chosen_bool, do: 1, else: 0
 
-          {:ok,
-           [
-             %{
-               request: %{
-                 state: state,
-                 kind: :pay_optional_cost,
-                 source: source,
-                 assigned: %{},
-                 actions: [false, true]
-               },
-               selected: sel,
-               answer: chosen_bool,
-               probabilities: probs,
-               value_target: vt,
-               step_subcount: 1,
-               teacher: d.backend
-             }
-           ]}
+          decision_row(
+            state,
+            :pay_optional_cost,
+            source,
+            [false, true],
+            sel,
+            probs,
+            vt,
+            d.backend
+          )
         else
           {:skip, reason} -> {:skip, reason}
           :error -> {:skip, :chosen_not_found}
@@ -975,24 +956,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
                 {:skip, :trivial_choice}
 
               true ->
-                {:ok,
-                 [
-                   %{
-                     request: %{
-                       state: state,
-                       kind: :priority,
-                       source: nil,
-                       assigned: %{},
-                       actions: actions
-                     },
-                     selected: sel,
-                     answer: Enum.fetch!(actions, sel),
-                     probabilities: probs,
-                     value_target: vt,
-                     step_subcount: 1,
-                     teacher: d.backend
-                   }
-                 ]}
+                decision_row(state, :priority, nil, actions, sel, probs, vt, d.backend)
             end
 
           {:skip, reason} ->
@@ -1030,24 +994,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
                 {:skip, :unsupported_target_shape}
 
               true ->
-                {:ok,
-                 [
-                   %{
-                     request: %{
-                       state: state,
-                       kind: :choose_targets,
-                       source: source,
-                       assigned: %{},
-                       actions: actions
-                     },
-                     selected: sel,
-                     answer: Enum.fetch!(actions, sel),
-                     probabilities: probs,
-                     value_target: vt,
-                     step_subcount: 1,
-                     teacher: d.backend
-                   }
-                 ]}
+                decision_row(state, :choose_targets, source, actions, sel, probs, vt, d.backend)
             end
 
           {:skip, reason} ->
@@ -1073,24 +1020,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
                 {:skip, :unsupported_mulligan_bottom}
 
               true ->
-                {:ok,
-                 [
-                   %{
-                     request: %{
-                       state: state,
-                       kind: :mulligan_bottom,
-                       source: nil,
-                       assigned: [],
-                       actions: actions
-                     },
-                     selected: sel,
-                     answer: Enum.fetch!(actions, sel),
-                     probabilities: probs,
-                     value_target: vt,
-                     step_subcount: 1,
-                     teacher: d.backend
-                   }
-                 ]}
+                decision_row(state, :mulligan_bottom, nil, actions, sel, probs, vt, d.backend)
             end
 
           {:skip, reason} ->

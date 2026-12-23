@@ -1,64 +1,56 @@
-# Training from recorded games
+# Local teacher recordings
 
-Use `PremeMl.Bench.run_series/5` with `record_dir:` to save the replay, private
-PREME v4 attempts and an adjacent `.json.gz.verification.json` receipt. Each
-mirrored game has its own bundle directory. Keep the attempt files private.
-A completed benchmark game can be ineligible for training.
-
-Record from clean checkouts with the locked Hex packages in the local cache.
-The first recording in a VM builds Git archives of both commits offline,
-then compares executable module identities for PREME, PREME Agents, yamerl
-and yaml_elixir. Later games reuse that reference for the same revisions.
-Both recording boundaries check the running code and Git status. The stamp
-includes `build_check: :verified`. The test fixture marker cannot qualify
-a production recording.
-
-Run the independent check on a complete local teacher batch before extraction.
-Use the same matchups and setup as the recorder.
+Use clean PREME and preme-agents checkouts at the revisions in
+`PremeMl.RecordingGate.production_revisions/0` and its approved card store.
+Set PREME_PATH and PREME_AGENTS_PATH to those checkouts. Use a clean
+preme-ml checkout and the locked packages from the local Hex cache.
 
 ```elixir
-games = PremeMl.RowCheck.check_batch!(run_dir, {matches, setup})
-IO.inspect(Enum.sum_by(games, & &1.rows))
+PremeMl.Bench.run_series(matches, setup, local_teacher, opponent,
+  record_dir: dir, seed_base: fresh_seed, pairs_per_matchup: 1)
+games = PremeMl.RowCheck.check_batch!(dir, {matches, setup})
+%{train_rows: train, val_rows: val} = PremeMl.RowCheck.load!(dir, setup[:card_store])
 ```
 
-Each game must pass certification and complete bridge replay. Unsupported seat
-overrides identify the seat and option. A changed observation or question
-invalidates even a skipped prompt. For local decisions the checker replays
-engine attempts and compares the viewer, turn, step, result, available actions,
-selected answer and probabilities with the recorded raw offers and answers.
-Combat checks use the conditional odds after each preceding assignment.
-A successful check writes `row-check.json` with counts by kind and hashes of
-every replay and verification receipt. A failed check invalidates that result.
-Keep refused games out of the batch presented for admission.
+Give each series its own directory. Use local teachers with a local or
+heuristic opponent. Identical profiles play once per deal. Two different
+profiles also exchange seats. The deal (matchup ID and seed) determines
+the split. ExpertIteration accepts a directory for each of `:anchor_rows`
+and `:val_rows` and loads the respective split. Treat private attempt
+bundles, rows and receipts as trusted local files. Never decode external ETF.
 
-The bridge splits by deal `(matchup_id, seed)`. Recovered decisions are
-excluded by default. Rolled-back decisions are always excluded. The bridge
-reports failures in `:status_counts` and both extractors report skip counts.
+## What the checks cover
 
-The verifier checks identity, recorded outcome and length, joins decision IDs
-and actions to attempts, checks rollback annotations and uses PREME to replay
-the v4 bundle. The bundle must contain the SHA-256 digest of the compressed replay in `meta.replay_sha256`. A receipt caches that result for the exact replay bytes. Keep
-it together with the replay and re-certify after changing engine or verifier.
-The cache assumes trusted local files. Do not load third-party ETF bundles.
-An older replay without matching v4 attempts remains usable for viewing.
-It cannot qualify for this training path by itself.
+* Recording checks the clean revisions and running module identities at
+  both boundaries. It builds the two Git archives offline once per revision
+  pair and compares PREME, preme-agents, yamerl and yaml_elixir against
+  loaded code. Extra modules outside that reference go unnoticed.
+* Certification binds the compressed replay to its v4 attempt bundle,
+  checks provenance and store, rejects scripts and findings, verifies
+  a decisive outcome, and replays attempts including cancellation.
+  Test recordings have a separate fixture route and cannot qualify.
+* Each game must have a known matchup and complete replay. Unknown seat
+  options, mismatched questions, actions or observations stop extraction.
+  Substitutions, rollbacks, heuristic actions and unsupported decisions
+  supply no labels. Duplicate matchup, seed and action histories fail.
+* For supported local decisions RowCheck independently replays engine
+  attempts. It compares player life, counters, mana pool, hand and library
+  sizes, turn and priority, visible object IDs and characteristics, attachments,
+  attacks and blocks, question source, earlier assignments, step count,
+  actions, selection, conditional odds and result. It trusts recorded raw
+  answers. Fixed games also ask their deterministic scorer directly.
+* A successful check saves the exact splits in checked-rows.etf. The
+  row-check.json receipt binds the file hash, writer revision and cleanliness,
+  store digest, replay list, replay hashes and certification receipts. A
+  failed recheck invalidates the prior output. Loading verifies these bindings,
+  rejects a dirty writer and rechecks each recording's eligibility.
 
-Native recording replays finished games before emitting rows. The checks apply
-when generating examples. They do not independently verify arbitrary arrays
-passed directly to a trainer.
+## Limits
 
-Version 4 receipts require clean, approved `preme` and `preme-agents` provenance
-stamps in the replay, the v4 bundle (`meta.provenance`) and the `.verification.json`
-receipt, invalidating older receipts and unstamped or dirty-checkout
-recordings. Approved revisions are listed in one place in `PremeMl.RecordingGate`.
-An override callback marks the entire recording as scripted even if all choices
-happen to agree with the policy. For changed choices the replay also retains
-the original proposal. Certification rejects either marker.
-
-`Preme.Playtest.Session` assigns each manual mana activation a private
-`activation_id` and unwinds cancellations directly from PREME's
-`ActionCancelled.reversed_mana_abilities`. `Preme.Playtest.Reproducer.verify_bundle/2`
-replays every attempt through `Session` and checks exact `:outcome` equality
-(including both `root_attempt` and `rolled_back_attempts`), so file certification
-and native verification use PREME's answer directly without a separate
-object/ability comparison pass.
+The checker does not rederive projection prompt metadata, printed rules,
+derived mana supply, stack source and target edges or every derived ability
+flag. Unsupported visibility patterns can cause refusal. Hashes assume a
+trusted writer and local filesystem. They cannot authenticate a rewritten
+receipt. The ML checkout stamp records Git status and does not compare
+loaded ML modules with a clean build. Trainer.train accepts in-memory rows
+for self-play and cannot establish their origin.
