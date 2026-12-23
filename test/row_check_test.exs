@@ -134,6 +134,20 @@ defmodule PremeMl.RowCheckTest do
 
     for seed <- [1, 2] do
       {:ok, r, d} = FixedGames.game(suite, seed)
+      for seat <- ["seat1", "seat2"], do: Process.delete({:mull, seat})
+
+      for %{decision: d} <- r.beats, is_map(d), pr <- d.prompt_requests do
+        req = %{
+          questions: pr.questions,
+          kind: d.kind,
+          proj: %{viewer_id: d.player_id},
+          items: for({k, x} <- pr.offered_actions, do: {k, x, nil, nil})
+        }
+
+        {:ok, direct} = FixedGames.score(req)
+        assert direct == pr.answers
+      end
+
       path = Path.join([dir, "replays", r.id <> ".json.gz"])
       File.mkdir_p!(Path.dirname(path))
       {:ok, _} = PremeAgents.Replay.save!(r, path)
@@ -169,6 +183,15 @@ defmodule PremeMl.RowCheckTest do
           do: PremeMl.NativeNN.TeacherBridge.build_for_check([p], suite, log?: false)
 
     loaded = RowCheck.load_fixture!(dir, store)
+
+    compared = RowCheck.compared_fields()
+    # Prompt metadata is derived by projection. Actions and prompt source are checked separately.
+    skipped = %{prompt: "projection-specific prompt metadata"}
+
+    for row <- loaded.train_rows ++ loaded.val_rows do
+      assert Enum.sort(Map.keys(row.request.state)) ==
+               Enum.sort(compared.state ++ Map.keys(skipped))
+    end
 
     for split <- [:train_rows, :val_rows],
         do: assert(loaded[split] == Enum.flat_map(results, & &1[split]))
@@ -209,5 +232,27 @@ defmodule PremeMl.RowCheckTest do
 
     File.write!(hd(RowCheck.paths(dir)), "changed")
     assert_raise ArgumentError, ~r/stale/, fn -> RowCheck.load_fixture!(dir, store) end
+  end
+
+  test "an attached Aura keeps otherwise equal attackers distinct" do
+    state = %{
+      nodes: %{1 => %{}, 2 => %{}, 3 => %{types: [:enchantment]}},
+      edges: [{3, :attached_to, {:object, 1}}]
+    }
+
+    plan = %{1 => {:player, "seat2"}}
+
+    [row] =
+      PremeMl.NativeNN.TeacherBridge.decompose_joint_combat(
+        state,
+        :declare_attackers,
+        [1, 2],
+        [{plan, 0.8}, {%{}, 0.2}],
+        plan,
+        1.0
+      )
+
+    assert row.request.source == 1
+    assert_in_delta Enum.at(row.probabilities, row.selected), 0.8, 1.0e-6
   end
 end

@@ -204,7 +204,7 @@ defmodule PremeMl.RowCheck do
             Enum.reduce(expected, left, fn label, rest ->
               case rest do
                 [row | tail] ->
-                  verify_row!(row, label, st, a, winner)
+                  verify_row!(row, label, st, a, winner, length(expected))
                   tail
 
                 [] ->
@@ -237,8 +237,129 @@ defmodule PremeMl.RowCheck do
       (d.metric == :yes_no or (d.metric == :probability and map_size(d.choice_probabilities) > 1))
   end
 
-  defp verify_row!(row, {kind, source, assigned, answer, choices}, st, a, winner) do
+  @player_fields ~w(life mana_pool hand_size library_size counters)a
+  @object_fields ~w(zone owner_id controller_id tapped? damage_marked counters kind face_down? power toughness loyalty defense mana_value types supertypes subtypes colors mana_cost)a
+  @state_fields ~w(version viewer turn step active phase priority passed combat blocked events players nodes edges)a
+  @doc false
+  def compared_fields,
+    do: %{
+      state: @state_fields,
+      player: @player_fields,
+      object: @object_fields,
+      row: ~w(value_target selected answer probabilities step_subcount teacher)a,
+      request: ~w(kind source assigned actions)a
+    }
+
+  defp equal!(field, got, want) do
+    unless got == want,
+      do:
+        raise(
+          "wrong #{field}: got #{inspect(got, limit: 5)}, expected #{inspect(want, limit: 5)}"
+        )
+  end
+
+  defp board!(s, st, pid) do
+    bf = st.zones[:battlefield] || []
+    combat = st.combat || %{}
+
+    attacks =
+      for {id, to} <- Map.get(combat, :attackers) || %{}, id in bf, do: {id, :attacks, to}
+
+    blocks =
+      for {id, _, _} <- attacks,
+          b <- Map.get(combat.blocked_by, id, []),
+          b in bf,
+          do: {b, :blocks, {:object, id}}
+
+    blocked = for {id, _, _} <- attacks, MapSet.member?(combat.blocked_attackers, id), do: id
+
+    meta = %{
+      version: 2,
+      viewer: pid,
+      turn: st.turn_number,
+      step: st.step,
+      active: st.active_player_id,
+      phase: st.phase,
+      priority: st.priority_player_id,
+      passed: Enum.filter(st.turn_order, &MapSet.member?(st.passed_priority, &1)),
+      combat: Map.take(combat, [:damage_step, :attackers_declared?, :blockers_declared?]),
+      blocked: Enum.sort(blocked),
+      events: []
+    }
+
+    for {k, v} <- meta, do: equal!(k, Map.fetch!(s, k), v)
+    equal!(:players, Map.keys(s.players) |> Enum.sort(), Enum.sort(st.turn_order))
+
+    for {id, p} <- st.players do
+      want = %{
+        life: p.life,
+        counters: p.counters,
+        mana_pool: Preme.ManaPool.non_zero_map(p.mana_pool),
+        hand_size: length(st.zones[{:hand, id}] || []),
+        library_size: length(st.zones[{:library, id}] || [])
+      }
+
+      for k <- @player_fields, do: equal!(k, Map.fetch!(s.players[id], k), Map.fetch!(want, k))
+    end
+
+    zones =
+      [:battlefield, :stack, :command, :exile, :entering_battlefield, {:hand, pid}] ++
+        Enum.map(st.turn_order, &{:graveyard, &1})
+
+    ids = Enum.flat_map(zones, &(st.zones[&1] || []))
+    equal!(:nodes, Enum.sort(Map.keys(s.nodes)), Enum.sort(ids))
+    chars = Preme.Layers.evaluate_all(st)
+
+    for {id, n} <- s.nodes do
+      o = st.objects[id]
+
+      want =
+        Map.merge(
+          Map.from_struct(o),
+          Map.take(
+            chars[id],
+            @object_fields --
+              [:kind, :zone, :owner_id, :tapped?, :counters, :damage_marked, :face_down?]
+          )
+        )
+
+      want = Map.put(want, :zone, Preme.Zones.zone_kind(o.zone))
+      for k <- @object_fields, do: equal!(k, Map.fetch!(n, k), Map.fetch!(want, k))
+    end
+
+    attachments =
+      for id <- ids,
+          t = st.objects[id].attached_to,
+          is_integer(t),
+          do: {id, :attached_to, {:object, t}}
+
+    links = Enum.filter(s.edges, fn {_, k, _} -> k in [:attached_to, :attacks, :blocks] end)
+    equal!(:edges, Enum.sort(links), Enum.sort(attachments ++ attacks ++ blocks))
+  end
+
+  defp question_source(kind, _) when kind in [:priority, :mulligan_decision, :mulligan_bottom],
+    do: nil
+
+  defp question_source(_, st) do
+    %{options: opts, continuation: {_, _, data}} = st.pending_prompt
+    ctx = Map.get(data, :ctx) || %{}
+
+    opts[:spell_id] || opts[:ability_stack_id] || data[:spell_id] ||
+      get_in(data, [:cast_ctx, :spell_id]) ||
+      data[:stack_oid] || get_in(data, [:act_ctx, :stack_oid]) ||
+      get_in(data, [:pay_ctx, :stack_oid]) ||
+      ctx[:stack_object_id] || ctx[:source_object_id] || opts[:source_object_id] ||
+      data[:source_oid] ||
+      Map.get(data[:trigger] || %{}, :source_object_id)
+  end
+
+  defp verify_row!(row, {kind, source, assigned, answer, choices}, st, a, winner, count) do
     rq = row.request
+    board!(rq.state, st, a.player_id)
+    equal!(:step_subcount, row.step_subcount, count)
+    equal!(:teacher, row.teacher, :local)
+    equal!(:source, rq.source, source)
+    equal!(:assigned, rq.assigned, assigned)
 
     tolerance =
       if kind in [
@@ -250,12 +371,10 @@ defmodule PremeMl.RowCheck do
          ], do: 5.1e-5, else: 1.0e-6
 
     valid =
-      rq.kind == kind and rq.state.viewer == a.player_id and rq.state.turn == st.turn_number and
-        rq.state.step == st.step and
+      rq.kind == kind and
         row.value_target == if(winner == a.player_id, do: 1.0, else: 0.0) and
         row.answer == answer and row.selected >= 0 and
         Enum.fetch!(rq.actions, row.selected) == answer and
-        (source == :any or (rq.source == source and rq.assigned == assigned)) and
         length(rq.actions) == map_size(choices) and
         Enum.sort(rq.actions) == Enum.sort(Map.keys(choices)) and
         length(row.probabilities) == length(rq.actions) and
@@ -270,7 +389,7 @@ defmodule PremeMl.RowCheck do
         )
   end
 
-  defp labels(kind, pr, answer, st, player, store) do
+  defp labels(kind, pr, answer, st, player, _store) do
     case Map.values(pr.answers) do
       [%{"noul" => p}] ->
         choices =
@@ -278,7 +397,7 @@ defmodule PremeMl.RowCheck do
             do: %{keep: p, mulligan: 1 - p},
             else: %{true => p, false => 1 - p}
 
-        [{kind, :any, nil, answer, choices}]
+        [{kind, question_source(kind, st), %{}, answer, choices}]
 
       [%{"probabilities" => ps}] ->
         total = Enum.sum(Map.values(ps))
@@ -299,7 +418,7 @@ defmodule PremeMl.RowCheck do
 
         cond do
           kind in [:declare_attackers, :declare_blockers] ->
-            combat(kind, st, answer, pairs, player, store)
+            combat(kind, st, answer, pairs)
 
           kind == :pay_optional_cost and Enum.any?(Map.keys(choices), &(not is_boolean(&1))) ->
             []
@@ -308,21 +427,39 @@ defmodule PremeMl.RowCheck do
             []
 
           kind == :mulligan_bottom ->
-            [{kind, :any, nil, hd(answer), choices}]
+            [{kind, nil, [], hd(answer), choices}]
 
           true ->
-            [{kind, :any, nil, answer, choices}]
+            [{kind, question_source(kind, st), %{}, answer, choices}]
         end
     end
   end
 
-  defp combat(kind, st, chosen, pairs, player, store) do
+  defp combat(kind, st, chosen, pairs) do
     ids = st.pending_prompt.options.candidates
-    nodes = PremeMl.Native.State.build(Preme.Projection.for_player(st, player), [], store).nodes
+    chars = Preme.Layers.evaluate_all(st)
+
+    key = fn id ->
+      o = st.objects[id]
+
+      {Map.take(o, [
+         :owner_id,
+         :kind,
+         :tapped?,
+         :damage_marked,
+         :counters,
+         :face_down?
+       ]), Map.take(chars[id], [:abilities | @object_fields])}
+    end
 
     groups =
       ids
-      |> Enum.group_by(fn id -> Map.drop(Map.fetch!(nodes, id), [:position]) end)
+      |> Enum.group_by(fn id ->
+        attachments =
+          for i <- st.zones[:battlefield], st.objects[i].attached_to == id, do: key.(i)
+
+        {key.(id), Enum.sort(attachments)}
+      end)
       |> Map.values()
       |> Enum.filter(&(length(&1) > 1))
 

@@ -294,6 +294,11 @@ defmodule PremeMl.TeacherBridgeTest do
          [pr] = d.prompt_requests
          %{d | prompt_requests: [pr, pr]}
        end)},
+      {:offered_actions,
+       update_decision_at(replay, first_choice, fn d ->
+         [pr] = d.prompt_requests
+         %{d | prompt_requests: [%{pr | offered_actions: [{"bogus", :pass_priority}]}]}
+       end)},
       {:questions,
        update_decision_at(replay, first_choice, fn d ->
          [pr] = d.prompt_requests

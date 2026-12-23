@@ -299,8 +299,15 @@ defmodule PremeMl.NativeNN.TeacherBridge do
       candidates
       |> Enum.group_by(fn cid ->
         case Map.get(nodes, cid) do
-          nil -> {:unique, cid}
-          n -> Map.drop(n, [:position])
+          nil ->
+            {:unique, cid}
+
+          n ->
+            attached =
+              for {id, :attached_to, {:object, ^cid}} <- state[:edges] || [],
+                  do: Map.drop(Map.fetch!(nodes, id), [:position])
+
+            {Map.drop(n, [:position]), Enum.sort(attached)}
         end
       end)
       |> Map.values()
