@@ -56,61 +56,78 @@ defmodule PremeMl.RowCheck do
     batches =
       for path <- paths(dir) do
         id = Path.basename(path, ".json.gz")
-        [bp] = Path.wildcard(Path.join([dir, "ledger", "repro", id, "findings", "*.etf"]))
-        {:ok, raw} = PremeAgents.Replay.load(path)
 
-        for {_, seat} <- raw.seats,
-            seat.backend not in [:local, :heuristic, "local", "heuristic"] do
-          raise ArgumentError, "hosted teachers unsupported, local teachers only"
+        try do
+          [bp] = Path.wildcard(Path.join([dir, "ledger", "repro", id, "findings", "*.etf"]))
+          bundle = bp |> File.read!() |> :erlang.binary_to_term()
+          {:ok, raw} = PremeAgents.Replay.load(path)
+
+          for {_, seat} <- raw.seats,
+              seat.backend not in [:local, :heuristic, "local", "heuristic"] do
+            raise ArgumentError, "hosted teachers unsupported, local teachers only"
+          end
+
+          certify =
+            if mode == :fixture,
+              do: &RecordingGate.certify_fixture/3,
+              else: &RecordingGate.certify/3
+
+          key = {raw.matchup_id, raw.seed, Enum.map(bundle.attempts, &{&1.player_id, &1.action})}
+
+          case certify.(path, bp, store) do
+            {:error, :non_decisive} ->
+              game = %{
+                file: Path.basename(path),
+                sha256: RecordingGate.fingerprint(File.read!(path)),
+                verification: verification(path),
+                skipped: :no_winner,
+                rows: 0,
+                kinds: %{}
+              }
+
+              {game, [], [], key}
+
+            {:error, why} ->
+              raise ArgumentError, "recording refused #{inspect(why)}"
+
+            :ok ->
+              {:ok, replay, source} = source(mode, path, digest)
+
+              result =
+                PremeMl.NativeNN.TeacherBridge.build_game!(path, suite, mode, replay, source)
+
+              # Compute the deal assignment independently of the bridge.
+              validation? = :erlang.phash2({replay.matchup_id, replay.seed}, 10) == 0
+
+              {rows, other} =
+                if validation?,
+                  do: {result.val_rows, result.train_rows},
+                  else: {result.train_rows, result.val_rows}
+
+              unless other == [], do: raise("wrong split for #{id}")
+              check!(bundle, replay, store, rows)
+
+              game = %{
+                file: Path.basename(path),
+                sha256: source.replay_sha256,
+                rows: length(rows),
+                kinds: Enum.frequencies_by(rows, & &1.request.kind),
+                verification: verification(path)
+              }
+
+              {game, result.train_rows, result.val_rows, key}
+          end
+        rescue
+          e in ArgumentError -> raise ArgumentError, "#{id} #{Exception.message(e)}"
+          e -> raise "#{id} #{Exception.message(e)}"
         end
-
-        certify =
-          if mode == :fixture,
-            do: &RecordingGate.certify_fixture/3,
-            else: &RecordingGate.certify/3
-
-        case certify.(path, bp, store) do
-          :ok -> :ok
-          {:error, why} -> raise ArgumentError, "recording refused #{id} #{inspect(why)}"
-        end
-
-        {:ok, replay, source} = source(mode, path, digest)
-
-        bundle = bp |> File.read!() |> :erlang.binary_to_term()
-
-        result =
-          PremeMl.NativeNN.TeacherBridge.build_game!(path, suite, mode, replay, source)
-
-        # Compute the deal assignment independently of the bridge.
-        validation? = :erlang.phash2({replay.matchup_id, replay.seed}, 10) == 0
-
-        {rows, other} =
-          if validation?,
-            do: {result.val_rows, result.train_rows},
-            else: {result.train_rows, result.val_rows}
-
-        unless other == [], do: raise("wrong split for #{id}")
-        check!(bundle, replay, store, rows)
-
-        game = %{
-          file: Path.basename(path),
-          sha256: source.replay_sha256,
-          rows: length(rows),
-          kinds: Enum.frequencies_by(rows, & &1.request.kind),
-          verification: verification(path)
-        }
-
-        key =
-          {replay.matchup_id, replay.seed, Enum.map(bundle.attempts, &{&1.player_id, &1.action})}
-
-        {game, result.train_rows, result.val_rows, key}
       end
 
     if length(Enum.uniq_by(batches, &elem(&1, 3))) != length(batches),
       do: raise(ArgumentError, "duplicate game in batch")
 
     games = Enum.map(batches, &elem(&1, 0))
-    if Enum.sum_by(games, & &1.rows) == 0, do: raise("no checked teacher rows")
+    if games == [], do: raise("no checked teacher rows")
 
     bytes =
       :erlang.term_to_binary(
@@ -170,13 +187,23 @@ defmodule PremeMl.RowCheck do
       for g <- games do
         path = Path.join([dir, "replays", g["file"]])
 
-        with {:ok, _, source} <- source(mode, path, digest),
-             true <-
-               source.replay_sha256 == g["sha256"] and verification(path) == g["verification"] do
-          :ok
-        else
-          _ -> raise ArgumentError, "stale row check for #{path}"
-        end
+        valid =
+          case g["skipped"] do
+            "no_winner" ->
+              g["rows"] == 0 and RecordingGate.fingerprint(File.read!(path)) == g["sha256"]
+
+            nil ->
+              match?(
+                {:ok, _, %{replay_sha256: hash}} when hash == :erlang.map_get("sha256", g),
+                source(mode, path, digest)
+              )
+
+            _ ->
+              false
+          end
+
+        unless valid and verification(path) == g["verification"],
+          do: raise(ArgumentError, "stale row check for #{path}")
       end
 
       :erlang.binary_to_term(bytes)
@@ -462,7 +489,7 @@ defmodule PremeMl.RowCheck do
     for {k, v} <- meta, do: equal!(k, Map.fetch!(s, k), v)
     equal!(:players, Map.keys(s.players) |> Enum.sort(), Enum.sort(st.turn_order))
 
-    chars = Preme.Layers.evaluate_all(st)
+    %{chars: chars, rules: rules} = Preme.Characteristics.snapshot(st)
 
     for {id, p} <- st.players do
       equal!(:unknown_player_keys, Map.keys(s.players[id]) -- @player_fields, [])
@@ -483,7 +510,14 @@ defmodule PremeMl.RowCheck do
       [:battlefield, :stack, :command, :exile, :entering_battlefield, {:hand, pid}] ++
         Enum.map(st.turn_order, &{:graveyard, &1})
 
-    ids = Enum.flat_map(zones, &(st.zones[&1] || []))
+    tops =
+      for owner <- st.turn_order,
+          top = Preme.Zones.top(st, {:library, owner}),
+          Map.get(st.frozen_library_tops, owner, top) == top,
+          MapSet.member?(Preme.RuleEffects.top_of_library_viewers(rules, owner), pid),
+          do: top
+
+    ids = tops ++ Enum.flat_map(zones, &(st.zones[&1] || []))
     equal!(:nodes, Enum.sort(Map.keys(s.nodes)), Enum.sort(ids))
 
     for {id, n} <- s.nodes do
@@ -499,7 +533,29 @@ defmodule PremeMl.RowCheck do
           )
         )
 
-      want = Map.put(want, :zone, Preme.Zones.zone_kind(o.zone))
+      want =
+        Map.put(
+          want,
+          :zone,
+          if(id in tops, do: :library_top, else: Preme.Zones.zone_kind(o.zone))
+        )
+
+      want =
+        if o.zone == :exile and o.face_down? and o.owner_id == pid and
+             o.meta[:face_down_kind] == :foretold do
+          {face, _} = Preme.CardDefinition.effective_base(o.base, :exile, o.active_face || 1)
+
+          Map.merge(
+            want,
+            Map.take(
+              face,
+              ~w(mana_cost mana_value supertypes types subtypes colors power toughness defense loyalty)a
+            )
+          )
+        else
+          want
+        end
+
       for k <- @object_fields, do: equal!(k, Map.fetch!(n, k), Map.fetch!(want, k))
       facts = object_facts(o, chars[id], st, store)
       equal!(:object_fields, Map.take(n, @facts), facts)
@@ -680,66 +736,51 @@ defmodule PremeMl.RowCheck do
         {key.(id), Enum.sort(attachments)}
       end)
       |> Map.values()
-      |> Enum.filter(&(length(&1) > 1))
 
-    offered = MapSet.new(pairs, &elem(&1, 0))
+    # Compute each conditional from the full original plans. For exchangeable
+    # groups the likelihood of a prefix is a ratio of falling factorials.
+    classes =
+      Enum.group_by(pairs, fn {p, _} ->
+        Enum.map(groups, fn group -> Enum.sort(Enum.map(group, &p[&1])) end)
+      end)
 
-    pairs =
-      Enum.flat_map(pairs, fn {plan, w} ->
-        variants =
-          Enum.reduce(groups, [plan], fn group, plans ->
-            limit = div(24, length(plans))
+    plans =
+      for {_, members} <- classes, {p, w} <- members do
+        {p, w, if(length(members) == 1, do: groups, else: Enum.map(ids, &[&1]))}
+      end
 
-            if limit <= 1 do
-              plans
-            else
-              for p <- plans, values <- arrange(Enum.map(group, &p[&1]), limit) do
-                entries = Enum.reject(Enum.zip(group, values), &is_nil(elem(&1, 1)))
-                Map.merge(Map.drop(p, group), Map.new(entries))
-              end
-            end
+    for {id, i} <- Enum.with_index(ids),
+        possible =
+          Enum.flat_map(plans, fn {p, _, gs} -> Enum.map(Enum.find(gs, &(id in &1)), &p[&1]) end)
+          |> Enum.uniq(),
+        length(possible) > 1,
+        before = Enum.take(ids, i),
+        prefix = Map.new(before, &{&1, chosen[&1]}),
+        masses = Map.new(possible, fn a -> {a, mass(plans, Map.put(prefix, id, a))} end),
+        total = Enum.sum(Map.values(masses)),
+        total > 0 do
+      odds = Map.new(masses, fn {a, w} -> {a, w / total} end)
+      {kind, id, Map.take(chosen, before), chosen[id], odds}
+    end
+  end
+
+  defp mass(plans, assignments) do
+    Enum.sum_by(plans, fn {plan, w, groups} ->
+      Enum.reduce(groups, w, fn group, weight ->
+        need = Map.take(assignments, group)
+        have = Enum.frequencies_by(group, &plan[&1])
+
+        numerator =
+          Enum.reduce(Enum.frequencies(Map.values(need)), 1, fn {a, n}, acc ->
+            acc * falling(Map.get(have, a, 0), n)
           end)
 
-        if Enum.any?(variants, &(&1 != plan and MapSet.member?(offered, &1))) do
-          [{plan, w}]
-        else
-          Enum.map(variants, &{&1, w / length(variants)})
-        end
+        weight * (numerator / falling(length(group), map_size(need)))
       end)
-
-    {rows, _, _} =
-      Enum.reduce(ids, {[], %{}, pairs}, fn id, {rows, prefix, remaining} ->
-        actions = Enum.uniq(for {plan, _} <- pairs, do: plan[id])
-        mass = Enum.sum_by(remaining, &elem(&1, 1))
-
-        rows =
-          if length(actions) > 1 and mass >= 1.0e-6 do
-            odds =
-              Map.new(actions, fn action ->
-                weights = for {plan, w} <- remaining, plan[id] == action, do: w
-                {action, Enum.sum(weights) / mass}
-              end)
-
-            [{kind, id, prefix, chosen[id], odds} | rows]
-          else
-            rows
-          end
-
-        {rows, Map.take(chosen, [id | Map.keys(prefix)]),
-         Enum.filter(remaining, fn {p, _} -> p[id] == chosen[id] end)}
-      end)
-
-    Enum.reverse(rows)
-  end
-
-  # Generate distinct assignments lazily within the combat model's 24-plan cap.
-  defp arrange([], _), do: [[]]
-
-  defp arrange(values, limit) do
-    Enum.uniq(values)
-    |> Stream.flat_map(fn v ->
-      Stream.map(arrange(List.delete(values, v), limit), &[v | &1])
     end)
-    |> Enum.take(limit)
   end
+
+  defp falling(_, 0), do: 1
+  defp falling(n, k) when n < k, do: 0
+  defp falling(n, k), do: n * falling(n - 1, k - 1)
 end

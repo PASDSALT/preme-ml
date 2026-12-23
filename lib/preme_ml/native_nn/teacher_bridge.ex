@@ -229,88 +229,6 @@ defmodule PremeMl.NativeNN.TeacherBridge do
   """
   def decompose_joint_combat(state, kind, candidates, plan_probs, chosen_plan, value_target)
       when kind in [:declare_attackers, :declare_blockers] and is_list(candidates) do
-    plan_probs = symmetrize_deduped_plans(state, candidates, plan_probs)
-
-    # Collect all observed legal choices per candidate across the legal plans
-    targets_by_cand =
-      Enum.reduce(plan_probs, %{}, fn {plan, _p}, acc ->
-        Enum.reduce(candidates, acc, fn cid, m ->
-          val = Map.get(plan, cid)
-          Map.update(m, cid, MapSet.new([val]), &MapSet.put(&1, val))
-        end)
-      end)
-
-    {emitted_rev, _prefix_cands, _assigned} =
-      Enum.reduce_while(candidates, {[], [], %{}}, fn cid, {acc, prefix, assigned} ->
-        consistent =
-          Enum.filter(plan_probs, fn {plan, _p} ->
-            Enum.all?(prefix, fn pc -> Map.get(plan, pc) == Map.get(assigned, pc) end)
-          end)
-
-        mass = Enum.sum_by(consistent, &elem(&1, 1))
-        chosen_val = Map.get(chosen_plan, cid)
-
-        if mass < 1.0e-6 do
-          {:halt, {acc, prefix, assigned}}
-        else
-          raw_choices =
-            targets_by_cand
-            |> Map.get(cid, MapSet.new([nil]))
-            |> MapSet.put(chosen_val)
-            |> MapSet.to_list()
-            |> Enum.sort_by(fn
-              nil -> {0, nil}
-              other -> {1, other}
-            end)
-
-          next_assigned =
-            if is_nil(chosen_val), do: assigned, else: Map.put(assigned, cid, chosen_val)
-
-          if length(raw_choices) < 2 do
-            {:cont, {acc, [cid | prefix], next_assigned}}
-          else
-            probs =
-              Enum.map(raw_choices, fn a ->
-                p =
-                  consistent
-                  |> Enum.filter(fn {plan, _} -> Map.get(plan, cid) == a end)
-                  |> Enum.sum_by(&elem(&1, 1))
-
-                p / mass
-              end)
-
-            z = Enum.sum(probs)
-            probs = if z > 0, do: Enum.map(probs, &(&1 / z)), else: uniform(length(raw_choices))
-            sel = Enum.find_index(raw_choices, &(&1 === chosen_val)) || 0
-
-            req = %{
-              state: state,
-              kind: kind,
-              source: cid,
-              assigned: assigned,
-              actions: raw_choices
-            }
-
-            row = %{
-              request: req,
-              selected: sel,
-              answer: Enum.fetch!(raw_choices, sel),
-              probabilities: probs,
-              value_target: value_target,
-              step_subcount: 1
-            }
-
-            {:cont, {[row | acc], [cid | prefix], next_assigned}}
-          end
-        end
-      end)
-
-    rows = Enum.reverse(emitted_rev)
-    subcount = max(1, length(rows))
-    Enum.map(rows, &%{&1 | step_subcount: subcount})
-  end
-
-  defp symmetrize_deduped_plans(state, candidates, plan_probs) do
     nodes = state[:nodes] || %{}
 
     sym_groups =
@@ -329,78 +247,88 @@ defmodule PremeMl.NativeNN.TeacherBridge do
         end
       end)
       |> Map.values()
-      |> Enum.filter(&(length(&1) >= 2))
 
-    if sym_groups == [] do
+    # A representative plan describes a bag of choices per equivalent group.
+    # If the teacher already distinguished permutations, preserve its joint odds.
+    plans =
       plan_probs
-    else
-      existing = MapSet.new(plan_probs, &elem(&1, 0))
-
-      plan_probs
-      |> Enum.reduce(%{}, fn {plan, prob}, acc ->
-        orbit = plan_symmetry_orbit(plan, sym_groups, 24)
-
-        expanded =
-          if length(orbit) > 1 and
-               Enum.all?(orbit, fn p2 -> p2 == plan or not MapSet.member?(existing, p2) end) do
-            share = prob / length(orbit)
-            Enum.map(orbit, &{&1, share})
-          else
-            [{plan, prob}]
-          end
-
-        Enum.reduce(expanded, acc, fn {p2, pr}, m ->
-          Map.update(m, p2, pr, &(&1 + pr))
-        end)
+      |> Enum.group_by(fn {plan, _} ->
+        Enum.map(sym_groups, fn g -> Enum.frequencies_by(g, &plan[&1]) end)
       end)
-      |> Map.to_list()
-    end
+      |> Enum.flat_map(fn
+        {_, [{p, w}]} -> [bags(sym_groups, p, w)]
+        {_, many} -> Enum.map(many, fn {p, w} -> bags(Enum.map(candidates, &[&1]), p, w) end)
+      end)
+
+    {rows, _, _} =
+      Enum.reduce_while(candidates, {[], %{}, plans}, fn id, {rows, assigned, remaining} = acc ->
+        actions =
+          for {idx, choices, _} <- plans, a <- Map.fetch!(choices, idx[id]), uniq: true, do: a
+
+        actions = Enum.sort_by(actions, &{not is_nil(&1), &1})
+
+        selected =
+          Enum.find_index(actions, &(&1 === chosen_plan[id])) || raise "unknown combat choice"
+
+        # Draw without replacement. Condition each plan's mass on the observed prefix.
+        {weights, next} =
+          Enum.reduce(remaining, {%{}, []}, fn {idx, bags, w}, {totals, next} ->
+            key = idx[id]
+            bag = Map.fetch!(bags, key)
+            share = w / length(bag)
+
+            totals =
+              Enum.reduce(bag, totals, fn a, m -> Map.update(m, a, share, &(&1 + share)) end)
+
+            count = Enum.count(bag, &(&1 == chosen_plan[id]))
+
+            if count == 0,
+              do: {totals, next},
+              else:
+                {totals,
+                 [
+                   {idx, Map.put(bags, key, List.delete(bag, chosen_plan[id])), share * count}
+                   | next
+                 ]}
+          end)
+
+        if Enum.sum(Map.values(weights)) <= 0 do
+          {:halt, acc}
+        else
+          rows =
+            if length(actions) > 1 do
+              req = %{state: state, kind: kind, source: id, assigned: assigned, actions: actions}
+              probs = normalize_probs(Enum.map(actions, &Map.get(weights, &1, 0.0)))
+
+              [
+                %{
+                  request: req,
+                  selected: selected,
+                  answer: chosen_plan[id],
+                  probabilities: probs,
+                  value_target: value_target
+                }
+                | rows
+              ]
+            else
+              rows
+            end
+
+          assigned =
+            if is_nil(chosen_plan[id]), do: assigned, else: Map.put(assigned, id, chosen_plan[id])
+
+          {:cont, {rows, assigned, next}}
+        end
+      end)
+
+    count = length(rows)
+    rows |> Enum.reverse() |> Enum.map(&Map.put(&1, :step_subcount, count))
   end
 
-  defp plan_symmetry_orbit(plan, sym_groups, cap) do
-    Enum.reduce(sym_groups, [plan], fn group, acc ->
-      if length(acc) >= cap do
-        acc
-      else
-        Enum.flat_map(acc, fn p ->
-          vals = Enum.map(group, &Map.get(p, &1))
-
-          if length(Enum.uniq(vals)) <= 1 do
-            [p]
-          else
-            vals
-            |> unique_permutations(max(1, div(cap, max(1, length(acc)))))
-            |> Enum.map(fn perm ->
-              Enum.zip(group, perm)
-              |> Enum.reduce(p, fn {cid, v}, pm ->
-                if is_nil(v), do: Map.delete(pm, cid), else: Map.put(pm, cid, v)
-              end)
-            end)
-          end
-        end)
-        |> Enum.uniq()
-        |> Enum.take(cap)
-      end
-    end)
-  end
-
-  defp unique_permutations([], _cap), do: [[]]
-  defp unique_permutations([x], _cap), do: [[x]]
-
-  defp unique_permutations(list, cap) do
-    list
-    |> Enum.uniq()
-    |> Enum.reduce_while([], fn elem, acc ->
-      rest = List.delete(list, elem)
-      rem_cap = cap - length(acc)
-
-      if rem_cap <= 0 do
-        {:halt, acc}
-      else
-        sub = Enum.map(unique_permutations(rest, rem_cap), &[elem | &1])
-        {:cont, acc ++ Enum.take(sub, rem_cap)}
-      end
-    end)
+  defp bags(groups, plan, weight) do
+    index = for [key | _] = group <- groups, id <- group, into: %{}, do: {id, key}
+    values = Map.new(groups, fn [key | _] = group -> {key, Enum.map(group, &plan[&1])} end)
+    {index, values, weight}
   end
 
   # --- Single Replay Recovery ---

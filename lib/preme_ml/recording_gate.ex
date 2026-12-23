@@ -255,20 +255,25 @@ defmodule PremeMl.RecordingGate do
          :ok <- require_match(b.findings == [] and b.audit_flags == [], :findings),
          :ok <-
            require_match(
-             b.status == :finished and r.result.outcome == "win" and
-               is_binary(r.result.winner_player_id) and
-               b.outcome == {:win, r.result.winner_player_id},
-             :non_decisive
-           ),
-         :ok <-
-           require_match(
              r.result.turn_count == b.turns and List.last(r.beats).seq == b.steps + 1,
              :length
            ),
          :ok <- require_match(b.meta[:replay_sha256] == fingerprint(bytes), :changed_replay),
          :ok <- align(r, b.attempts),
          {:clean, steps} when steps == b.steps <- Reproducer.verify_bundle(bundle_path, store) do
-      {:ok, b.meta.card_store_digest, prov}
+      case {b.status, b.outcome, r.result.outcome, r.result.winner_player_id} do
+        {:finished, {:win, w}, "win", w} when is_binary(w) ->
+          {:ok, b.meta.card_store_digest, prov}
+
+        {_, {:win, _}, _, _} ->
+          {:error, :outcome_mismatch}
+
+        {_, _, out, nil} when out != "win" ->
+          {:error, :non_decisive}
+
+        _ ->
+          {:error, :outcome_mismatch}
+      end
     else
       {:error, _} = error -> error
       other -> {:error, {:replay_failed, other}}

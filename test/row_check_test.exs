@@ -411,4 +411,26 @@ defmodule PremeMl.RowCheckTest do
 
     assert RowCheck.stack_links(state, [257]) == [{257, :targets, {:object, nil}}]
   end
+
+  test "seven interchangeable attackers use exact sampling without replacement" do
+    ids = Enum.to_list(1..7)
+    state = %{nodes: Map.new(ids, &{&1, %{}}), edges: []}
+    target = {:player, "seat2"}
+    plan = Map.new(1..3, &{&1, target})
+
+    rows =
+      PremeMl.NativeNN.TeacherBridge.decompose_joint_combat(
+        state,
+        :declare_attackers,
+        ids,
+        [{plan, 0.9}, {%{}, 0.1}],
+        plan,
+        1.0
+      )
+
+    assert length(rows) == 7
+    [first, second | _] = rows
+    assert_in_delta Enum.at(first.probabilities, first.selected), 0.9 * 3 / 7, 1.0e-9
+    assert_in_delta Enum.at(second.probabilities, second.selected), 2 / 6, 1.0e-9
+  end
 end
