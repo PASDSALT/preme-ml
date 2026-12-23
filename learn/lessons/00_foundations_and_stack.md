@@ -4,7 +4,7 @@
 
 **Code in `preme-ml`:**
 - [`lib/preme_ml/features.ex`](../../lib/preme_ml/features.ex) — universal board, option, and yes/no feature extraction
-- [`lib/preme_ml/dataset.ex`](../../lib/preme_ml/dataset.ex) — parallel `.json.gz` replay extraction & game-level splitting
+- [`lib/preme_ml/dataset.ex`](../../lib/preme_ml/dataset.ex) — parallel `.json.gz` replay extraction & deal-level splitting
 - [`config/config.exs`](../../config/config.exs) — `Nx` backend and `EXLA` compiler configuration
 - [`test/features_test.exs`](../../test/features_test.exs) — automated hidden-information invariant tests
 
@@ -20,7 +20,7 @@ In traditional software engineering, you write a function `f(input) -> output` b
 In **machine learning**, you instead write:
 
 1. A **parameterized function family** `f(params, input) -> output` (a linear dot product, a neural network, or a Transformer), where `params` is a big map of floating-point numbers (called **weights**).
-2. A **dataset** of `(input, target)` examples — in `preme-ml`, either recorded games from strong players (`Jev`, `Gemini`) or games played against ourselves (`PureRl`).
+2. A **dataset** of `(input, target)` examples — in `preme-ml`, either recorded games from strong players (`Jev`, `Gemini`) or self-play games (`NativeNn.ExpertIteration`; the earlier `PureRl` prototype was retired in D2).
 3. A **loss function** `loss(prediction, target) -> float` measuring how bad a prediction is.
 4. An **optimizer** that searches for `params` minimizing `loss` over the training data.
 
@@ -59,7 +59,7 @@ flowchart LR
 
 Look at how clean the separation is:
 - **Supervised Learning (Imitation / Distillation):** Train Policy and `noul` to imitate the probability distributions of a stronger teacher (`Jev v18`), and train Value on the true game outcome (`1.0` if this seat won, `0.0` if it lost).
-- **Reinforcement Learning (`PureRl`, Lesson 08):** Throw away the teacher completely and learn all three heads purely from exact win/loss outcomes $z \in \{0, 1\}$.
+- **Reinforcement Learning (`NativeNn.ExpertIteration`; historical `PureRl` prototype in Lesson 08):** Throw away the teacher completely and learn from exact win/loss outcomes $z \in \{0, 1\}$ and search targets.
 
 ---
 
@@ -173,25 +173,29 @@ To measure whether a model actually generalizes, you must hold out a **validatio
 
 Turn 5 of Game #42 goes into `train`, and Turn 6 of Game #42 (nearly identical board, exact same winner!) goes into `val`! The model memorizes the game state and scores artificially high validation accuracy.
 
-**Fix in `Dataset.extract_replay`:** Split strictly at the **whole-game level** using a deterministic hash:
+**Fix in `Dataset.extract_replay`:** Split strictly at the **deal level** (`{matchup_id, seed}`) using a deterministic hash so both mirrored games of a deal (and any duplicate runs of the same deal across folders) always land on the same side:
 
 ```text
 ❌ Leaky Beat-Level Random Split:
    Game #42: [Turn 1] [Turn 2] [Turn 3] [Turn 4] [Turn 5] [Turn 6]
                train    train     VAL     train    train     VAL   <-- Model memorizes Game #42!
 
-✅ Clean Whole-Game Hash Split (phash2(game_key, 10) == 0):
-   Game #41: [T1][T2][T3][T4][T5]  ──▶  100% TRAIN
-   Game #42: [T1][T2][T3][T4][T5]  ──▶  100% VAL    <-- Zero turns from Game #42 ever seen in training!
-   Game #43: [T1][T2][T3][T4][T5]  ──▶  100% TRAIN
+❌ Leaky Game-ID Split (when mirror-paired):
+   Deal (M, seed=42) Game A (swap=false) ──▶ TRAIN
+   Deal (M, seed=42) Game B (swap=true)  ──▶ VAL   <-- Identical opening hands & library orders leak across splits!
+
+✅ Clean Deal-Level Hash Split (phash2({matchup_id, seed}, 10) == 0):
+   Deal (M, seed=41) [Both mirrored games] ──▶ 100% TRAIN
+   Deal (M, seed=42) [Both mirrored games] ──▶ 100% VAL    <-- Neither mirrored game of Deal 42 is seen in training!
+   Deal (M, seed=43) [Both mirrored games] ──▶ 100% TRAIN
 ```
 
 ```elixir
-game_key = "#{replay.matchup_id}:#{replay.id}:#{replay.seed}"
-split = if :erlang.phash2(game_key, val_mod) == 0, do: :val, else: :train
+split = Dataset.split_for_deal(replay.matchup_id, replay.seed, val_mod)
+# i.e. if :erlang.phash2({matchup_id, seed}, val_mod) == 0, do: :val, else: :train
 ```
 
-Every beat from Game #42 goes into *either* `train` *or* `val`, never both. And because `:erlang.phash2/2` is deterministic, adding new replay directories later never contaminates your existing validation split!
+Every beat from both mirrored games of a deal goes into *either* `train` *or* `val`, never both. And because `:erlang.phash2/2` is deterministic, adding new replay directories later never contaminates your existing validation split!
 
 ---
 
@@ -421,7 +425,7 @@ An `EXLA.Backend` tensor struct wraps an opaque C++ NIF resource reference point
 
 </details>
 
-**Q4.** Why do `IsmctsBot` and `EntityBot` pad a batch of 7 leaf states up to `{16, ...}` before calling EXLA instead of passing `{7, ...}` directly?
+**Q4.** Why do `EntityBot` and `EntityLinkBot` pad a batch of 7 leaf states up to `{16, ...}` before calling EXLA instead of passing `{7, ...}` directly?
 
 <details>
 <summary>Answer & Explanation</summary>

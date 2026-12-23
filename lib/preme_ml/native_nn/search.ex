@@ -94,7 +94,15 @@ defmodule PremeMl.NativeNN.Search do
         selected: 0,
         value: Runtime.predict_value(rt, req.state, kind: req.kind),
         q_values: %{},
-        searched_count: 0
+        searched?: false,
+        unsearched_reason: :single_action,
+        searched_count: 0,
+        worlds_requested: 0,
+        worlds_sampled: 0,
+        worlds_failed: 0,
+        world_failure_reasons: %{},
+        rollout_errors: 0,
+        rollout_error_reasons: %{}
       }
     else
       cand_indices = select_top_indices(req.actions, prior_probs, max_cands)
@@ -102,21 +110,36 @@ defmodule PremeMl.NativeNN.Search do
       policy_seat = Runtime.seat(rt)
 
       # Pre-sample M worlds once (common random numbers across all candidates!).
-      # Handles `{:ok, gs} | {:error, _}` from World.sample_safe/4 cleanly; never
-      # falls back to true hidden state if determinization is unsupported.
-      sampled_worlds = sample_worlds(world_fn, worlds)
+      # Handles `{:ok, gs} | {:error, reason}` from World.sample_safe/4 cleanly;
+      # counts every world failure and marks the decision unsearched if none succeed.
+      {sampled_worlds, world_failures} = sample_worlds(world_fn, worlds)
+      world_failure_reasons = Enum.frequencies_by(world_failures, &elem(&1, 1))
+
+      world_meta = %{
+        worlds_requested: worlds,
+        worlds_sampled: length(sampled_worlds),
+        worlds_failed: length(world_failures),
+        world_failure_reasons: world_failure_reasons
+      }
 
       if sampled_worlds == [] do
         top_p = Enum.max(prior_probs)
         sel = Enum.find_index(prior_probs, &(&1 == top_p))
 
-        %{
-          probabilities: prior_probs,
-          selected: sel,
-          value: Runtime.predict_value(rt, req.state, kind: req.kind),
-          q_values: %{},
-          searched_count: 0
-        }
+        Map.merge(
+          %{
+            probabilities: prior_probs,
+            selected: sel,
+            value: Runtime.predict_value(rt, req.state, kind: req.kind),
+            q_values: %{},
+            searched?: false,
+            unsearched_reason: {:all_worlds_failed, world_failure_reasons},
+            searched_count: 0,
+            rollout_errors: 0,
+            rollout_error_reasons: %{}
+          },
+          world_meta
+        )
       else
         # Roll out every (world, candidate) pair to terminal or quiescent leaf
         outcomes =
@@ -153,35 +176,47 @@ defmodule PremeMl.NativeNN.Search do
 
         leaf_vals = eval_leaf_jobs(rt, leaf_jobs)
 
-        # Aggregate smoothed Q_V(c) per candidate
-        by_cand =
+        # Aggregate smoothed Q_V(c) per candidate and count rollout errors
+        {by_cand, rollout_err_reasons} =
           outcomes
           |> Enum.with_index()
-          |> Enum.reduce(%{}, fn {{c_idx, _w_i, res}, out_idx}, acc ->
-            val =
-              case res do
-                {:terminal, pts} -> pts
-                {:leaf, _} -> Map.fetch!(leaf_vals, out_idx)
-                {:error, _} -> nil
-              end
+          |> Enum.reduce({%{}, %{}}, fn {{c_idx, _w_i, res}, out_idx}, {acc, err_acc} ->
+            case res do
+              {:terminal, pts} ->
+                {Map.update(acc, c_idx, [pts], &[pts | &1]), err_acc}
 
-            if is_number(val),
-              do: Map.update(acc, c_idx, [val], &[val | &1]),
-              else: acc
+              {:leaf, _} ->
+                val = Map.fetch!(leaf_vals, out_idx)
+                {Map.update(acc, c_idx, [val], &[val | &1]), err_acc}
+
+              {:error, reason} ->
+                {acc, Map.update(err_acc, reason, 1, &(&1 + 1))}
+            end
           end)
+
+        rollout_meta =
+          Map.merge(world_meta, %{
+            rollout_errors: Enum.sum(Map.values(rollout_err_reasons)),
+            rollout_error_reasons: rollout_err_reasons
+          })
 
         cond do
           map_size(by_cand) == 0 ->
             top_p = Enum.max(prior_probs)
             sel = Enum.find_index(prior_probs, &(&1 == top_p))
 
-            %{
-              probabilities: prior_probs,
-              selected: sel,
-              value: Runtime.predict_value(rt, req.state, kind: req.kind),
-              q_values: %{},
-              searched_count: 0
-            }
+            Map.merge(
+              %{
+                probabilities: prior_probs,
+                selected: sel,
+                value: Runtime.predict_value(rt, req.state, kind: req.kind),
+                q_values: %{},
+                searched?: false,
+                unsearched_reason: {:all_rollouts_failed, rollout_err_reasons},
+                searched_count: 0
+              },
+              rollout_meta
+            )
 
           map_size(by_cand) == 1 ->
             # One surviving valid candidate (the other searched candidates cancelled/errored):
@@ -204,16 +239,23 @@ defmodule PremeMl.NativeNN.Search do
             z = Enum.sum(cleaned)
             final_probs = Enum.map(cleaned, &(&1 / max(z, 1.0e-12)))
 
-            %{
-              probabilities: final_probs,
-              selected: only_idx,
-              value: q,
-              q_values: %{only_idx => q},
-              searched_count: 1
-            }
+            Map.merge(
+              %{
+                probabilities: final_probs,
+                selected: only_idx,
+                value: q,
+                q_values: %{only_idx => q},
+                searched?: true,
+                unsearched_reason: nil,
+                searched_count: 1
+              },
+              rollout_meta
+            )
 
           true ->
             combine_posterior(prior_probs, cand_indices, by_cand, prior_w, value_w)
+            |> Map.merge(%{searched?: true, unsearched_reason: nil})
+            |> Map.merge(rollout_meta)
         end
       end
     end
@@ -230,6 +272,14 @@ defmodule PremeMl.NativeNN.Search do
   complete plan map.
   """
   def search_combat_plan(rt, world_fn, view, prompt, state, mode, store, opts \\ []) do
+    search_combat_plan_with_stats(rt, world_fn, view, prompt, state, mode, store, opts).plan
+  end
+
+  @doc """
+  Like `search_combat_plan/8`, returning a map containing `:plan`, `:searched?`,
+  `:unsearched_reason`, world sampling counts, and rollout error counts.
+  """
+  def search_combat_plan_with_stats(rt, world_fn, view, prompt, state, mode, store, opts \\ []) do
     worlds = Keyword.get(opts, :worlds, 4)
     max_plans = Keyword.get(opts, :max_candidates, 5)
     horizon = Keyword.get(opts, :horizon, 8)
@@ -240,15 +290,42 @@ defmodule PremeMl.NativeNN.Search do
 
     case candidates do
       [{only_plan, _log_p}] ->
-        only_plan
+        %{
+          plan: only_plan,
+          searched?: false,
+          unsearched_reason: :single_plan,
+          worlds_requested: 0,
+          worlds_sampled: 0,
+          worlds_failed: 0,
+          world_failure_reasons: %{},
+          rollout_errors: 0,
+          rollout_error_reasons: %{}
+        }
 
       plans ->
         viewer = state.viewer
         policy_seat = Runtime.seat(rt)
-        sampled_worlds = sample_worlds(world_fn, worlds)
+        {sampled_worlds, world_failures} = sample_worlds(world_fn, worlds)
+        world_failure_reasons = Enum.frequencies_by(world_failures, &elem(&1, 1))
+
+        world_meta = %{
+          worlds_requested: worlds,
+          worlds_sampled: length(sampled_worlds),
+          worlds_failed: length(world_failures),
+          world_failure_reasons: world_failure_reasons
+        }
 
         if sampled_worlds == [] do
-          elem(hd(plans), 0)
+          Map.merge(
+            %{
+              plan: elem(hd(plans), 0),
+              searched?: false,
+              unsearched_reason: {:all_worlds_failed, world_failure_reasons},
+              rollout_errors: 0,
+              rollout_error_reasons: %{}
+            },
+            world_meta
+          )
         else
           outcomes =
             for {{plan, _lp}, p_idx} <- Enum.with_index(plans),
@@ -280,29 +357,51 @@ defmodule PremeMl.NativeNN.Search do
 
           leaf_vals = eval_leaf_jobs(rt, leaf_jobs)
 
-          by_plan =
+          {by_plan, rollout_err_reasons} =
             outcomes
             |> Enum.with_index()
-            |> Enum.reduce(%{}, fn {{p_idx, _w_i, res}, out_idx}, acc ->
-              val =
-                case res do
-                  {:terminal, pts} -> pts
-                  {:leaf, _} -> Map.fetch!(leaf_vals, out_idx)
-                  {:error, _} -> nil
-                end
+            |> Enum.reduce({%{}, %{}}, fn {{p_idx, _w_i, res}, out_idx}, {acc, err_acc} ->
+              case res do
+                {:terminal, pts} ->
+                  {Map.update(acc, p_idx, [pts], &[pts | &1]), err_acc}
 
-              if is_number(val),
-                do: Map.update(acc, p_idx, [val], &[val | &1]),
-                else: acc
+                {:leaf, _} ->
+                  val = Map.fetch!(leaf_vals, out_idx)
+                  {Map.update(acc, p_idx, [val], &[val | &1]), err_acc}
+
+                {:error, reason} ->
+                  {acc, Map.update(err_acc, reason, 1, &(&1 + 1))}
+              end
             end)
+
+          rollout_meta =
+            Map.merge(world_meta, %{
+              rollout_errors: Enum.sum(Map.values(rollout_err_reasons)),
+              rollout_error_reasons: rollout_err_reasons
+            })
 
           cond do
             map_size(by_plan) == 0 ->
-              elem(hd(plans), 0)
+              Map.merge(
+                %{
+                  plan: elem(hd(plans), 0),
+                  searched?: false,
+                  unsearched_reason: {:all_rollouts_failed, rollout_err_reasons}
+                },
+                rollout_meta
+              )
 
             map_size(by_plan) == 1 ->
               [{only_idx, _}] = Map.to_list(by_plan)
-              elem(Enum.fetch!(plans, only_idx), 0)
+
+              Map.merge(
+                %{
+                  plan: elem(Enum.fetch!(plans, only_idx), 0),
+                  searched?: true,
+                  unsearched_reason: nil
+                },
+                rollout_meta
+              )
 
             true ->
               q_map =
@@ -322,7 +421,14 @@ defmodule PremeMl.NativeNN.Search do
                   prior_w * log_p + value_w * adv
                 end)
 
-              best_plan
+              Map.merge(
+                %{
+                  plan: best_plan,
+                  searched?: true,
+                  unsearched_reason: nil
+                },
+                rollout_meta
+              )
           end
         end
     end
@@ -334,7 +440,9 @@ defmodule PremeMl.NativeNN.Search do
   Replays `recording` via `Playout.replay_step/4`, runs Value-Bootstrapped Search
   on sampled contested positions (completing sequential combat/target prompts with
   `rt` rather than submitting partial plans), and returns
-  `{updated_rows, extra_value_rows, stats}`.
+  `{:ok, updated_rows, extra_value_rows, stats}` on clean replay or
+  `{:error, reason}` if the replay diverges (rejecting the whole game with zero
+  partial rows).
   """
   def label_recording(rt, store, decks, %{game: game, rows: rows, steps: steps}, opts \\ []) do
     worlds = Keyword.get(opts, :worlds, 4)
@@ -344,113 +452,178 @@ defmodule PremeMl.NativeNN.Search do
     viewer_filter = Keyword.get(opts, :viewer, :all)
     order = Keyword.get_lazy(opts, :turn_order, fn -> Enum.sort(Map.keys(decks)) end)
 
-    spec = %{
-      turn_order: order,
-      decks: decks,
-      seed: game.seed,
-      player_names: Map.new(order, &{&1, String.upcase(Atom.to_string(&1))}),
-      predefined_tokens: CardStore.predefined_tokens(store)
-    }
+    if game.status != :finished do
+      {:error, {:non_finished_game, game.status, game.outcome}}
+    else
+      spec = %{
+        turn_order: order,
+        decks: decks,
+        seed: game.seed,
+        player_names: Map.new(order, &{&1, String.upcase(Atom.to_string(&1))}),
+        predefined_tokens: CardStore.predefined_tokens(store)
+      }
 
-    initial =
       case Engine.new_game(spec) do
-        {:awaiting_input, _, _, state, _} -> state
-        {:ok, state, _} -> state
-      end
+        {:error, reason} ->
+          {:error, {:new_game_error, reason}}
 
-    selected = select_contested(rows, steps, positions, seed, viewer_filter)
-    init_sick = Map.new(order, &{&1, Sickness.new()})
-    init_evs = Map.new(order, &{&1, []})
+        init_res ->
+          initial =
+            case init_res do
+              {:awaiting_input, _, _, state, _} -> state
+              {:ok, state, _} -> state
+            end
 
-    {_final, _sick, _evs, results, extra_val_rows} =
-      game.action_log
-      |> Enum.with_index()
-      |> Enum.reduce_while({initial, init_sick, init_evs, %{}, []}, fn {{pid, action}, i},
-                                                                       {gs, sick_map, ev_map,
-                                                                        res_acc, ev_acc} ->
-        {res_acc, ev_acc} =
-          case selected[i] do
-            nil ->
-              {res_acc, ev_acc}
+          selected = select_contested(rows, steps, positions, seed, viewer_filter)
+          init_sick = Map.new(order, &{&1, Sickness.new()})
+          init_evs = Map.new(order, &{&1, []})
 
-            {row, row_idx} ->
-              req = row.request
-              expected = State.strip_derived_sickness(%{req.state | events: []})
-              views = Projection.for_players(gs, order)
-              actual = State.build(views[pid], [], store) |> State.strip_derived_sickness()
+          replay_res =
+            game.action_log
+            |> Enum.with_index()
+            |> Enum.reduce_while({:ok, initial, init_sick, init_evs, %{}, []}, fn
+              {{pid, action}, i}, {:ok, gs, sick_map, ev_map, res_acc, ev_acc} ->
+                step_check =
+                  case selected[i] do
+                    nil ->
+                      {:ok, res_acc, ev_acc}
 
-              if pid == req.state.viewer and actual == expected do
-                world_fn = fn w -> World.sample_safe(gs, pid, {seed, i, w}) end
-                builder = build_offline_action_builder(rt, action, req, store)
-                search_res = search_decision(rt, world_fn, req, builder, store, opts)
+                    {row, row_idx} ->
+                      req = row.request
+                      expected = State.strip_derived_sickness(%{req.state | events: []})
+                      views = Projection.for_players(gs, order)
 
-                # Also collect opponent-perspective Value sample from the same shared snapshot
-                # (skipping legacy Sickness tracker when engine Facts provide live summoning_sick?)
-                [opp] = order -- [pid]
-                opp_raw_view = views[opp]
-                opp_recent = ev_map[opp] || []
+                      actual =
+                        State.build(views[pid], [], store) |> State.strip_derived_sickness()
 
-                opp_enriched =
-                  if Enum.all?(opp_raw_view.battlefield, &is_boolean(&1[:summoning_sick?])) do
-                    opp_raw_view
-                  else
-                    elem(Sickness.update(sick_map[opp], opp_raw_view, opp_recent), 0)
+                      if pid == req.state.viewer and actual == expected do
+                        world_fn = fn w -> World.sample_safe(gs, pid, {seed, i, w}) end
+                        builder = build_offline_action_builder(rt, action, req, store)
+                        search_res = search_decision(rt, world_fn, req, builder, store, opts)
+
+                        [opp] = order -- [pid]
+                        opp_raw_view = views[opp]
+                        opp_recent = ev_map[opp] || []
+
+                        opp_enriched =
+                          if Enum.all?(
+                               opp_raw_view.battlefield,
+                               &is_boolean(&1[:summoning_sick?])
+                             ) do
+                            opp_raw_view
+                          else
+                            elem(Sickness.update(sick_map[opp], opp_raw_view, opp_recent), 0)
+                          end
+
+                        opp_state = State.build(opp_enriched, opp_recent, store)
+                        opp_vt = outcome_points(game.outcome, opp)
+
+                        extra = %{state: opp_state, value_target: opp_vt, value_weight: 1.0}
+                        {:ok, Map.put(res_acc, row_idx, search_res), [extra | ev_acc]}
+                      else
+                        {:error, {:state_mismatch, i, pid}}
+                      end
                   end
 
-                opp_state = State.build(opp_enriched, opp_recent, store)
-                opp_vt = outcome_points(game.outcome, opp)
+                case step_check do
+                  {:error, reason} ->
+                    {:halt, {:error, reason}}
 
-                extra = %{state: opp_state, value_target: opp_vt, value_weight: 1.0}
-                {Map.put(res_acc, row_idx, search_res), [extra | ev_acc]}
-              else
-                {res_acc, ev_acc}
+                  {:ok, res_acc2, ev_acc2} ->
+                    case Playout.replay_step(gs, pid, action, store) do
+                      {:ok, next, evs} ->
+                        {next_sick, next_evs} =
+                          advance_replay_tracking(gs, next, evs, order, sick_map, ev_map)
+
+                        {:cont, {:ok, next, next_sick, next_evs, res_acc2, ev_acc2}}
+
+                      {:error, reason} ->
+                        {:halt, {:error, {:replay_step_error, i, pid, action, reason}}}
+                    end
+                end
+            end)
+
+          case replay_res do
+            {:error, reason} ->
+              {:error, reason}
+
+            {:ok, final_gs, _sick, _evs, results, extra_val_rows} ->
+              cond do
+                final_gs.status != :finished or final_gs.outcome != game.outcome ->
+                  {:error,
+                   {:final_state_mismatch, {final_gs.status, final_gs.outcome},
+                    {game.status, game.outcome}}}
+
+                map_size(results) != map_size(selected) ->
+                  {:error, {:unvisited_selected_steps, map_size(selected) - map_size(results)}}
+
+                true ->
+                  updated_rows =
+                    Enum.with_index(rows, fn row, idx ->
+                      case results[idx] do
+                        %{
+                          searched_count: sc,
+                          probabilities: probs,
+                          selected: sel,
+                          value: v_search
+                        }
+                        when sc >= 2 ->
+                          base_vt = Map.fetch!(row, :value_target)
+                          blended_vt = (1.0 - value_blend) * base_vt + value_blend * v_search
+
+                          row
+                          |> Map.put(:probabilities, probs)
+                          |> Map.put(:selected, sel)
+                          |> Map.put(:answer, Enum.fetch!(row.request.actions, sel))
+                          |> Map.put(:value_target, blended_vt)
+                          |> Map.put(:searched?, true)
+
+                        %{searched?: false, unsearched_reason: reason} ->
+                          row
+                          |> Map.put(:searched?, false)
+                          |> Map.put(:unsearched_reason, reason)
+
+                        _ ->
+                          row
+                      end
+                    end)
+
+                  res_vals = Map.values(results)
+
+                  world_failure_reasons =
+                    Enum.reduce(res_vals, %{}, fn r, acc ->
+                      Map.merge(acc, Map.get(r, :world_failure_reasons, %{}), fn _, a, b ->
+                        a + b
+                      end)
+                    end)
+
+                  unsearched_reasons =
+                    Enum.reduce(res_vals, %{}, fn r, acc ->
+                      case Map.get(r, :unsearched_reason) do
+                        nil -> acc
+                        reason -> Map.update(acc, reason, 1, &(&1 + 1))
+                      end
+                    end)
+
+                  stats = %{
+                    sampled: map_size(selected),
+                    relabeled: Enum.count(res_vals, &(&1.searched_count >= 2)),
+                    changed_top:
+                      Enum.count(results, fn {idx, r} ->
+                        r.searched_count >= 2 and r.selected != Enum.at(rows, idx).selected
+                      end),
+                    worlds: worlds,
+                    worlds_failed: Enum.sum_by(res_vals, &Map.get(&1, :worlds_failed, 0)),
+                    world_failure_reasons: world_failure_reasons,
+                    unsearched: Enum.count(res_vals, &(not Map.get(&1, :searched?, false))),
+                    unsearched_reasons: unsearched_reasons
+                  }
+
+                  {:ok, updated_rows, Enum.reverse(extra_val_rows), stats}
               end
           end
-
-        case Playout.replay_step(gs, pid, action, store) do
-          {:ok, next, evs} ->
-            {next_sick, next_evs} =
-              advance_replay_tracking(gs, next, evs, order, sick_map, ev_map)
-
-            {:cont, {next, next_sick, next_evs, res_acc, ev_acc}}
-
-          {:error, _} ->
-            # Halt cleanly on replay divergence instead of continuing on stale state
-            {:halt, {gs, sick_map, ev_map, res_acc, ev_acc}}
-        end
-      end)
-
-    updated_rows =
-      Enum.with_index(rows, fn row, idx ->
-        case results[idx] do
-          %{searched_count: sc, probabilities: probs, selected: sel, value: v_search}
-          when sc >= 2 ->
-            base_vt = Map.get(row, :value_target, 0.5)
-            blended_vt = (1.0 - value_blend) * base_vt + value_blend * v_search
-
-            row
-            |> Map.put(:probabilities, probs)
-            |> Map.put(:selected, sel)
-            |> Map.put(:answer, Enum.fetch!(row.request.actions, sel))
-            |> Map.put(:value_target, blended_vt)
-            |> Map.put(:searched?, true)
-
-          _ ->
-            row
-        end
-      end)
-
-    stats = %{
-      sampled: map_size(selected),
-      relabeled: Enum.count(Map.values(results), &(&1.searched_count >= 2)),
-      changed_top:
-        Enum.count(results, fn {idx, r} ->
-          r.searched_count >= 2 and r.selected != Enum.at(rows, idx).selected
-        end),
-      worlds: worlds
-    }
-
-    {updated_rows, Enum.reverse(extra_val_rows), stats}
+      end
+    end
   end
 
   # --- Private Helpers ---
@@ -830,15 +1003,17 @@ defmodule PremeMl.NativeNN.Search do
   end
 
   defp sample_worlds(world_fn, worlds) do
-    for w <- 1..worlds, reduce: [] do
-      acc ->
-        case world_fn.(w) do
-          {:ok, %Preme.GameState{} = gs} -> [gs | acc]
-          %Preme.GameState{} = gs -> [gs | acc]
-          {:error, _reason} -> acc
-        end
-    end
-    |> Enum.reverse()
+    {ok_rev, err_rev} =
+      for w <- 1..worlds, reduce: {[], []} do
+        {ok_acc, err_acc} ->
+          case world_fn.(w) do
+            {:ok, %Preme.GameState{} = gs} -> {[gs | ok_acc], err_acc}
+            %Preme.GameState{} = gs -> {[gs | ok_acc], err_acc}
+            {:error, reason} -> {ok_acc, [{w, reason} | err_acc]}
+          end
+      end
+
+    {Enum.reverse(ok_rev), Enum.reverse(err_rev)}
   end
 
   defp sanitize_block_plan(plan, state, defender_lands) when is_map(plan) do
@@ -1033,7 +1208,6 @@ defmodule PremeMl.NativeNN.Search do
   defp outcome_points({:win, pid}, pid), do: 1.0
   defp outcome_points({:win, _}, _pid), do: 0.0
   defp outcome_points(:draw, _pid), do: 0.5
-  defp outcome_points(_, _pid), do: 0.5
 
   defp clamp(v, lo, hi), do: v |> max(lo) |> min(hi)
 end

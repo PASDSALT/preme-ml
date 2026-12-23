@@ -107,11 +107,20 @@ defmodule PremeMl.Dataset do
             |> Map.update!(ep_key, &(g.entity_policies ++ &1))
             |> Map.update!(:stats, &merge_stats(&1, g.stats))
 
+          {{:ok, {:error, reason, dec_count}}, path}, acc ->
+            acc
+            |> Map.put(:rejected, [{path, reason} | acc.rejected])
+            |> Map.update!(:stats, &record_rejected(&1, reason, dec_count))
+
           {{:ok, {:error, reason}}, path}, acc ->
-            %{acc | rejected: [{path, reason} | acc.rejected]}
+            acc
+            |> Map.put(:rejected, [{path, reason} | acc.rejected])
+            |> Map.update!(:stats, &record_rejected(&1, reason, nil))
 
           {other, path}, acc ->
-            %{acc | rejected: [{path, other} | acc.rejected]}
+            acc
+            |> Map.put(:rejected, [{path, other} | acc.rejected])
+            |> Map.update!(:stats, &record_rejected(&1, other, nil))
         end
       )
 
@@ -128,7 +137,27 @@ defmodule PremeMl.Dataset do
   Formats dataset extraction usage and skip-reason counts as a human-readable line.
   """
   def format_stats(%{games: games, rejected: rejected, stats: stats}) do
-    "[Dataset] games=#{games} rejected=#{length(rejected)} | " <>
+    rej_n = length(rejected)
+
+    rej_detail =
+      if rej_n == 0 do
+        "rejected=0"
+      else
+        reasons = Map.get(stats, :rejected_reasons, %{})
+        known_decs = Map.get(stats, :rejected_decisions_known, 0)
+        known_games = Map.get(stats, :rejected_games_with_decision_count, 0)
+
+        dec_part =
+          cond do
+            known_games == 0 -> ""
+            known_games == rej_n -> ", rejected_decisions=#{known_decs}"
+            true -> ", rejected_decisions>=#{known_decs} (#{known_games}/#{rej_n} games)"
+          end
+
+        "rejected=#{rej_n} (reasons={#{format_reason_counts(reasons)}}#{dec_part})"
+      end
+
+    "[Dataset] games=#{games} #{rej_detail} | " <>
       "decisions=#{stats.decisions_total} " <>
       "(policy=#{stats.used_policy}, noul=#{stats.used_noul}, value=#{stats.used_value}) | " <>
       "skipped={#{format_reason_counts(stats.skipped)}} | " <>
@@ -139,8 +168,11 @@ defmodule PremeMl.Dataset do
 
   defp format_reason_counts(counts) do
     counts
-    |> Enum.sort_by(&elem(&1, 0))
-    |> Enum.map_join(", ", fn {k, v} -> "#{k}: #{v}" end)
+    |> Enum.sort_by(fn {k, _v} -> inspect(k) end)
+    |> Enum.map_join(", ", fn {k, v} ->
+      label = if is_atom(k), do: Atom.to_string(k), else: inspect(k)
+      "#{label}: #{v}"
+    end)
   end
 
   defp empty_stats do
@@ -150,8 +182,24 @@ defmodule PremeMl.Dataset do
       used_noul: 0,
       used_value: 0,
       skipped: %{},
-      value_skipped: %{}
+      value_skipped: %{},
+      rejected_reasons: %{},
+      rejected_decisions_known: 0,
+      rejected_games_with_decision_count: 0
     }
+  end
+
+  defp record_rejected(stats, reason, dec_count) do
+    stats =
+      Map.update!(stats, :rejected_reasons, &Map.update(&1, reason, 1, fn c -> c + 1 end))
+
+    if is_integer(dec_count) do
+      stats
+      |> Map.update!(:rejected_decisions_known, &(&1 + dec_count))
+      |> Map.update!(:rejected_games_with_decision_count, &(&1 + 1))
+    else
+      stats
+    end
   end
 
   defp merge_stats(a, b) do
@@ -161,7 +209,18 @@ defmodule PremeMl.Dataset do
       used_noul: a.used_noul + b.used_noul,
       used_value: a.used_value + b.used_value,
       skipped: Map.merge(a.skipped, b.skipped, fn _k, v1, v2 -> v1 + v2 end),
-      value_skipped: Map.merge(a.value_skipped, b.value_skipped, fn _k, v1, v2 -> v1 + v2 end)
+      value_skipped: Map.merge(a.value_skipped, b.value_skipped, fn _k, v1, v2 -> v1 + v2 end),
+      rejected_reasons:
+        Map.merge(
+          Map.get(a, :rejected_reasons, %{}),
+          Map.get(b, :rejected_reasons, %{}),
+          fn _k, v1, v2 -> v1 + v2 end
+        ),
+      rejected_decisions_known:
+        Map.get(a, :rejected_decisions_known, 0) + Map.get(b, :rejected_decisions_known, 0),
+      rejected_games_with_decision_count:
+        Map.get(a, :rejected_games_with_decision_count, 0) +
+          Map.get(b, :rejected_games_with_decision_count, 0)
     }
   end
 
@@ -212,7 +271,8 @@ defmodule PremeMl.Dataset do
         outcome = get_in(replay, [:result, :outcome])
 
         if outcome not in [:win, "win"] or not is_binary(winner) do
-          {:error, :non_decisive}
+          dec_count = Enum.count(Map.get(replay, :beats, []), &is_map(Map.get(&1, :decision)))
+          {:error, :non_decisive, dec_count}
         else
           split = split_for_deal(replay.matchup_id, replay.seed, val_mod)
 
@@ -254,8 +314,14 @@ defmodule PremeMl.Dataset do
            }}
         end
 
-      {:error, _} = error ->
-        error
+      {:error, reason} ->
+        known_decs =
+          case PremeAgents.Replay.load(path) do
+            {:ok, r} -> Enum.count(Map.get(r, :beats, []), &is_map(Map.get(&1, :decision)))
+            _ -> nil
+          end
+
+        {:error, reason, known_decs}
     end
   end
 

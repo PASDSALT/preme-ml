@@ -123,9 +123,9 @@ defmodule Mix.Tasks.PremeMl.Playtest do
 
       Mix.shell().info(
         "\n=== DeckLab Playtest: #{base_deck.name} (#{pilot.name}) ===\n" <>
-          "  Record: #{res.wins}-#{res.losses}-#{res.draws} (#{res.win_pct}%) | " <>
-          "mull=#{res.mull_rate}% | screw=#{res.screw_rate}% | flood=#{res.flood_rate}% | " <>
-          "avg_turns=#{res.avg_turns} | #{res.elapsed_s}s | fb=#{res.fallbacks} | " <>
+          "  Record: #{res.wins}-#{res.losses}-#{res.draws} (#{fmt_pct(res.win_pct)}) | " <>
+          "mull=#{fmt_pct(res.mull_rate)} | screw=#{fmt_pct(res.screw_rate)} | flood=#{fmt_pct(res.flood_rate)} | " <>
+          "avg_turns=#{res.avg_turns || "n/a"} | #{res.elapsed_s}s | fb=#{res.fallbacks} | " <>
           "sub=#{res.substitutions} | failed=#{res.failed_games}/#{res.scheduled_games}"
       )
 
@@ -135,7 +135,7 @@ defmodule Mix.Tasks.PremeMl.Playtest do
 
       for {oid, m} <- Enum.sort_by(res.by_opp, &elem(&1, 0)) do
         Mix.shell().info(
-          "    vs #{String.pad_trailing(oid, 30)} | #{m.wins}-#{m.losses}-#{m.draws} (#{m.win_pct}%)"
+          "    vs #{String.pad_trailing(oid, 30)} | #{m.wins}-#{m.losses}-#{m.draws} (#{fmt_pct(m.win_pct)})"
         )
       end
 
@@ -177,6 +177,9 @@ defmodule Mix.Tasks.PremeMl.Playtest do
       end
     end
   end
+
+  defp fmt_pct(nil), do: "n/a"
+  defp fmt_pct(v), do: "#{v}%"
 
   defp parse_swap_spec!(str) do
     case String.split(str, "->", parts: 2) do

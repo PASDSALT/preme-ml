@@ -271,6 +271,69 @@ defmodule PremeMl.DatasetCountsTest do
   end
 
   @tag :tmp_dir
+  test "Dataset printed summary includes rejection reasons and known decision counts in rejected games",
+       %{tmp_dir: dir} do
+    # 1. Valid replay (accepted)
+    save_verified_replay(dir, "ok_g", [make_beat(1, good_choice_dec())])
+
+    # 2. Certified non-decisive replay with 3 decisions (rejected with known decision count)
+    draw_path = Path.join([dir, "replays", "draw_g.json.gz"])
+
+    draw_replay = %{
+      schema_version: Replay.schema_version(),
+      id: "draw_g",
+      matchup_id: "counts-matchup",
+      category: :preset,
+      title: "Draw Test",
+      recorded_at: "2026-12-22T00:00:00Z",
+      mode: :demo,
+      seed: 124,
+      seats: %{},
+      result: %{outcome: "draw", winner_player_id: nil},
+      initial_projection: base_proj(),
+      beats: [
+        make_beat(1, good_choice_dec()),
+        make_beat(2, good_choice_dec()),
+        make_beat(3, good_choice_dec())
+      ]
+    }
+
+    {:ok, _} = Replay.save!(draw_replay, draw_path)
+    sha = :crypto.hash(:sha256, File.read!(draw_path)) |> Base.encode16(case: :lower)
+
+    File.write!(
+      draw_path <> ".verification.json",
+      Jason.encode!(%{version: 2, status: "verified", sha256: sha, store_digest: "fixture"})
+    )
+
+    # 3. Unreadable corrupt gzip replay (rejected with unknown decision count)
+    bad_path = Path.join([dir, "replays", "corrupt_g.json.gz"])
+    File.write!(bad_path, "not gzip")
+    bad_sha = :crypto.hash(:sha256, File.read!(bad_path)) |> Base.encode16(case: :lower)
+
+    File.write!(
+      bad_path <> ".verification.json",
+      Jason.encode!(%{version: 2, status: "verified", sha256: bad_sha, store_digest: "fixture"})
+    )
+
+    output =
+      capture_io(fn ->
+        ds = Dataset.extract([dir], policy_backends: [:gemini], max_concurrency: 1)
+        send(self(), {:ds_rej, ds})
+      end)
+
+    assert_receive {:ds_rej, ds}
+    assert ds.games == 1
+    assert length(ds.rejected) == 2
+    assert ds.stats.rejected_reasons[:non_decisive] == 1
+    assert ds.stats.rejected_decisions_known == 3
+    assert ds.stats.rejected_games_with_decision_count == 1
+    assert output =~ "rejected=2 (reasons="
+    assert output =~ "non_decisive: 1"
+    assert output =~ "rejected_decisions>=3 (1/2 games)"
+  end
+
+  @tag :tmp_dir
   test "M7: ExpertIteration.collect_value_games produces zero rows for a drawn game", %{
     tmp_dir: dir
   } do

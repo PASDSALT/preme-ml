@@ -215,6 +215,7 @@ defmodule PremeMl.Triage do
     end
 
     File.mkdir_p!(Path.dirname(log_path))
+    RunLedger.read_jsonl_tolerant_tail(log_path, repair?: true)
 
     record = %{
       "recorded_at" => DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601(),
@@ -236,22 +237,7 @@ defmodule PremeMl.Triage do
 
   @doc "Reads all discovery entries from `log_path`."
   def read_discoveries(log_path) when is_binary(log_path) do
-    if File.exists?(log_path) do
-      log_path
-      |> File.read!()
-      |> String.split("\n", trim: true)
-      |> Enum.map(fn line ->
-        case Jason.decode!(line) do
-          map when is_map(map) ->
-            map
-
-          other ->
-            raise ArgumentError, "expected JSON object in #{log_path}, got: #{inspect(other)}"
-        end
-      end)
-    else
-      []
-    end
+    RunLedger.read_jsonl_tolerant_tail(log_path)
   end
 
   @doc """

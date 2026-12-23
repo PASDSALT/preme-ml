@@ -64,7 +64,8 @@ defmodule PremeMl.RunLedger do
       persist_schedule!(ledger_dir, run_id, jobs, run_meta)
     end
 
-    prior_attempts = if ledger_dir, do: read_attempts(ledger_dir), else: []
+    prior_attempts =
+      if ledger_dir, do: read_attempts(ledger_dir, repair?: true), else: []
 
     {attempt_counts, prior_ok_by_gid} =
       index_prior_attempts(prior_attempts, deserialize_result)
@@ -162,23 +163,101 @@ defmodule PremeMl.RunLedger do
 
   @doc """
   Reads all durable attempt records from `<ledger_dir>/attempts.jsonl`.
+
+  Options:
+    * `:repair?` — when `true`, removes a truncated unfinished trailing line (or
+      ensures a trailing newline) atomically on disk before appending new records
+      (default `false`).
+
+  Tolerates only an unfinished trailing line (no terminating newline, as from a
+  crash mid-write), warning and dropping it. Any corrupt line earlier in the file
+  or any corrupt complete line still raises.
   """
-  def read_attempts(ledger_dir) when is_binary(ledger_dir) do
+  def read_attempts(ledger_dir, opts \\ []) when is_binary(ledger_dir) do
     path = Path.join(ledger_dir, "attempts.jsonl")
+    read_jsonl_tolerant_tail(path, opts)
+  end
+
+  @doc """
+  Reads a JSONL file of JSON objects, tolerating only an unfinished trailing line
+  (a final line without a terminating `\\n` left by a crash mid-write).
+
+  Warns and drops an unreadable unfinished trailing line (rewriting the file
+  cleanly when `repair?: true` so subsequent appends are not glued onto it).
+  Raises on any corrupt line earlier in the file or any corrupt terminated line.
+  """
+  def read_jsonl_tolerant_tail(path, opts \\ []) when is_binary(path) do
+    repair? = Keyword.get(opts, :repair?, false)
 
     if File.exists?(path) do
-      path
-      |> File.read!()
-      |> String.split("\n", trim: true)
-      |> Enum.map(fn line ->
-        case Jason.decode!(line) do
-          map when is_map(map) -> map
-          other -> raise ArgumentError, "expected JSON object in #{path}, got: #{inspect(other)}"
+      raw = File.read!(path)
+
+      if raw == "" do
+        []
+      else
+        {complete_lines, tail} = split_complete_and_tail(raw)
+        complete_records = Enum.map(complete_lines, &decode_jsonl_object!(&1, path))
+
+        case tail do
+          nil ->
+            complete_records
+
+          unterminated ->
+            case decode_jsonl_object_safe(unterminated) do
+              {:ok, map} ->
+                if repair?, do: rewrite_jsonl_lines!(path, complete_lines ++ [unterminated])
+                complete_records ++ [map]
+
+              {:error, detail} ->
+                IO.puts("[WARN] Dropping truncated trailing line in #{path} (#{detail})")
+
+                if repair?, do: rewrite_jsonl_lines!(path, complete_lines)
+                complete_records
+            end
         end
-      end)
+      end
     else
       []
     end
+  end
+
+  defp split_complete_and_tail(raw) do
+    if String.ends_with?(raw, "\n") do
+      lines = raw |> String.split("\n", trim: true)
+      {lines, nil}
+    else
+      parts = String.split(raw, "\n", trim: false)
+      {prefix, [tail]} = Enum.split(parts, -1)
+      complete = Enum.reject(prefix, &(&1 == ""))
+      {complete, if(tail == "", do: nil, else: tail)}
+    end
+  end
+
+  defp decode_jsonl_object!(line, path) do
+    case Jason.decode!(line) do
+      map when is_map(map) -> map
+      other -> raise ArgumentError, "expected JSON object in #{path}, got: #{inspect(other)}"
+    end
+  end
+
+  defp decode_jsonl_object_safe(line) do
+    case Jason.decode(line) do
+      {:ok, map} when is_map(map) -> {:ok, map}
+      {:ok, other} -> {:error, "expected JSON object, got: #{inspect(other)}"}
+      {:error, err} -> {:error, Exception.message(err)}
+    end
+  end
+
+  defp rewrite_jsonl_lines!(path, lines) do
+    content =
+      case lines do
+        [] -> ""
+        xs -> Enum.join(xs, "\n") <> "\n"
+      end
+
+    tmp = path <> ".tmp.#{System.unique_integer([:positive])}"
+    File.write!(tmp, content)
+    File.rename!(tmp, path)
   end
 
   @doc """

@@ -197,11 +197,25 @@ defmodule PremeMl.TeacherBridgeTest do
        %{tmp_dir: dir} do
     {clean_path, replay, suite, digest} = record_clean_game(dir)
 
-    # Sanity: clean certified replay extracts rows and reports :complete
+    # Sanity: clean certified replay extracts rows, reports :complete, and counts every decision/step
     clean_out = TeacherBridge.extract_replays([clean_path], suite, max_concurrency: 1)
     assert clean_out.status_counts == %{complete: 1}
+    assert clean_out.games_total == 1
     assert clean_out.games_complete == 1
     assert clean_out.train_rows ++ clean_out.val_rows != []
+    assert clean_out.skipped == clean_out.stats.skipped
+    assert clean_out.stats.decisions_total > 0
+
+    assert clean_out.stats.rows_emitted ==
+             length(clean_out.train_rows) + length(clean_out.val_rows)
+
+    assert clean_out.stats.used_decisions + Enum.sum(Map.values(clean_out.stats.skipped)) ==
+             clean_out.stats.decisions_total
+
+    assert clean_out.stats.used_steps + Enum.sum(Map.values(clean_out.stats.skipped_steps)) ==
+             clean_out.stats.steps_total
+
+    assert clean_out.skipped[{:unsupported_kind, :play_draw}] == 1
 
     # Mutate :play_draw (where heuristic fallback also chooses "Play first") so the old
     # throw-based TeacherBridge would silently fall back and still finish as :complete!
@@ -620,5 +634,65 @@ defmodule PremeMl.TeacherBridgeTest do
     assert [{status_key, 1}] = Map.to_list(exc_out.status_counts)
     assert {:exception, KeyError, exc_msg} = status_key
     assert is_binary(exc_msg) and exc_msg =~ "pool"
+  end
+
+  @tag :tmp_dir
+  test "TeacherBridge counts every skipped decision with explicit reason and includes timed-out games in games_total",
+       %{tmp_dir: dir} do
+    {clean_path, replay, suite, digest} = record_clean_game(dir)
+
+    # Mark one priority decision as rolled_back, another as substituted, and strip prob from one mulligan
+    m_replay =
+      replay
+      |> update_decision_at(&(&1.kind == :priority), &Map.put(&1, :rolled_back_by, 999))
+      |> update_decision_at(
+        &(&1.kind == :priority and is_nil(Map.get(&1, :rolled_back_by))),
+        &Map.put(&1, :substituted?, true)
+      )
+      |> update_decision_at(
+        &(&1.kind == :mulligan),
+        &%{&1 | options: Enum.map(&1.options, fn o -> Map.put(o, :prob, nil) end)}
+      )
+
+    mod_path = write_verified_replay(dir, "skip_reasons", m_replay, digest)
+    out = TeacherBridge.extract_replays([mod_path], suite, max_concurrency: 1)
+
+    assert out.status_counts == %{complete: 1}
+    assert out.games_total == 1
+    assert out.games_complete == 1
+    assert out.skipped[{:unsupported_kind, :play_draw}] == 1
+    assert out.skipped[:rolled_back] == 1
+    assert out.skipped[:substituted] == 1
+    assert out.skipped[:missing_yes_probability] == 1
+
+    assert out.stats.used_decisions + Enum.sum(Map.values(out.stats.skipped)) ==
+             out.stats.decisions_total
+
+    assert out.stats.used_steps + Enum.sum(Map.values(out.stats.skipped_steps)) ==
+             out.stats.steps_total
+
+    # Teacher filter counts all decisions under :filtered_teacher
+    filtered =
+      TeacherBridge.extract_replays([clean_path], suite,
+        teachers: [:gemini],
+        max_concurrency: 1
+      )
+
+    assert filtered.status_counts == %{complete: 1}
+    assert filtered.train_rows == [] and filtered.val_rows == []
+    assert filtered.stats.used_decisions == 0
+    assert filtered.skipped[:filtered_teacher] == filtered.stats.decisions_total
+
+    # Timed-out task MUST be counted in games_total and status_counts
+    timed_out =
+      TeacherBridge.extract_replays([clean_path], suite,
+        max_concurrency: 1,
+        timeout_ms: 1
+      )
+
+    assert timed_out.games_total == 1
+    assert timed_out.games_complete == 0
+    assert timed_out.status_counts == %{{:task_exit, :timeout} => 1}
+    assert timed_out.games_total == Enum.sum(Map.values(timed_out.status_counts))
   end
 end

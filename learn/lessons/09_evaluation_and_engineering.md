@@ -160,7 +160,7 @@ The locally tuned deck didn't overfit to `Axon-v3`'s quirks — it **doubled win
 
 Most ML tutorials run on tiny datasets that fit trivially in RAM. In `preme-ml`, scaling `EntityBot` to **4,167 games (`230,000+` Value states, `166,000+` Policy decisions)** on a single RTX 3070 (`8 GB` VRAM) and desktop RAM initially exploded past **`20 GiB` RAM** and crashed with CUDA OOM!
 
-Look at how `EntityBot.train_from_chunks/4`, `BumblebeeBot.train/3`, and `PureRl` solved it — cutting peak RAM **7×** (`>20 GiB -> ~3 GiB`) and keeping GPU VRAM **`<1.2 GiB`**:
+Look at how `EntityBot.train_from_chunks/4`, `BumblebeeBot.train/3`, and `EntityLinkBot` (and the retired `PureRl` prototype) solved it — cutting peak RAM **7×** (`>20 GiB -> ~3 GiB`) and keeping GPU VRAM **`<1.2 GiB`**:
 
 ```mermaid
 flowchart LR
@@ -175,7 +175,7 @@ flowchart LR
    Never put a 1.5 GB dataset tensor on `EXLA.Backend` (it eats VRAM, and `Nx.take(x_tr, perm)` allocates a *second* 1.5 GB shuffled copy every epoch -> instant CUDA OOM!).
    Instead, keep `x_tr` in host RAM as an `Nx.BinaryBackend` tensor, and gather each 256-row mini-batch with **zero-copy sub-binary slicing**:
    ```elixir
-   # From BumblebeeBot / EntityLinkBot / PureRl
+   # From BumblebeeBot / EntityLinkBot
    out_bin =
      for i <- idx_list, into: <<>> do
        :binary.part(bin, i * row_bytes, row_bytes)
@@ -198,7 +198,7 @@ Bookmark this table — every single row happened in real life during `preme-ml`
 | Symptom | Actual Root Cause in `preme-ml` | How to Catch & Fix |
 |---|---|---|
 | Val Top-1 `78%`, live win rate **`8%`** | **Temporal leakage** (`beat[i].projection` post-action state) | Thread `prev_proj`; verify live features match offline byte-for-byte |
-| Model aces training decks, bombs unseen decks | **Card-name / deck memorization** or beat-level val split | Strip card names; split strictly by `phash2(game_id)`; test on 0%-overlap OOD decks |
+| Model aces training decks, bombs unseen decks | **Card-name / deck memorization** or leaky beat/game-ID val split | Strip card names; split strictly by deal `phash2({matchup_id, seed})`; test on 0%-overlap OOD decks |
 | Naive MCTS drops **`-11.4 pp`** vs. simpler search | **Missing quiescence** (evaluating mid-stack or mid-combat) | Resolve stack/combat cleanly (`quiesce_to_settled`) before calling `V(s)` |
 | Pure RL search collapses to **`2.3%`** ("pass forever") | Searching empty-stack main phase with shallow `V(s')` | Restrict lookahead to tactical decisions (combat, stack, targets) |
 | Scaling data `2×` improves Value LL (`0.4049`) but **hurts** live play | **Stale teacher dilution** (`v8–v15` policy & `24.6%` over-mulligan) | Pretrain Value broadly; fine-tune Policy & `reset_noul?` on peak-ELO data |
@@ -232,7 +232,7 @@ Because players can **mulligan** during `:pregame`! If you capture hands during 
 
 </details>
 
-**Q3.** Why does `PureRl` / `BumblebeeBot` call `:erlang.garbage_collect()` every 20 batches even though Elixir has automatic garbage collection?
+**Q3.** Why does `BumblebeeBot` / `EntityLinkBot` call `:erlang.garbage_collect()` every 20 batches even though Elixir has automatic garbage collection?
 
 <details>
 <summary>Answer & Explanation</summary>
@@ -275,11 +275,11 @@ Congratulations! If you've worked through Lessons 00–09 and solved the exercis
 - Classical linear models & closed-form Ridge normal equations (`Scholar`)
 - Residual deep networks, autodiff, AdamW, masking & Set-Context (`Axon`, `Polaris`)
 - Transfer learning with frozen Transformers & ETS memoization (`Bumblebee`)
-- Imperfect-information determinized search, quiescence & combat minimax (`IsmctsBot`)
+- Imperfect-information determinized search, quiescence & combat minimax (historical `IsmctsBot`, retired in D2; succeeded by `NativeNn.Search`)
 - Multi-Head Self-Attention & Cross-Attention Transformers (`EntityBot`)
-- Multi-ply Minimax PUCT MCTS, virtual loss, Product-of-Experts ensembles, DAgger & Super-Teacher distillation (`MctsBot`, `SelfPlay`)
+- Multi-ply Minimax PUCT MCTS, virtual loss, Product-of-Experts ensembles, DAgger & Super-Teacher distillation (historical `MctsBot` / `SelfPlay`, retired in D2; succeeded by `NativeNn.Search` / `NativeNn.ExpertIteration`)
 - Structural graph attention biases & entity linking for zero-shot OOD generalization (`EntityLinkBot`)
-- Tabula rasa Reinforcement Learning with Gumbel exploration, Counterfactual AWR & self-play leagues (`PureRl`)
+- Tabula rasa Reinforcement Learning with Gumbel exploration, Counterfactual AWR & self-play leagues (historical `PureRl`, retired in D2; succeeded by `NativeNn.ExpertIteration`)
 - Duplicate-bridge evaluation, McNemar tests, 17Lands attribution & production BEAM/GPU memory streaming (`Bench`, `DeckLab`)
 
 Next, explore the live codebase in `lib/preme_ml/` and `test/`, run `mix preme_ml.learn --solutions` to compare your implementations against the reference solutions, or try training your own mini-bot on `PremeAgents.Demo.setup()`!

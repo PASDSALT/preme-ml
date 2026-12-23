@@ -660,4 +660,69 @@ defmodule PremeMl.NativeV2Test do
 
     assert match?({:leaf, %Preme.GameState{}}, res) or match?({:terminal, _}, res)
   end
+
+  test "Playout.step_horizon returns {:error, {:crashed, _}} instead of {:leaf, _} on engine crash" do
+    land = %CardDefinition{
+      oracle_id: "pl-l",
+      name: "Island",
+      layout: "normal",
+      supported?: true,
+      types: [:land],
+      supertypes: [:basic],
+      subtypes: ["Island"]
+    }
+
+    bad_static = %CardDefinition{
+      oracle_id: "pl-s",
+      name: "Broken Relic",
+      layout: "normal",
+      supported?: true,
+      types: [:creature],
+      power: 2,
+      toughness: 2,
+      mana_value: 1,
+      mana_cost: %{generic: 1},
+      abilities: [%{id: {:line, 1}, line: 1, kind: :static, text: "x", effect: :bad}]
+    }
+
+    store = CardStore.new([land, bad_static])
+    deck = List.duplicate(land, 24) ++ List.duplicate(bad_static, 36)
+    decks = %{a: deck, b: deck}
+
+    {:awaiting_input, pid, prompt, g, _} =
+      Preme.Engine.new_game(%{turn_order: [:a, :b], decks: decks, seed: 6})
+
+    {:ok, g} = Playout.step(g, pid, {:respond, prompt.id, :a}, store)
+
+    # Advance to player :a's precombat main phase, play a land, then cast Broken Relic via step_horizon
+    g_main =
+      Enum.reduce_while(1..40, g, fn _, st ->
+        cond do
+          st.pending_prompt == nil and st.phase == :precombat_main and st.priority_player_id == :a ->
+            {:halt, st}
+
+          st.pending_prompt != nil ->
+            p = st.pending_prompt
+            ans = if p.kind == :opening_hand, do: [], else: :keep
+            {:ok, next} = Playout.step(st, p.player_id, {:respond, p.id, ans}, store)
+            {:cont, next}
+
+          true ->
+            {:ok, next} = Playout.step(st, st.priority_player_id, :pass_priority, store)
+            {:cont, next}
+        end
+      end)
+
+    land_oid = Enum.find(g_main.zones[{:hand, :a}], &(g_main.objects[&1].definition_id == "pl-l"))
+    bad_oid = Enum.find(g_main.zones[{:hand, :a}], &(g_main.objects[&1].definition_id == "pl-s"))
+    assert is_integer(land_oid) and is_integer(bad_oid)
+    {:ok, g_mana} = Playout.step(g_main, :a, {:play_land, land_oid}, store)
+
+    res =
+      Playout.step_horizon(g_mana, :a, {:cast_spell, bad_oid, %{using: :normal}}, store,
+        horizon: 10
+      )
+
+    assert {:error, {:crashed, _reason}} = res
+  end
 end

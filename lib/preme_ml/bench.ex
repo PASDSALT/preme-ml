@@ -323,7 +323,18 @@ defmodule PremeMl.Bench do
             end
 
           if cached_replay do
-            {cached_replay.result, cached_replay.result}
+            cert_err =
+              case PremeMl.RecordingGate.load(path) do
+                {:ok, _} -> nil
+                {:error, reason} -> reason
+              end
+
+            {cached_replay.result,
+             %{
+               substitutions: Map.get(cached_replay.result, :substitutions, 0),
+               findings_count: Map.get(cached_replay.result, :findings_count, 0),
+               certification_error: cert_err
+             }}
           else
             {:ok, replay, diag} =
               PremeAgents.record_with_diagnostics(job.deck1, job.deck2, play_opts)
@@ -332,12 +343,18 @@ defmodule PremeMl.Bench do
               save_diag_reproducer(ledger_dir || Path.join(record_dir, "ledger"), job, diag)
 
             {:ok, _bytes} = Replay.save!(replay, path)
-            PremeMl.RecordingGate.certify(path, bundle, setup[:card_store], replay)
+
+            cert_err =
+              case PremeMl.RecordingGate.certify(path, bundle, setup[:card_store], replay) do
+                :ok -> nil
+                {:error, reason} -> reason
+              end
 
             {replay.result,
              %{
                substitutions: diag.substitutions,
-               findings_count: length(diag.findings)
+               findings_count: length(diag.findings),
+               certification_error: cert_err
              }}
           end
 
@@ -424,7 +441,8 @@ defmodule PremeMl.Bench do
       s1_fallbacks: Map.get(s1_stats, :fallbacks, 0),
       s2_fallbacks: Map.get(s2_stats, :fallbacks, 0),
       substitutions: Map.get(diag_summary, :substitutions, 0),
-      findings_count: Map.get(diag_summary, :findings_count, 0)
+      findings_count: Map.get(diag_summary, :findings_count, 0),
+      certification_error: Map.get(diag_summary, :certification_error)
     }
   end
 
@@ -437,6 +455,14 @@ defmodule PremeMl.Bench do
     findings = Enum.reduce(results, 0, &(&1.findings_count + &2))
     toks = Enum.reduce(results, 0, &(&1.s1_tokens + &1.s2_tokens + &2))
     failed_n = length(failures)
+
+    rejected_recordings =
+      for r <- results,
+          err = Map.get(r, :certification_error),
+          not is_nil(err),
+          do: %{id: r.id, reason: err}
+
+    rejected_n = length(rejected_recordings)
 
     pairs = Enum.group_by(results, &{&1.matchup_id, &1.pair_idx})
 
@@ -473,23 +499,31 @@ defmodule PremeMl.Bench do
         {m_id, mw_a, mw_b, mdr, msa, msb}
       end)
 
-    pct = if wa + wb > 0, do: Float.round(100.0 * wa / (wa + wb), 1), else: 0.0
+    pct = if wa + wb > 0, do: Float.round(100.0 * wa / (wa + wb), 1), else: nil
 
     IO.puts(
       "\n=== #{name_a} vs #{name_b} (#{length(results)}/#{total_jobs}g in #{Float.round(elapsed_ms / 1000.0, 1)}s) ==="
     )
 
     Enum.each(by_matchup, fn {m_id, mw_a, mw_b, mdr, msa, msb} ->
-      mpct = if mw_a + mw_b > 0, do: Float.round(100.0 * mw_a / (mw_a + mw_b), 1), else: 0.0
+      mpct = if mw_a + mw_b > 0, do: Float.round(100.0 * mw_a / (mw_a + mw_b), 1), else: nil
 
       IO.puts(
-        "  #{String.pad_trailing(m_id, 34)} | #{mw_a}-#{mw_b}-#{mdr} (#{mpct}%) | swp #{msa}-#{msb}"
+        "  #{String.pad_trailing(m_id, 34)} | #{mw_a}-#{mw_b}-#{mdr} (#{format_pct(mpct)}) | swp #{msa}-#{msb}"
       )
     end)
 
+    rej_part = if rejected_n > 0, do: " | rejected=#{rejected_n}", else: ""
+
     IO.puts(
-      "  TOTAL: #{wa}-#{wb}-#{dr} (#{pct}%) | sweeps #{swp_a}-#{swp_b} | fb=#{fbs} | sub=#{subs} | findings=#{findings} | failed=#{failed_n}/#{total_jobs} | tokens=#{toks}"
+      "  TOTAL: #{wa}-#{wb}-#{dr} (#{format_pct(pct)}) | sweeps #{swp_a}-#{swp_b} | fb=#{fbs} | sub=#{subs} | findings=#{findings}#{rej_part} | failed=#{failed_n}/#{total_jobs} | tokens=#{toks}"
     )
+
+    if rejected_recordings != [] do
+      Enum.each(rejected_recordings, fn rr ->
+        IO.puts("  REJECTED_RECORDING #{rr.id}: #{inspect(rr.reason)}")
+      end)
+    end
 
     if failures != [] do
       Enum.each(failures, fn f ->
@@ -504,6 +538,8 @@ defmodule PremeMl.Bench do
       games: length(results),
       failed: failed_n,
       failures: failures,
+      rejected_count: rejected_n,
+      rejected_recordings: rejected_recordings,
       wins_a: wa,
       wins_b: wb,
       draws: dr,
@@ -519,4 +555,7 @@ defmodule PremeMl.Bench do
       results: results
     }
   end
+
+  defp format_pct(nil), do: "n/a"
+  defp format_pct(v), do: "#{v}%"
 end

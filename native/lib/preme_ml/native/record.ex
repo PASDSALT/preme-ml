@@ -448,5 +448,4 @@ defmodule PremeMl.Native.Record do
   defp outcome_value({:win, pid}, pid), do: 1.0
   defp outcome_value({:win, _}, _pid), do: 0.0
   defp outcome_value(:draw, _pid), do: 0.5
-  defp outcome_value(_, _pid), do: 0.5
 end

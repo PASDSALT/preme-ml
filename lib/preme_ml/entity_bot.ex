@@ -1018,20 +1018,6 @@ defmodule PremeMl.EntityBot do
     end
   end
 
-  @doc """
-  Weighted ensemble value prediction over a batch of `{proj, viewer_id}` pairs.
-  """
-  def ensemble_value_projs_batch(weighted_rts, proj_viewer_pairs)
-      when is_list(weighted_rts) and is_list(proj_viewer_pairs) do
-    norm_rts = normalize_weights(weighted_rts)
-    n = length(proj_viewer_pairs)
-
-    Enum.reduce(norm_rts, List.duplicate(0.0, n), fn {rt, w}, acc ->
-      preds = predict_value_projs_batch(rt, proj_viewer_pairs)
-      Enum.zip_with(acc, preds, fn a, p -> a + w * p end)
-    end)
-  end
-
   def ensemble_score_choice(weighted_rts, proj, viewer_id, kind, opt_texts) do
     norm_rts = normalize_weights(weighted_rts)
     k = length(opt_texts)

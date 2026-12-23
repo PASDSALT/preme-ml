@@ -23,7 +23,7 @@ defmodule PremeMl.DeckLab do
        or multi-card swap candidates on fast local pilots (100–350 games/min),
        greedily composes non-conflicting positive upgrades, and validates the
        resulting tuned list on brand-new unseen holdout seeds (optionally with
-       a stronger verification pilot like `Ultimate-ST-v3` or `Entity-ISMCTS`).
+       a stronger verification pilot like `EntityBot` or `ScholarBot`).
   """
 
   alias Preme.Deck, as: EngineDeck
@@ -213,17 +213,30 @@ defmodule PremeMl.DeckLab do
         v_res = playtest_deck(v_deck, gauntlet, setup, opts)
         paired = compute_paired_stats(base_by_key, v_res.games)
 
+        paired_entries =
+          for vg <- v_res.games,
+              bg = Map.get(base_by_key, vg.key),
+              bg != nil,
+              do: {bg, vg}
+
+        delta_pp = paired_delta_pp(paired_entries)
+
         by_opp =
           gauntlet
           |> Enum.map(fn {opp_id, _} ->
-            b_m = Map.get(base_res.by_opp, opp_id, %{win_pct: 0.0, wins: 0, losses: 0, draws: 0})
-            v_m = Map.get(v_res.by_opp, opp_id, %{win_pct: 0.0, wins: 0, losses: 0, draws: 0})
+            b_m =
+              Map.get(base_res.by_opp, opp_id, %{win_pct: nil, wins: 0, losses: 0, draws: 0})
+
+            v_m =
+              Map.get(v_res.by_opp, opp_id, %{win_pct: nil, wins: 0, losses: 0, draws: 0})
+
+            opp_paired = Enum.filter(paired_entries, fn {_bg, vg} -> vg.opp_id == opp_id end)
 
             {opp_id,
              %{
                base: b_m,
                variant: v_m,
-               delta_pp: Float.round(v_m.win_pct - b_m.win_pct, 1)
+               delta_pp: paired_delta_pp(opp_paired)
              }}
           end)
           |> Map.new()
@@ -232,12 +245,14 @@ defmodule PremeMl.DeckLab do
           label: label,
           deck: v_deck,
           result: v_res,
-          delta_pp: Float.round(v_res.win_pct - base_res.win_pct, 2),
+          delta_pp: delta_pp,
           paired: paired,
           by_opp: by_opp
         }
       end)
-      |> Enum.sort_by(&(-&1.delta_pp))
+      |> Enum.sort_by(fn v ->
+        {if(is_nil(v.delta_pp), do: 1, else: 0), -(v.delta_pp || 0.0), v.label}
+      end)
 
     %{
       base_deck: base_deck,
@@ -311,24 +326,33 @@ defmodule PremeMl.DeckLab do
 
     spec_by_label = Map.new(valid_variants, fn {l, _d, s} -> {l, s} end)
 
-    # Greedily compose top non-conflicting positive swaps
+    # Greedily compose top non-conflicting positive swaps (never apply without completed pairs)
     {tuned_deck, applied_specs, skipped_swaps_rev} =
-      screen.variants
-      |> Enum.filter(&(&1.delta_pp >= min_delta))
-      |> Enum.reduce({base_deck, [], []}, fn v, {cur_deck, applied, skipped} ->
-        if length(applied) >= max_swaps do
-          {cur_deck, applied, skipped}
-        else
-          spec = Map.fetch!(spec_by_label, v.label)
+      Enum.reduce(screen.variants, {base_deck, [], []}, fn v, {cur_deck, applied, skipped} ->
+        cond do
+          v.paired.paired_games == 0 ->
+            {cur_deck, applied, [{v.label, :no_completed_pairs} | skipped]}
 
-          case apply_swaps(cur_deck, pool, Map.put(spec, :name, "#{base_deck.name} (Tuned)")) do
-            {:ok, next_deck} ->
-              {next_deck, applied ++ [%{label: v.label, delta_pp: v.delta_pp, spec: spec}],
-               skipped}
+          is_nil(v.delta_pp) ->
+            {cur_deck, applied, [{v.label, :no_decisive_pairs} | skipped]}
 
-            {:error, reason} ->
-              {cur_deck, applied, [{v.label, reason} | skipped]}
-          end
+          v.delta_pp < min_delta ->
+            {cur_deck, applied, [{v.label, {:below_min_delta, v.delta_pp, min_delta}} | skipped]}
+
+          length(applied) >= max_swaps ->
+            {cur_deck, applied, [{v.label, :max_swaps_reached} | skipped]}
+
+          true ->
+            spec = Map.fetch!(spec_by_label, v.label)
+
+            case apply_swaps(cur_deck, pool, Map.put(spec, :name, "#{base_deck.name} (Tuned)")) do
+              {:ok, next_deck} ->
+                {next_deck, applied ++ [%{label: v.label, delta_pp: v.delta_pp, spec: spec}],
+                 skipped}
+
+              {:error, reason} ->
+                {cur_deck, applied, [{v.label, reason} | skipped]}
+            end
         end
       end)
 
@@ -404,7 +428,11 @@ defmodule PremeMl.DeckLab do
       gih_wr = pct(gih_w, gih_n)
       gnd_wr = pct(gnd_w, gnd_n)
       oh_wr = pct(oh_w, oh_n)
-      iwd = if gih_n > 0 and gnd_n > 0, do: Float.round(gih_wr - gnd_wr, 1), else: 0.0
+
+      iwd =
+        if is_number(gih_wr) and is_number(gnd_wr),
+          do: Float.round(gih_wr - gnd_wr, 1),
+          else: nil
 
       %{
         card: card_name,
@@ -420,7 +448,15 @@ defmodule PremeMl.DeckLab do
         avg_first_turn: if(turn_n > 0, do: Float.round(turn_sum / turn_n, 1), else: nil)
       }
     end)
-    |> Enum.sort_by(fn row -> {-row.iwd, -row.gih_wr, row.card} end)
+    |> Enum.sort_by(fn row ->
+      {
+        if(is_nil(row.iwd), do: 1, else: 0),
+        -(row.iwd || 0.0),
+        if(is_nil(row.gih_wr), do: 1, else: 0),
+        -(row.gih_wr || 0.0),
+        row.card
+      }
+    end)
   end
 
   @doc "Formats a paired variant comparison table as readable text."
@@ -429,20 +465,19 @@ defmodule PremeMl.DeckLab do
 
     header =
       "=== DeckLab Paired Comparison: #{base_deck.name} ===\n" <>
-        "  Base: #{base.wins}-#{base.losses}-#{base.draws} (#{base.win_pct}%) | " <>
-        "mull=#{base.mull_rate}% | screw=#{base.screw_rate}% | avg_t=#{base.avg_turns} | " <>
-        "failed=#{base_failed} | #{base.elapsed_s}s\n"
+        "  Base: #{base.wins}-#{base.losses}-#{base.draws} (#{format_pct(base.win_pct)}) | " <>
+        "mull=#{format_pct(base.mull_rate)} | screw=#{format_pct(base.screw_rate)} | " <>
+        "avg_t=#{format_num(base.avg_turns)} | failed=#{base_failed} | #{base.elapsed_s}s\n"
 
     rows =
       Enum.map_join(variants, "\n", fn v ->
-        sign = if v.delta_pp >= 0, do: "+", else: ""
         p_str = :io_lib.format("~.4f", [v.paired.mcnemar_p]) |> IO.iodata_to_binary()
         v_failed = Map.get(v.result, :failed_games, 0)
 
         "  #{String.pad_trailing(v.label, 34)} | #{v.result.wins}-#{v.result.losses}-#{v.result.draws} " <>
-          "(#{v.result.win_pct}%, #{sign}#{v.delta_pp} pp) | " <>
+          "(#{format_pct(v.result.win_pct)}, #{format_delta_pp(v.delta_pp)}) | " <>
           "flips +#{v.paired.flips_won}/-#{v.paired.flips_lost} (p=#{p_str}) | " <>
-          "mull=#{v.result.mull_rate}% | screw=#{v.result.screw_rate}% | failed=#{v_failed}"
+          "mull=#{format_pct(v.result.mull_rate)} | screw=#{format_pct(v.result.screw_rate)} | failed=#{v_failed}"
       end)
 
     failure_lines =
@@ -471,22 +506,22 @@ defmodule PremeMl.DeckLab do
       |> Enum.filter(&(&1.gih_n >= min_gih))
       |> Enum.map_join("\n", fn r ->
         iwd_s =
-          if r.gih_n > 0 and r.gnd_n > 0 do
+          if is_number(r.iwd) do
             sign = if r.iwd >= 0, do: "+", else: ""
             "#{sign}#{:io_lib.format("~.1f", [r.iwd])}pp"
           else
-            "   —  "
+            "   n/a "
           end
 
-        avg_t = if r.avg_first_turn, do: "#{r.avg_first_turn}", else: "—"
+        avg_t = if r.avg_first_turn, do: "#{r.avg_first_turn}", else: "n/a"
 
         "#{String.pad_trailing(r.card, 33)} | #{String.pad_leading(to_string(r.copies), 3)} | " <>
           "#{String.pad_leading(to_string(r.gih_n), 5)} | " <>
-          "#{String.pad_leading("#{r.gih_wr}%", 6)} | " <>
-          "#{String.pad_leading("#{r.gnd_wr}%", 6)} | " <>
+          "#{String.pad_leading(format_pct(r.gih_wr), 6)} | " <>
+          "#{String.pad_leading(format_pct(r.gnd_wr), 6)} | " <>
           "#{String.pad_leading(iwd_s, 7)} | " <>
-          "#{String.pad_leading("#{r.oh_wr}%", 6)} | " <>
-          "#{String.pad_leading("#{r.played_pct}%", 5)} | #{avg_t}"
+          "#{String.pad_leading(format_pct(r.oh_wr), 6)} | " <>
+          "#{String.pad_leading(format_pct(r.played_pct), 5)} | #{avg_t}"
       end)
 
     header <> "\n" <> rows
@@ -751,7 +786,7 @@ defmodule PremeMl.DeckLab do
     flood_games = Enum.count(games, & &1.flooded?)
 
     avg_turns =
-      if n > 0, do: Float.round(Enum.sum(Enum.map(games, & &1.turn_count)) / n, 1), else: 0.0
+      if n > 0, do: Float.round(Enum.sum(Enum.map(games, & &1.turn_count)) / n, 1), else: nil
 
     fallbacks = Enum.sum(Enum.map(games, & &1.fallbacks))
     substitutions = Enum.sum(Enum.map(games, & &1.substitutions))
@@ -813,7 +848,37 @@ defmodule PremeMl.DeckLab do
     end
   end
 
-  defp pct(_num, 0), do: 0.0
+  defp paired_delta_pp([]), do: nil
+
+  defp paired_delta_pp(paired_entries) do
+    b_w = Enum.count(paired_entries, fn {bg, _vg} -> bg.outcome == :win end)
+    b_l = Enum.count(paired_entries, fn {bg, _vg} -> bg.outcome == :loss end)
+    v_w = Enum.count(paired_entries, fn {_bg, vg} -> vg.outcome == :win end)
+    v_l = Enum.count(paired_entries, fn {_bg, vg} -> vg.outcome == :loss end)
+
+    case {pct(b_w, b_w + b_l), pct(v_w, v_w + v_l)} do
+      {b_wr, v_wr} when is_number(b_wr) and is_number(v_wr) ->
+        Float.round(v_wr - b_wr, 2)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp format_pct(nil), do: "n/a"
+  defp format_pct(val), do: "#{val}%"
+
+  defp format_delta_pp(nil), do: "n/a"
+
+  defp format_delta_pp(val) do
+    sign = if val >= 0, do: "+", else: ""
+    "#{sign}#{val} pp"
+  end
+
+  defp format_num(nil), do: "n/a"
+  defp format_num(val), do: "#{val}"
+
+  defp pct(_num, 0), do: nil
   defp pct(num, den), do: Float.round(100.0 * num / den, 1)
 
   defp log_choose(n, k) when k < 0 or k > n, do: -1.0e9

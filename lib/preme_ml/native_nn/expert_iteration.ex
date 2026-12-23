@@ -77,6 +77,7 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     value_bundle = Keyword.get(opts, :value_bundle)
     batch_inference? = Keyword.get(opts, :batch_inference?, concurrency > 1)
     ledger_dir = Keyword.get(opts, :ledger_dir)
+    eval_max_turns = Keyword.get(opts, :eval_max_turns, 45)
 
     init_state = %{
       current: bundle0,
@@ -190,6 +191,7 @@ defmodule PremeMl.NativeNN.ExpertIteration do
                     Runtime.seat(rt_cur),
                     pairs: eval_pairs,
                     base_seed: seed_g,
+                    max_turns: eval_max_turns,
                     max_concurrency: concurrency
                   )
 
@@ -201,15 +203,34 @@ defmodule PremeMl.NativeNN.ExpertIteration do
                     Native.seat(:teacher),
                     pairs: eval_pairs,
                     base_seed: seed_g + 25_000,
+                    max_turns: eval_max_turns,
                     max_concurrency: concurrency
                   )
+
+                vs_prev_issues = vs_prev.games_failed + vs_prev.cutoff
+                vs_heur_issues = vs_heur.games_failed + vs_heur.cutoff
+
+                arena_clean? =
+                  vs_prev_issues == 0 and vs_heur_issues == 0 and vs_prev.games > 0 and
+                    vs_heur.games > 0
 
                 %{
                   vs_prev_pct: vs_prev.score_pct,
                   vs_prev_wld: {vs_prev.wins, vs_prev.losses, vs_prev.draws},
                   vs_prev_p: vs_prev.exact_p,
+                  vs_prev_failed: vs_prev.games_failed,
+                  vs_prev_crashed: vs_prev.crashed,
+                  vs_prev_stalled: vs_prev.stalled,
+                  vs_prev_cutoff: vs_prev.cutoff,
+                  vs_prev_failures: vs_prev.failures,
                   vs_heur_pct: vs_heur.score_pct,
-                  vs_heur_wld: {vs_heur.wins, vs_heur.losses, vs_heur.draws}
+                  vs_heur_wld: {vs_heur.wins, vs_heur.losses, vs_heur.draws},
+                  vs_heur_failed: vs_heur.games_failed,
+                  vs_heur_crashed: vs_heur.crashed,
+                  vs_heur_stalled: vs_heur.stalled,
+                  vs_heur_cutoff: vs_heur.cutoff,
+                  vs_heur_failures: vs_heur.failures,
+                  arena_clean?: arena_clean?
                 }
               after
                 if batch_inference?, do: BatchServer.stop_runtime(rt_next)
@@ -221,8 +242,35 @@ defmodule PremeMl.NativeNN.ExpertIteration do
             if batch_inference?, do: BatchServer.stop_runtime(rt_cur)
           end
 
+        {promoted?, promotion_reason, chosen_current, chosen_league} =
+          cond do
+            eval_pairs == 0 ->
+              {true, :eval_skipped, next_bundle, Enum.take([next_bundle | st.league], 4)}
+
+            Map.get(eval_report, :arena_clean?, true) ->
+              {true, :eval_clean, next_bundle, Enum.take([next_bundle | st.league], 4)}
+
+            true ->
+              reason =
+                {:eval_arena_incomplete,
+                 %{
+                   vs_prev_failed: eval_report.vs_prev_failed,
+                   vs_prev_cutoff: eval_report.vs_prev_cutoff,
+                   vs_heur_failed: eval_report.vs_heur_failed,
+                   vs_heur_cutoff: eval_report.vs_heur_cutoff
+                 }}
+
+              IO.puts(
+                "[WARN] [ExpertIteration] Generation #{gen} NOT promoted: #{inspect(reason)}"
+              )
+
+              {false, reason, st.current, st.league}
+          end
+
         report = %{
           generation: gen,
+          promoted?: promoted?,
+          promotion_reason: promotion_reason,
           self_play: sp_stats,
           train_rows: length(train_rows),
           extra_value_rows: length(extra_v),
@@ -233,8 +281,8 @@ defmodule PremeMl.NativeNN.ExpertIteration do
         log_fn.(report)
 
         %{
-          current: next_bundle,
-          league: Enum.take([next_bundle | st.league], 4),
+          current: chosen_current,
+          league: chosen_league,
           buffer_rows: next_buf_rows,
           buffer_extra_v: next_buf_ev,
           reports: st.reports ++ [report]
@@ -313,21 +361,21 @@ defmodule PremeMl.NativeNN.ExpertIteration do
               acting_rows =
                 build_acting_value_rows(rec, min_turn, subsample_per_game, seed + 11_111)
 
-              opp_rows =
-                if opp_samples_per_game > 0 do
-                  sample_true_opp_value_rows(
-                    store,
-                    ds,
-                    rec,
-                    opp_samples_per_game,
-                    seed + 55_555,
-                    min_turn
-                  )
-                else
-                  []
+              if opp_samples_per_game > 0 do
+                case sample_true_opp_value_rows(
+                       store,
+                       ds,
+                       rec,
+                       opp_samples_per_game,
+                       seed + 55_555,
+                       min_turn
+                     ) do
+                  {:ok, opp_rows} -> {:ok, acting_rows ++ opp_rows}
+                  {:error, reason} -> {:error, reason}
                 end
-
-              {:ok, acting_rows ++ opp_rows}
+              else
+                {:ok, acting_rows}
+              end
 
             {:ok, %{game: g}} ->
               maybe_save_reproducer(ledger_dir, ds, g, gid, mid, store_digest, git_rev)
@@ -364,14 +412,15 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     %{rows: rows, failures: ledger_out.failures, summary: ledger_out.summary}
   end
 
-  defp sample_true_opp_value_rows(
-         store,
-         decks,
-         %{game: game, rows: rows, steps: steps},
-         cap,
-         seed,
-         min_turn
-       ) do
+  @doc false
+  def sample_true_opp_value_rows(
+        store,
+        decks,
+        %{game: game, rows: rows, steps: steps},
+        cap,
+        seed,
+        min_turn
+      ) do
     order = Enum.sort(Map.keys(decks))
 
     selected_steps =
@@ -383,7 +432,7 @@ defmodule PremeMl.NativeNN.ExpertIteration do
       |> Map.new(fn {step, r} -> {step, r.request.state.viewer} end)
 
     if map_size(selected_steps) == 0 do
-      []
+      {:ok, []}
     else
       spec = %{
         turn_order: order,
@@ -393,63 +442,92 @@ defmodule PremeMl.NativeNN.ExpertIteration do
         predefined_tokens: CardStore.predefined_tokens(store)
       }
 
-      initial =
-        case Engine.new_game(spec) do
-          {:awaiting_input, _, _, state, _} -> state
-          {:ok, state, _} -> state
-        end
+      case Engine.new_game(spec) do
+        {:error, reason} ->
+          {:error, {:new_game_error, reason}}
 
-      init_sick = Map.new(order, &{&1, Sickness.new()})
-      init_evs = Map.new(order, &{&1, []})
-
-      {_gs, _sm, _em, acc_rev} =
-        game.action_log
-        |> Enum.with_index()
-        |> Enum.reduce_while({initial, init_sick, init_evs, []}, fn {{pid, action}, i},
-                                                                    {gs, sm, em, acc} ->
-          acc2 =
-            case selected_steps[i] do
-              nil ->
-                acc
-
-              acting_p ->
-                [opp] = order -- [acting_p]
-                raw_v = Projection.for_player(gs, opp)
-                recent = em[opp] || []
-
-                enriched =
-                  if Enum.all?(raw_v.battlefield, &is_boolean(&1[:summoning_sick?])) do
-                    raw_v
-                  else
-                    elem(Sickness.update(sm[opp], raw_v, recent), 0)
-                  end
-
-                st = State.build(enriched, recent, store)
-                vt = if game.outcome == {:win, opp}, do: 1.0, else: 0.0
-
-                [
-                  %{
-                    state: st,
-                    kind: :priority,
-                    value_target: vt,
-                    value_weight: 1.0,
-                    step_subcount: 1
-                  }
-                  | acc
-                ]
+        init_res ->
+          initial =
+            case init_res do
+              {:awaiting_input, _, _, state, _} -> state
+              {:ok, state, _} -> state
             end
 
-          case Playout.replay_step(gs, pid, action, store) do
-            {:ok, next, evs} ->
-              {sm2, em2} = advance_opp_tracking(gs, next, evs, order, sm, em)
-              {:cont, {next, sm2, em2, acc2}}
+          init_sick = Map.new(order, &{&1, Sickness.new()})
+          init_evs = Map.new(order, &{&1, []})
 
-            {:error, _} ->
-              {:halt, {gs, sm, em, acc2}}
+          replay_res =
+            game.action_log
+            |> Enum.with_index()
+            |> Enum.reduce_while({:ok, initial, init_sick, init_evs, []}, fn
+              {{pid, action}, i}, {:ok, gs, sm, em, acc} ->
+                acc2 =
+                  case selected_steps[i] do
+                    nil ->
+                      acc
+
+                    acting_p ->
+                      [opp] = order -- [acting_p]
+                      raw_v = Projection.for_player(gs, opp)
+                      recent = em[opp] || []
+
+                      enriched =
+                        if Enum.all?(raw_v.battlefield, &is_boolean(&1[:summoning_sick?])) do
+                          raw_v
+                        else
+                          elem(Sickness.update(sm[opp], raw_v, recent), 0)
+                        end
+
+                      st = State.build(enriched, recent, store)
+
+                      vt =
+                        case game.outcome do
+                          {:win, ^opp} -> 1.0
+                          {:win, _} -> 0.0
+                        end
+
+                      [
+                        %{
+                          state: st,
+                          kind: :priority,
+                          value_target: vt,
+                          value_weight: 1.0,
+                          step_subcount: 1
+                        }
+                        | acc
+                      ]
+                  end
+
+                case Playout.replay_step(gs, pid, action, store) do
+                  {:ok, next, evs} ->
+                    {sm2, em2} = advance_opp_tracking(gs, next, evs, order, sm, em)
+                    {:cont, {:ok, next, sm2, em2, acc2}}
+
+                  {:error, reason} ->
+                    {:halt, {:error, {:opp_replay_diverged, i, pid, action, reason}}}
+                end
+            end)
+
+          case replay_res do
+            {:error, reason} ->
+              {:error, reason}
+
+            {:ok, final_gs, _sm, _em, acc_rev} ->
+              cond do
+                final_gs.status != :finished or final_gs.outcome != game.outcome ->
+                  {:error,
+                   {:opp_replay_final_mismatch, {final_gs.status, final_gs.outcome},
+                    {game.status, game.outcome}}}
+
+                length(acc_rev) != map_size(selected_steps) ->
+                  {:error,
+                   {:opp_replay_unvisited_steps, map_size(selected_steps) - length(acc_rev)}}
+
+                true ->
+                  {:ok, Enum.reverse(acc_rev)}
+              end
           end
-        end)
-
-      Enum.reverse(acc_rev)
+      end
     end
   end
 
@@ -609,7 +687,7 @@ defmodule PremeMl.NativeNN.ExpertIteration do
                  git_rev
                ) do
             {:ok, rows, extra_v, stats} -> {:ok, {rows, extra_v, stats}}
-            :skip -> {:error, :record_skipped}
+            {:error, reason} -> {:error, reason}
           end
         end,
         ledger_dir: ledger_dir,
@@ -707,7 +785,7 @@ defmodule PremeMl.NativeNN.ExpertIteration do
       {:ok, rec} ->
         maybe_save_reproducer(ledger_dir, ds, rec.game, gid, mid, store_digest, git_rev)
 
-        {labeled, extra_v, s_stats} =
+        label_res =
           if search_pos > 0 do
             Search.label_recording(rt_cur, store, ds, rec,
               positions: search_pos,
@@ -717,62 +795,68 @@ defmodule PremeMl.NativeNN.ExpertIteration do
               seed: seed + 77_777
             )
           else
-            {rec.rows, [], %{sampled: 0, relabeled: 0, changed_top: 0, worlds: 0}}
+            {:ok, rec.rows, [], %{sampled: 0, relabeled: 0, changed_top: 0, worlds: 0}}
           end
 
-        # Keep both seats only for true self-play; for :past or :heuristic games, keep
-        # ONLY rt_cur's seat (so we never imitate older checkpoints or Heuristic!).
-        # Zero Value weight on :heuristic games so V_θ is never biased by weak opponents.
-        kept_rows =
-          if keep_both_seats?,
-            do: labeled,
-            else: Enum.filter(labeled, &(&1.request.state.viewer == cur_seat))
+        case label_res do
+          {:error, reason} ->
+            {:error, {:label_recording_failed, reason}}
 
-        # Batch-compute V_g(s) by exact integer row index and exact prompt kind!
-        indexed_rows = Enum.with_index(kept_rows)
+          {:ok, labeled, extra_v, s_stats} ->
+            # Keep both seats only for true self-play; for :past or :heuristic games, keep
+            # ONLY rt_cur's seat (so we never imitate older checkpoints or Heuristic!).
+            # Zero Value weight on :heuristic games so V_θ is never biased by weak opponents.
+            kept_rows =
+              if keep_both_seats?,
+                do: labeled,
+                else: Enum.filter(labeled, &(&1.request.state.viewer == cur_seat))
 
-        non_searched_indexed =
-          Enum.filter(indexed_rows, fn {r, _i} -> not Map.get(r, :searched?, false) end)
+            # Batch-compute V_g(s) by exact integer row index and exact prompt kind!
+            indexed_rows = Enum.with_index(kept_rows)
 
-        v_by_idx =
-          non_searched_indexed
-          |> Enum.group_by(fn {r, _i} -> r.request.kind end)
-          |> Enum.reduce(%{}, fn {kind, group}, acc ->
-            states = Enum.map(group, fn {r, _i} -> r.request.state end)
-            preds = Runtime.predict_values_batch(rt_cur, states, kind: kind)
+            non_searched_indexed =
+              Enum.filter(indexed_rows, fn {r, _i} -> not Map.get(r, :searched?, false) end)
 
-            Enum.zip(group, preds)
-            |> Enum.reduce(acc, fn {{_r, idx}, vp}, m -> Map.put(m, idx, vp) end)
-          end)
+            v_by_idx =
+              non_searched_indexed
+              |> Enum.group_by(fn {r, _i} -> r.request.kind end)
+              |> Enum.reduce(%{}, fn {kind, group}, acc ->
+                states = Enum.map(group, fn {r, _i} -> r.request.state end)
+                preds = Runtime.predict_values_batch(rt_cur, states, kind: kind)
 
-        weighted_rows =
-          Enum.map(indexed_rows, fn {row, idx} ->
-            vw = if is_heuristic_opp?, do: 0.0, else: 1.0
+                Enum.zip(group, preds)
+                |> Enum.reduce(acc, fn {{_r, idx}, vp}, m -> Map.put(m, idx, vp) end)
+              end)
 
-            pw =
-              if Map.get(row, :searched?, false) do
-                # Search-improved targets receive clean full weight
-                1.5
-              else
-                z = Map.get(row, :value_target, 0.5)
-                v_est = Map.get(v_by_idx, idx, 0.5)
-                adv = z - v_est
-                clamp(:math.exp(awr_beta * adv), 0.25, 4.0)
-              end
+            weighted_rows =
+              Enum.map(indexed_rows, fn {row, idx} ->
+                vw = if is_heuristic_opp?, do: 0.0, else: 1.0
 
-            row
-            |> Map.put(:policy_weight, pw)
-            |> Map.put(:value_weight, vw)
-          end)
+                pw =
+                  if Map.get(row, :searched?, false) do
+                    # Search-improved targets receive clean full weight
+                    1.5
+                  else
+                    z = Map.fetch!(row, :value_target)
+                    v_est = Map.fetch!(v_by_idx, idx)
+                    adv = z - v_est
+                    clamp(:math.exp(awr_beta * adv), 0.25, 4.0)
+                  end
 
-        kept_extra_v = if is_heuristic_opp?, do: [], else: extra_v
-        {:ok, weighted_rows, kept_extra_v, s_stats}
+                row
+                |> Map.put(:policy_weight, pw)
+                |> Map.put(:value_weight, vw)
+              end)
+
+            kept_extra_v = if is_heuristic_opp?, do: [], else: extra_v
+            {:ok, weighted_rows, kept_extra_v, s_stats}
+        end
 
       {:error, info} ->
         if is_map(info[:game]),
           do: maybe_save_reproducer(ledger_dir, ds, info.game, gid, mid, store_digest, git_rev)
 
-        :skip
+        {:error, info[:reason] || :record_failed}
     end
   end
 

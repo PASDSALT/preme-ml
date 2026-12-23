@@ -260,10 +260,8 @@ defmodule PremeMl.Native.Playout do
                       )
                     end
 
-                  {:error, _reason} ->
-                    if not open2? and taken2 >= min_steps,
-                      do: {:leaf, next_g},
-                      else: {:error, :stalled}
+                  {:error, reason} ->
+                    {:error, reason}
                 end
             end
           end
@@ -278,14 +276,15 @@ defmodule PremeMl.Native.Playout do
             continue_horizon(next_g, viewer, session2, acc2, taken2, min_steps, quiescent?)
           end
 
-        {_stalled_or_crashed, _reason, next_g, attempts, _evs} ->
-          if root_cancelled?(attempts, acc.root_attempt) do
-            {:error, :cancelled}
-          else
-            if not root_open?(session2, acc.root_attempt) and taken >= min_steps,
-              do: {:leaf, next_g},
-              else: {:error, :stalled}
-          end
+        {:crashed, reason, _next_g, attempts, _evs} ->
+          if root_cancelled?(attempts, acc.root_attempt),
+            do: {:error, :cancelled},
+            else: {:error, {:crashed, reason}}
+
+        {:stalled, reason, _next_g, attempts, _evs} ->
+          if root_cancelled?(attempts, acc.root_attempt),
+            do: {:error, :cancelled},
+            else: {:error, {:stalled, reason}}
       end
     end
   end

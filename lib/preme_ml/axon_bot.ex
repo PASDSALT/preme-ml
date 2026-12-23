@@ -213,27 +213,6 @@ defmodule PremeMl.AxonBot do
     sigmoid(logit)
   end
 
-  @doc "Batched value evaluation for ISMCTS / Lookahead (static-padded to 16 for 1 EXLA compile!)."
-  def predict_value_batch(%{bundle: %{value: v}, val_pred: pred_fn}, state_vecs)
-      when is_list(state_vecs) do
-    pad_to = 16
-    zero = List.duplicate(0.0, Features.state_dim())
-
-    state_vecs
-    |> Enum.chunk_every(pad_to)
-    |> Enum.flat_map(fn chunk ->
-      k = length(chunk)
-      xs = Enum.map(chunk, &standardize_vec(&1, v.scaler)) ++ List.duplicate(zero, pad_to - k)
-      t = pack_2d_f32(xs, pad_to, Features.state_dim())
-
-      pred_fn.(v.params, t)
-      |> Nx.squeeze(axes: [-1])
-      |> Nx.to_flat_list()
-      |> Enum.take(k)
-      |> Enum.map(&sigmoid/1)
-    end)
-  end
-
   @doc "Returns a `PremeAgents` `:local_scorer` function backed by the compiled Axon runtime."
   def scorer(runtime) do
     fn req ->

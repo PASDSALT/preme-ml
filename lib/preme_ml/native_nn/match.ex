@@ -78,6 +78,7 @@ defmodule PremeMl.NativeNN.Match do
       end
 
     game_opts = [max_turns: max_turns, max_steps: max_steps, check_invariants?: false]
+    jobs_by_id = Map.new(jobs, &{&1.game_id, &1})
 
     ledger_out =
       RunLedger.run_pool(
@@ -90,39 +91,73 @@ defmodule PremeMl.NativeNN.Match do
 
           g = play(store, ds, seats, [seed: seed] ++ game_opts)
           maybe_save_reproducer(ledger_dir, ds, g, gid, id, store_digest, git_rev)
+          findings_count = length(Map.get(g, :findings, []))
 
-          pts =
-            case {g.status, g.outcome} do
-              {:finished, {:win, ^side}} -> 1.0
-              {:finished, {:win, _}} -> 0.0
-              _ -> 0.5
-            end
+          case {g.status, g.outcome} do
+            {:finished, {:win, ^side}} ->
+              {:ok,
+               %{
+                 id: id,
+                 seed: seed,
+                 side: side,
+                 pts: 1.0,
+                 status: :finished,
+                 outcome: :win,
+                 reason: nil,
+                 turns: g.turns,
+                 findings_count: findings_count
+               }}
 
-          {:ok,
-           %{
-             id: id,
-             seed: seed,
-             side: side,
-             pts: pts,
-             status: g.status,
-             turns: g.turns,
-             findings_count: length(Map.get(g, :findings, []))
-           }}
+            {:finished, {:win, _}} ->
+              {:ok,
+               %{
+                 id: id,
+                 seed: seed,
+                 side: side,
+                 pts: 0.0,
+                 status: :finished,
+                 outcome: :loss,
+                 reason: nil,
+                 turns: g.turns,
+                 findings_count: findings_count
+               }}
+
+            {:finished, :draw} ->
+              {:ok,
+               %{
+                 id: id,
+                 seed: seed,
+                 side: side,
+                 pts: 0.5,
+                 status: :finished,
+                 outcome: :draw,
+                 reason: nil,
+                 turns: g.turns,
+                 findings_count: findings_count
+               }}
+
+            {cutoff_status, _} when cutoff_status in [:turn_limit, :step_limit] ->
+              {:ok,
+               %{
+                 id: id,
+                 seed: seed,
+                 side: side,
+                 pts: nil,
+                 status: cutoff_status,
+                 outcome: nil,
+                 reason: Atom.to_string(cutoff_status),
+                 turns: g.turns,
+                 findings_count: findings_count
+               }}
+
+            {bad_status, reason} ->
+              {:error, {bad_status, format_game_failure(g, reason)}}
+          end
         end,
         ledger_dir: ledger_dir,
         resume?: resume?,
         serialize_result: & &1,
-        deserialize_result: fn m ->
-          %{
-            id: m["id"],
-            seed: m["seed"],
-            side: String.to_atom(m["side"]),
-            pts: m["pts"] * 1.0,
-            status: String.to_atom(m["status"]),
-            turns: m["turns"],
-            findings_count: m["findings_count"] || 0
-          }
-        end,
+        deserialize_result: &deserialize_arena_result/1,
         max_concurrency: concurrency,
         timeout_ms: game_timeout,
         run_meta: %{
@@ -135,14 +170,7 @@ defmodule PremeMl.NativeNN.Match do
         }
       )
 
-    tuples =
-      Enum.map(ledger_out.results, fn r ->
-        {r.id, r.seed, r.side, r.pts, r.status, r.turns}
-      end)
-
-    summarize_arena(tuples)
-    |> Map.put(:failures, ledger_out.failures)
-    |> Map.put(:ledger, ledger_out.summary)
+    summarize_arena(jobs, jobs_by_id, ledger_out)
   end
 
   @doc "Exact two-sided binomial sign test p-value for `ahead` vs `behind` decisive pairs."
@@ -200,7 +228,15 @@ defmodule PremeMl.NativeNN.Match do
       prompt_retries: 0,
       attempts_rev: [],
       action_log_rev: [],
-      findings_rev: []
+      findings_rev: [],
+      search_stats: %{
+        decisions_searched: 0,
+        decisions_unsearched: 0,
+        unsearched_reasons: %{},
+        worlds_failed: 0,
+        world_failure_reasons: %{},
+        rollout_errors: 0
+      }
     }
 
     case Engine.new_game(spec) do
@@ -449,10 +485,10 @@ defmodule PremeMl.NativeNN.Match do
         actions =
           Enum.reject(legal, &(&1 == :concede or match?({:activate_mana_ability, _, _}, &1)))
 
-        action =
+        {action, acc} =
           case actions do
             [only] ->
-              only
+              {only, acc}
 
             _ ->
               state = State.build(view, recent, acc.store)
@@ -473,10 +509,10 @@ defmodule PremeMl.NativeNN.Match do
                     Keyword.put(sopts, :prior_logits, prior_logits)
                   )
 
-                Enum.fetch!(actions, res.selected)
+                {Enum.fetch!(actions, res.selected), record_search_stats(acc, res)}
               else
                 top = Enum.max(prior_probs)
-                Enum.fetch!(actions, Enum.find_index(prior_probs, &(&1 == top)))
+                {Enum.fetch!(actions, Enum.find_index(prior_probs, &(&1 == top))), acc}
               end
           end
 
@@ -505,22 +541,25 @@ defmodule PremeMl.NativeNN.Match do
       {:search, rt, sopts} ->
         world_fn = fn w -> World.sample_safe(g, p, {acc.seed, acc.steps, w}) end
 
-        ans =
+        {ans, acc} =
           cond do
             proj_prompt.kind in [:declare_attackers, :declare_blockers] ->
               mode = if proj_prompt.kind == :declare_attackers, do: :attack, else: :block
               st = State.build(view, recent, acc.store)
 
-              Search.search_combat_plan(
-                rt,
-                world_fn,
-                view,
-                proj_prompt,
-                st,
-                mode,
-                acc.store,
-                sopts
-              )
+              res =
+                Search.search_combat_plan_with_stats(
+                  rt,
+                  world_fn,
+                  view,
+                  proj_prompt,
+                  st,
+                  mode,
+                  acc.store,
+                  sopts
+                )
+
+              {res.plan, record_search_stats(acc, res)}
 
             proj_prompt.kind in [:choose_targets, :choose_modes] ->
               {Native, nctx} = Runtime.seat(rt, track_sickness?: false)
@@ -552,20 +591,20 @@ defmodule PremeMl.NativeNN.Match do
                         Keyword.put(sopts, :prior_logits, prior_logits)
                       )
 
-                    Enum.fetch!(cands, res.selected)
+                    {Enum.fetch!(cands, res.selected), record_search_stats(acc, res)}
                   else
                     top = Enum.max(prior_probs)
-                    Enum.fetch!(cands, Enum.find_index(prior_probs, &(&1 == top)))
+                    {Enum.fetch!(cands, Enum.find_index(prior_probs, &(&1 == top))), acc}
                   end
 
                 _ ->
-                  elem(Native.answer_prompt(view, proj_prompt, recent, nctx), 0)
+                  {elem(Native.answer_prompt(view, proj_prompt, recent, nctx), 0), acc}
               end
 
             true ->
               {Native, nctx} = Runtime.seat(rt, track_sickness?: false)
               nctx = Map.put(nctx, :card_store, acc.store)
-              elem(Native.answer_prompt(view, proj_prompt, recent, nctx), 0)
+              {elem(Native.answer_prompt(view, proj_prompt, recent, nctx), 0), acc}
           end
 
         {ans, acc}
@@ -627,6 +666,34 @@ defmodule PremeMl.NativeNN.Match do
 
   defp add_crash_finding(acc, _, _), do: acc
 
+  defp record_search_stats(acc, res) do
+    st = acc.search_stats
+
+    next =
+      %{
+        st
+        | decisions_searched:
+            st.decisions_searched + if(Map.get(res, :searched?, false), do: 1, else: 0),
+          decisions_unsearched:
+            st.decisions_unsearched + if(Map.get(res, :searched?, false), do: 0, else: 1),
+          unsearched_reasons:
+            case Map.get(res, :unsearched_reason) do
+              nil -> st.unsearched_reasons
+              reason -> Map.update(st.unsearched_reasons, reason, 1, &(&1 + 1))
+            end,
+          worlds_failed: st.worlds_failed + Map.get(res, :worlds_failed, 0),
+          world_failure_reasons:
+            Map.merge(
+              st.world_failure_reasons,
+              Map.get(res, :world_failure_reasons, %{}),
+              fn _, a, b -> a + b end
+            ),
+          rollout_errors: st.rollout_errors + Map.get(res, :rollout_errors, 0)
+      }
+
+    %{acc | search_stats: next}
+  end
+
   defp finalize(acc, status, outcome, turns) do
     %{
       seed: acc.seed,
@@ -636,6 +703,7 @@ defmodule PremeMl.NativeNN.Match do
       turns: turns,
       steps: acc.steps,
       prompt_retries: acc.prompt_retries,
+      search_stats: acc.search_stats,
       attempts: Enum.reverse(acc.attempts_rev),
       action_log: Enum.reverse(acc.action_log_rev),
       findings: Enum.reverse(acc.findings_rev),
@@ -744,57 +812,228 @@ defmodule PremeMl.NativeNN.Match do
 
   defp record_events(acc, _, _, _), do: acc
 
-  defp summarize_arena(results) do
-    wins = Enum.count(results, &(elem(&1, 3) == 1.0))
-    losses = Enum.count(results, &(elem(&1, 3) == 0.0))
-    draws = Enum.count(results, &(elem(&1, 3) == 0.5))
-    total = length(results)
+  defp deserialize_arena_result(m) do
+    status =
+      case m["status"] do
+        s when is_binary(s) -> String.to_atom(s)
+        s when is_atom(s) and not is_nil(s) -> s
+        _ -> :unknown
+      end
+
+    pts =
+      if status == :finished and is_number(m["pts"]),
+        do: m["pts"] * 1.0,
+        else: nil
+
+    outcome =
+      case {status, m["outcome"], pts} do
+        {:finished, "win", _} -> :win
+        {:finished, "loss", _} -> :loss
+        {:finished, "draw", _} -> :draw
+        {:finished, nil, p} when p == 1.0 -> :win
+        {:finished, nil, p} when p == 0.0 -> :loss
+        {:finished, nil, p} when p == 0.5 -> :draw
+        _ -> nil
+      end
+
+    reason =
+      case {status, m["reason"]} do
+        {:finished, _} -> nil
+        {s, nil} -> "resumed #{s} game from ledger"
+        {_, r} -> r
+      end
+
+    %{
+      id: m["id"],
+      seed: m["seed"],
+      side: String.to_atom(m["side"]),
+      pts: pts,
+      status: status,
+      outcome: outcome,
+      reason: reason,
+      turns: m["turns"],
+      findings_count: m["findings_count"] || 0
+    }
+  end
+
+  defp format_game_failure(g, reason) do
+    finding_kinds =
+      g
+      |> Map.get(:findings, [])
+      |> Enum.map(& &1.kind)
+      |> Enum.uniq()
+
+    case finding_kinds do
+      [] -> inspect(reason, limit: 10)
+      kinds -> "#{inspect(reason, limit: 10)} (findings: #{inspect(kinds)})"
+    end
+  end
+
+  defp classify_failure_status(%{status: status, reason: reason}) when is_binary(reason) do
+    cond do
+      String.starts_with?(reason, "{:crashed,") -> :crashed
+      String.starts_with?(reason, "{:stalled,") -> :stalled
+      true -> status
+    end
+  end
+
+  defp classify_failure_status(%{status: status}), do: status
+
+  defp summarize_arena(jobs, jobs_by_id, ledger_out) do
+    results = ledger_out.results
+
+    finished =
+      Enum.filter(results, fn r ->
+        r.status == :finished and r.outcome in [:win, :loss, :draw]
+      end)
+
+    cutoff_rows = Enum.filter(results, &(&1.status in [:turn_limit, :step_limit]))
+
+    legacy_failed_rows =
+      Enum.filter(results, fn r ->
+        r.status not in [:finished, :turn_limit, :step_limit] or
+          (r.status == :finished and r.outcome not in [:win, :loss, :draw])
+      end)
+
+    enriched_ledger_failures =
+      Enum.map(ledger_out.failures, fn f ->
+        job = Map.fetch!(jobs_by_id, f.game_id)
+        game_status = classify_failure_status(f)
+
+        Map.merge(f, %{
+          matchup_id: job.matchup_id,
+          seed: job.seed,
+          side: job.side,
+          game_status: game_status
+        })
+      end)
+
+    legacy_failures =
+      Enum.map(legacy_failed_rows, fn r ->
+        gid =
+          Enum.find_value(jobs, fn j ->
+            if j.matchup_id == r.id and j.seed == r.seed and j.side == r.side, do: j.game_id
+          end)
+
+        %{
+          game_id: gid || "#{r.id}-#{r.seed}-#{r.side}",
+          attempt_id: nil,
+          matchup_id: r.id,
+          seed: r.seed,
+          side: r.side,
+          status: r.status,
+          game_status: r.status,
+          reason: r.reason || "incomplete game (#{r.status})",
+          elapsed_ms: 0
+        }
+      end)
+
+    all_failures = enriched_ledger_failures ++ legacy_failures
+
+    wins = Enum.count(finished, &(&1.outcome == :win))
+    losses = Enum.count(finished, &(&1.outcome == :loss))
+    draws = Enum.count(finished, &(&1.outcome == :draw))
+    total = length(finished)
     pts = wins + 0.5 * draws
 
-    pairs =
-      results
-      |> Enum.group_by(fn {id, seed, _, _, _, _} -> {id, seed} end)
-      |> Map.values()
+    crashed = Enum.count(all_failures, &(&1.game_status == :crashed))
+    stalled = Enum.count(all_failures, &(&1.game_status == :stalled))
+    turn_limit = Enum.count(cutoff_rows, &(&1.status == :turn_limit))
+    step_limit = Enum.count(cutoff_rows, &(&1.status == :step_limit))
+    cutoff = length(cutoff_rows)
+    games_failed = length(all_failures)
 
-    {ahead, behind, tied} =
-      Enum.reduce(pairs, {0, 0, 0}, fn pair, {a, b, t} ->
-        s = Enum.sum_by(pair, &elem(&1, 3))
+    finished_by_pair = Enum.group_by(finished, &{&1.id, &1.seed})
+    scheduled_pairs = jobs |> Enum.map(&{&1.matchup_id, &1.seed}) |> Enum.uniq()
 
-        cond do
-          s > 1.0 -> {a + 1, b, t}
-          s < 1.0 -> {a, b + 1, t}
-          true -> {a, b, t + 1}
+    {ahead, behind, tied, incomplete_pairs} =
+      Enum.reduce(scheduled_pairs, {0, 0, 0, 0}, fn pair_key, {a, b, t, inc} ->
+        case Map.get(finished_by_pair, pair_key, []) do
+          [r1, r2] ->
+            s = r1.pts + r2.pts
+
+            cond do
+              s > 1.0 -> {a + 1, b, t, inc}
+              s < 1.0 -> {a, b + 1, t, inc}
+              true -> {a, b, t + 1, inc}
+            end
+
+          _ ->
+            {a, b, t, inc + 1}
         end
       end)
 
+    finished_by_m = Enum.group_by(finished, & &1.id)
+    cutoff_by_m = Enum.group_by(cutoff_rows, & &1.id)
+    fail_by_m = Enum.group_by(all_failures, & &1.matchup_id)
+    matchup_ids = jobs |> Enum.map(& &1.matchup_id) |> Enum.uniq()
+
     by_matchup =
-      results
-      |> Enum.group_by(&elem(&1, 0))
-      |> Map.new(fn {id, rs} ->
-        w = Enum.count(rs, &(elem(&1, 3) == 1.0))
-        l = Enum.count(rs, &(elem(&1, 3) == 0.0))
-        d = Enum.count(rs, &(elem(&1, 3) == 0.5))
+      Map.new(matchup_ids, fn id ->
+        rs = Map.get(finished_by_m, id, [])
+        cs = Map.get(cutoff_by_m, id, [])
+        fs = Map.get(fail_by_m, id, [])
+        w = Enum.count(rs, &(&1.outcome == :win))
+        l = Enum.count(rs, &(&1.outcome == :loss))
+        d = Enum.count(rs, &(&1.outcome == :draw))
+        n = length(rs)
+        m_crashed = Enum.count(fs, &(&1.game_status == :crashed))
+        m_stalled = Enum.count(fs, &(&1.game_status == :stalled))
 
         {id,
          %{
+           games: n,
            wins: w,
            losses: l,
            draws: d,
-           score_pct: Float.round((w + 0.5 * d) * 100 / length(rs), 1)
+           crashed: m_crashed,
+           stalled: m_stalled,
+           cutoff: length(cs),
+           failed: length(fs),
+           score_pct: if(n > 0, do: Float.round((w + 0.5 * d) * 100 / n, 1), else: nil)
          }}
       end)
 
+    cutoff_games =
+      Enum.map(cutoff_rows, fn r ->
+        %{
+          matchup_id: r.id,
+          seed: r.seed,
+          side: r.side,
+          status: r.status,
+          turns: r.turns,
+          reason: r.reason
+        }
+      end)
+
+    ledger_summary =
+      ledger_out.summary
+      |> Map.put(:games_ok, total)
+      |> Map.put(:games_failed, games_failed)
+      |> Map.put(:games_cutoff, cutoff)
+
     %{
       games: total,
+      games_scheduled: length(jobs),
       wins: wins,
       losses: losses,
       draws: draws,
-      score_pct: Float.round(pts * 100 / max(1, total), 2),
+      crashed: crashed,
+      stalled: stalled,
+      turn_limit: turn_limit,
+      step_limit: step_limit,
+      cutoff: cutoff,
+      games_failed: games_failed,
+      score_pct: if(total > 0, do: Float.round(pts * 100 / total, 2), else: nil),
       pairs_ahead: ahead,
       pairs_behind: behind,
       pairs_tied: tied,
+      pairs_incomplete: incomplete_pairs,
       exact_p: Float.round(exact_sign_p(ahead, behind), 5),
-      by_matchup: by_matchup
+      by_matchup: by_matchup,
+      cutoff_games: cutoff_games,
+      failures: all_failures,
+      ledger: ledger_summary
     }
   end
 
