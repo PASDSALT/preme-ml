@@ -221,6 +221,27 @@ defmodule PremeMl.RowCheckTest do
 
     receipt = Path.join(dir, "row-check.json")
     original = File.read!(receipt)
+    stamp = Jason.decode!(original)
+    File.write!(receipt, Jason.encode!(%{stamp | "mode" => "verified", "clean" => false}))
+    assert_raise ArgumentError, ~r/missing, dirty/, fn -> RowCheck.load!(dir, store) end
+    File.write!(receipt, original)
+
+    assert_raise ArgumentError, ~r/missing, dirty/, fn ->
+      RowCheck.load_fixture!(dir, Preme.CardStore.new([]))
+    end
+
+    # An empty index makes tracked files appear untracked without touching the checkout.
+    index = System.get_env("GIT_INDEX_FILE")
+
+    try do
+      System.put_env("GIT_INDEX_FILE", Path.join(dir, "empty-index"))
+      RowCheck.check_fixture_batch!(dir, suite)
+      refute Jason.decode!(File.read!(receipt))["clean"]
+    after
+      if index,
+        do: System.put_env("GIT_INDEX_FILE", index),
+        else: System.delete_env("GIT_INDEX_FILE")
+    end
 
     File.write!(
       receipt,
@@ -250,6 +271,16 @@ defmodule PremeMl.RowCheckTest do
     bundle = :erlang.binary_to_term(File.read!(bundle_path))
     one = PremeMl.NativeNN.TeacherBridge.build_fixture([path], suite, log?: false)
     [row | rest] = one.train_rows ++ one.val_rows
+    bytes = File.read!(path)
+    [{seat, config} | _] = Map.to_list(replay.seats)
+    hosted = put_in(replay.seats[seat], %{config | backend: :gemini})
+    PremeAgents.Replay.save!(hosted, path)
+
+    assert_raise ArgumentError, ~r/hosted teachers/, fn ->
+      RowCheck.check_fixture_batch!(dir, suite)
+    end
+
+    File.write!(path, bytes)
 
     # Play the opening decision through the policy callback used by Native.play.
     decks =
@@ -285,7 +316,11 @@ defmodule PremeMl.RowCheckTest do
     assert_received {:native, rq}
     assert rq == row.request
 
+    [p, q] = row.probabilities
+
     for corrupt <- [
+          Enum.drop([row | rest], -1),
+          [%{row | probabilities: [p + 0.02, q - 0.02]} | rest],
           rest,
           [Map.put(row, :value_weight, 0.0) | rest],
           [Map.put(row, :policy_weight, 0.0) | rest],

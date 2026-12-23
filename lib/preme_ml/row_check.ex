@@ -542,7 +542,7 @@ defmodule PremeMl.RowCheck do
 
       want =
         if o.zone == :exile and o.face_down? and o.owner_id == pid and
-             o.meta[:face_down_kind] == :foretold do
+             o.meta.face_down_kind == :foretold do
           {face, _} = Preme.CardDefinition.effective_base(o.base, :exile, o.active_face || 1)
 
           Map.merge(
