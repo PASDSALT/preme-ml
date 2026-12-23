@@ -49,8 +49,6 @@ defmodule PremeMl.MixProject do
         {:exla, ">= 0.9.0"},
         {:axon, ">= 0.7.0"},
         {:polaris, ">= 0.1.0"},
-        {:scholar, ">= 0.3.0"},
-        {:bumblebee, ">= 0.6.0"},
         {:jason, "~> 1.4"}
       ]
   end

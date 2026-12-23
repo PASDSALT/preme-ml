@@ -41,17 +41,6 @@ defmodule PremeMl.BenchRecordingTest do
     assert out.substitutions == 0
     assert out.findings == 0
 
-    dataset = PremeMl.Dataset.extract_fixture([dir])
-    assert dataset.games == out.wins_a + out.wins_b
-    assert dataset.policy_train ++ dataset.policy_val != []
-    assert dataset.value_train ++ dataset.value_val != []
-
-    assert dataset.stats.used_policy + dataset.stats.used_noul +
-             Enum.sum(Map.values(dataset.stats.skipped)) == dataset.stats.decisions_total
-
-    assert dataset.stats.used_value + Enum.sum(Map.values(dataset.stats.value_skipped)) ==
-             dataset.stats.decisions_total
-
     bundles = Path.wildcard(Path.join(dir, "ledger/repro/*/findings/*.etf"))
     assert length(bundles) == 2
 
@@ -97,7 +86,6 @@ defmodule PremeMl.BenchRecordingTest do
     assert :ok = RecordingGate.certify(path, bundle, setup[:card_store])
     {:ok, _} = PremeAgents.Replay.save!(%{replay | seed: replay.seed + 1}, path)
     assert {:error, :changed_replay} = RecordingGate.load(path)
-    assert {path, :changed_replay} in PremeMl.Dataset.extract_fixture([dir]).rejected
     bridge = PremeMl.NativeNN.TeacherBridge.extract_replays([path], {[{"demo", a, b}], setup})
     assert bridge.train_rows == [] and bridge.val_rows == []
     assert bridge.status_counts[{:verification_failed, :changed_replay}] == 1

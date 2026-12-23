@@ -19,10 +19,6 @@ Use the same matchups and setup as the recorder.
 ```elixir
 games = PremeMl.RowCheck.check_batch!(run_dir, {matches, setup})
 IO.inspect(Enum.sum_by(games, & &1.rows))
-ds = PremeMl.Dataset.extract([run_dir])
-PremeMl.Dataset.save!(ds, dataset_path)
-digest = Preme.CardStore.snapshot_digest(setup[:card_store])
-PremeMl.Dataset.load!(dataset_path, digest)
 ```
 
 Each game must pass certification and complete bridge replay. Unsupported seat
@@ -35,12 +31,7 @@ A successful check writes `row-check.json` with counts by kind and hashes of
 every replay and verification receipt. A failed check invalidates that result.
 Keep refused games out of the batch presented for admission.
 
-Dataset extraction rejects an absent or stale check and any dropped source.
-Loading a saved dataset requires its checked replay hashes, an approved
-revision pair for every source and the current card-store digest. Pass
-`card_store: setup[:card_store]` to both chunk training APIs.
-
-Both extractors split by deal `(matchup_id, seed)`. Recovered decisions are
+The bridge splits by deal `(matchup_id, seed)`. Recovered decisions are
 excluded by default. Rolled-back decisions are always excluded. The bridge
 reports failures in `:status_counts` and both extractors report skip counts.
 

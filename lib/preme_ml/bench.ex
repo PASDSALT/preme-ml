@@ -99,7 +99,7 @@ defmodule PremeMl.Bench do
   (`prof_b`) across all matchups in `loaded_ms`.
 
   `prof_a` / `prof_b` maps:
-    `%{name: "Scholar", model: "preme-ml/scholar-v1", backend: :local | :heuristic | :jev, client_opts: [...]}`
+    `%{name: "Teacher", model: "local", backend: :local | :heuristic | :jev, client_opts: [...]}`
 
   Options:
     * `:pairs_per_matchup` — mirror pairs per matchup (2 games per pair, default 2 -> 4 games/matchup)

@@ -22,8 +22,7 @@ defmodule PremeMl.DeckLab do
     4. **Two-Stage Iterative Deck Tuner (`tune_deck/5`):** Screens single-slot
        or multi-card swap candidates on fast local pilots (100–350 games/min),
        greedily composes non-conflicting positive upgrades, and validates the
-       resulting tuned list on brand-new unseen holdout seeds (optionally with
-       a stronger verification pilot like `EntityBot` or `ScholarBot`).
+       resulting tuned list on brand-new unseen holdout seeds.
   """
 
   alias Preme.Deck, as: EngineDeck

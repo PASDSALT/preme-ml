@@ -1,90 +1,14 @@
-defmodule PremeMl.DatasetSplitTest do
+defmodule PremeMl.TeacherSplitTest do
   use ExUnit.Case, async: true
 
   alias Preme.{CardDefinition, CardStore, ManaCost}
   alias Preme.Deck.Pool
   alias PremeAgents.Decks.Deck
   alias PremeAgents.Replay
-  alias PremeMl.{Bench, Dataset, RecordingGate}
+  alias PremeMl.RecordingGate
   alias PremeMl.NativeNN.TeacherBridge
 
-  defp synthetic_replay(matchup_id, game_id, seed) do
-    proj = %{
-      turn_number: 2,
-      phase: :precombat_main,
-      step: :main,
-      active_player_id: "seat1",
-      priority_player_id: "seat1",
-      players: %{
-        "seat1" => %{life: 20, hand: [], graveyard: [], library: %{count: 45}, mana_pool: %{}},
-        "seat2" => %{
-          life: 20,
-          hand: %{count: 4},
-          graveyard: [],
-          library: %{count: 45},
-          mana_pool: %{}
-        }
-      },
-      battlefield: [],
-      stack: [],
-      exile: [],
-      combat: nil
-    }
-
-    dec = %{
-      player_id: "seat1",
-      backend: :gemini,
-      kind: :priority,
-      metric: :probability,
-      fallback?: false,
-      choice_probabilities: %{"a" => 0.7, "b" => 0.3},
-      prompt_requests: [
-        %{
-          observation: "Turn 2",
-          questions: %{
-            "q" => %{
-              "type" => "choice",
-              "criteria" => %{"a" => "Pass priority", "b" => "Play land: Island"}
-            }
-          }
-        }
-      ],
-      options: [
-        %{label: "Pass priority", prob: 0.7, chosen?: true},
-        %{label: "Play land: Island", prob: 0.3, chosen?: false}
-      ]
-    }
-
-    %{
-      schema_version: Replay.schema_version(),
-      id: game_id,
-      matchup_id: matchup_id,
-      category: :preset,
-      title: "Test",
-      recorded_at: "2026-12-22T00:00:00Z",
-      mode: :demo,
-      seed: seed,
-      seats: %{},
-      result: %{outcome: "win", winner_player_id: "seat1"},
-      initial_projection: proj,
-      beats: [
-        %{
-          index: 1,
-          seq: 2,
-          turn: 2,
-          phase: :precombat_main,
-          step: :main,
-          delay_ms: 500,
-          projection: proj,
-          frames: [],
-          event_log: [],
-          decision: dec
-        }
-      ]
-    }
-  end
-
-  defp save_with_receipt(dir, replay, store_digest \\ "fixture") do
+  defp save_with_receipt(dir, replay, store_digest) do
     path = Path.join([dir, "replays", "#{replay.id}.json.gz"])
     File.mkdir_p!(Path.dirname(path))
     {:ok, _} = Replay.save!(replay, path)
@@ -111,57 +35,25 @@ defmodule PremeMl.DatasetSplitTest do
     path
   end
 
-  @tag :tmp_dir
-  @tag timeout: 180_000
-  test "every Bench mirror pair stays on the same side of train/val across many seeds in Dataset.extract",
-       %{tmp_dir: dir} do
-    matchups =
-      for {m_id, _, _} <- Bench.matchups(:all14) do
-        {m_id, :d1, :d2}
+  test "key-based choice_probabilities aligns duplicate labels and >8 options" do
+    items =
+      for i <- 0..10 do
+        {"o#{String.pad_leading(Integer.to_string(i), 3, "0")}", {:target, i}, "Target Scholar",
+         "Scholar (20 life)"}
       end
 
-    jobs = Bench.build_jobs(matchups, 5, 1_600_000)
-    pairs = Enum.group_by(jobs, &{&1.matchup_id, &1.seed})
-    assert map_size(pairs) == 70
+    probs = Map.new(items, fn {k, _, _, _} -> {k, if(k == "o010", do: 0.7, else: 0.03)} end)
 
-    splits_seen =
-      Enum.map(pairs, fn {{m_id, seed}, [j1, j2]} ->
-        assert j1.game_id != j2.game_id
-        assert j1.swap? != j2.swap?
-
-        pair_dir = Path.join(dir, "#{m_id}_#{seed}")
-        save_with_receipt(pair_dir, synthetic_replay(m_id, j1.game_id, seed))
-        save_with_receipt(pair_dir, synthetic_replay(m_id, j2.game_id, seed))
-
-        ds = Dataset.extract_fixture([pair_dir], val_mod: 10, max_concurrency: 2, log?: false)
-        assert ds.games == 2
-
-        expected_split = Dataset.split_for_deal(m_id, seed, 10)
-
-        case expected_split do
-          :train ->
-            assert length(ds.policy_train) == 2
-            assert ds.policy_val == []
-            assert length(ds.value_train) == 2
-            assert ds.value_val == []
-
-          :val ->
-            assert ds.policy_train == []
-            assert length(ds.policy_val) == 2
-            assert ds.value_train == []
-            assert length(ds.value_val) == 2
-        end
-
-        expected_split
-      end)
-
-    assert :train in splits_seen
-    assert :val in splits_seen
+    assert {:ok, aligned} = TeacherBridge.choice_probabilities(items, probs)
+    assert map_size(aligned) == 11
+    assert aligned["o010"] == 0.7
+    assert :ambiguous = TeacherBridge.choice_probabilities(items, Map.delete(probs, "o000"))
+    assert :ambiguous = TeacherBridge.choice_probabilities(items, Map.put(probs, "o000", -0.1))
   end
 
   @tag :tmp_dir
   @tag timeout: 180_000
-  test "TeacherBridge and Dataset put twin games of one deal in the same split even across different folders",
+  test "TeacherBridge puts twin games of one deal in the same split even across different folders",
        %{tmp_dir: dir} do
     {:ok, zero_cost} = ManaCost.parse("{0}")
 
@@ -239,7 +131,7 @@ defmodule PremeMl.DatasetSplitTest do
 
     find_clean_game = fn target_split ->
       Enum.find_value(1..100, fn seed ->
-        if Dataset.split_for_deal("bears", seed, 4) == target_split do
+        if TeacherBridge.split_for_deal("bears", seed, 4) == target_split do
           {:ok, r} =
             PremeAgents.record(
               deck,
@@ -290,17 +182,12 @@ defmodule PremeMl.DatasetSplitTest do
 
       assert tb.status_counts == %{complete: 2}
 
-      ds = Dataset.extract_fixture([dir_a, dir_b], val_mod: 4, max_concurrency: 2)
-      assert ds.games == 2
-
       case expected do
         :train ->
           assert tb.train_rows != [] and tb.val_rows == []
-          assert ds.policy_train != [] and ds.policy_val == []
 
         :val ->
           assert tb.train_rows == [] and tb.val_rows != []
-          assert ds.policy_train == [] and ds.policy_val != []
       end
     end
   end

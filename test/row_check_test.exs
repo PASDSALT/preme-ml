@@ -126,7 +126,7 @@ end
 
 defmodule PremeMl.RowCheckTest do
   use ExUnit.Case
-  alias PremeMl.{Dataset, FixedGames, RecordingGate, RowCheck}
+  alias PremeMl.{FixedGames, RecordingGate, RowCheck}
   @tag :tmp_dir
   test "every row kind is independently checked before dataset admission", %{tmp_dir: dir} do
     suite = FixedGames.setup()
@@ -152,7 +152,7 @@ defmodule PremeMl.RowCheckTest do
       )
     end
 
-    assert_raise ArgumentError, ~r/row check/, fn -> Dataset.extract([dir]) end
+    assert_raise ArgumentError, ~r/row check/, fn -> RowCheck.require_batch!(dir) end
     games = RowCheck.check_batch!(dir, suite)
     kinds = MapSet.new(Enum.flat_map(games, &Map.keys(&1.kinds)))
 
@@ -189,15 +189,7 @@ defmodule PremeMl.RowCheckTest do
       end
     end
 
-    ds = Dataset.extract([dir], log?: false)
-    assert length(ds.sources) == 2
-    file = Path.join(dir, "fixture.etf")
-    digest = Preme.CardStore.snapshot_digest(elem(suite, 1)[:card_store])
-    Dataset.save!(ds, file)
-    assert Dataset.load!(file, digest) == ds
-    Dataset.save!(%{ds | sources: tl(ds.sources)}, file)
-    assert_raise ArgumentError, fn -> Dataset.load!(file, digest) end
     File.write!(hd(RowCheck.paths(dir)), "changed")
-    assert_raise ArgumentError, ~r/stale/, fn -> Dataset.extract([dir]) end
+    assert_raise ArgumentError, ~r/stale/, fn -> RowCheck.require_batch!(dir) end
   end
 end

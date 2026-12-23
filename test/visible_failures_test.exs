@@ -3,7 +3,7 @@ defmodule PremeMl.VisibleFailuresTest do
 
   import ExUnit.CaptureIO
 
-  alias PremeMl.{Bench, DeckLab, EntityBot, RecordingGate, RunLedger, Triage}
+  alias PremeMl.{Bench, DeckLab, RecordingGate, RunLedger, Triage}
 
   @tag :tmp_dir
   test "Bench reports failed game count and exception type + message", %{tmp_dir: _dir} do
@@ -435,14 +435,5 @@ defmodule PremeMl.VisibleFailuresTest do
     bad_mid_disc = Path.join(dir, "discoveries_mid_bad.jsonl")
     File.write!(bad_mid_disc, File.read!(disc_path) <> "{bad\n" <> "{\"also\":\"ok\"}\n")
     assert_raise Jason.DecodeError, fn -> Triage.read_discoveries(bad_mid_disc) end
-  end
-
-  test "EntityBot.blend_scorers raises on missing sub-scorer answer keys instead of fabricating defaults" do
-    incomplete = fn _req -> {:ok, %{"q_score" => %{}}} end
-    blended = EntityBot.blend_scorers([{incomplete, 1.0}])
-
-    assert_raise KeyError, fn ->
-      blended.(%{questions: %{"q_score" => %{"type" => "score"}}})
-    end
   end
 end

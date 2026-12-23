@@ -6,7 +6,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
   alias Preme.Playtest.Reproducer
   alias PremeAgents.Decks.Deck
   alias PremeAgents.Replay
-  alias PremeMl.{Dataset, RecordingGate}
+  alias PremeMl.{RecordingGate}
   alias PremeMl.NativeNN.TeacherBridge
 
   test "production revision allowlists are exact and distinct" do
@@ -914,48 +914,6 @@ defmodule PremeMl.D3BridgeAndGateTest do
       write_receipt!(p, replay, diag.card_store_digest, overrides)
       assert {:error, ^expected_err} = RecordingGate.load(p)
     end
-
-    # 4. Dataset.load!/1 refuses unstamped legacy dataset .etf files and older gate_version
-    legacy_ds_path = Path.join(dir, "legacy_ds.etf")
-    File.write!(legacy_ds_path, :erlang.term_to_binary(%{policy_train: [], value_train: []}))
-
-    assert_raise ArgumentError, ~r/unstamped legacy dataset/, fn ->
-      Dataset.load!(legacy_ds_path)
-    end
-
-    old_ver_path = Path.join(dir, "old_ver_ds.etf")
-    File.write!(old_ver_path, :erlang.term_to_binary(%{gate_version: 2, policy_train: []}))
-    assert_raise ArgumentError, ~r/gate_version=2/, fn -> Dataset.load!(old_ver_path) end
-
-    valid_ds_path = Path.join(dir, "valid_ds.etf")
-
-    :ok =
-      Dataset.save!(
-        %{
-          gate_version: RecordingGate.receipt_version(),
-          checked_replays: [receipt["sha256"]],
-          sources: [
-            %{
-              provenance: receipt["provenance"],
-              replay_sha256: receipt["sha256"],
-              store_digest: receipt["store_digest"]
-            }
-          ],
-          policy_train: []
-        },
-        valid_ds_path
-      )
-
-    assert %{gate_version: 4} = ds = Dataset.load!(valid_ds_path, receipt["store_digest"])
-    assert_raise ArgumentError, fn -> Dataset.load!(valid_ds_path, "wrong") end
-    [src] = ds.sources
-
-    Dataset.save!(
-      %{ds | sources: [put_in(src, [:provenance, "preme_rev"], "revoked")]},
-      valid_ds_path
-    )
-
-    assert_raise ArgumentError, fn -> Dataset.load!(valid_ds_path, receipt["store_digest"]) end
   end
 
   defp update_first_decision(replay, pred, fun) do

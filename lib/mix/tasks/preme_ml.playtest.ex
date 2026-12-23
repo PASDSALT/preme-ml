@@ -13,7 +13,6 @@ defmodule Mix.Tasks.PremeMl.Playtest do
       mix preme_ml.playtest \\
         --deck ../preme_tv/priv/decks/classics/2004-uw-control.yaml \\
         --against ../preme_tv/priv/decks/classics/2004-affinity.yaml \\
-        --pilot axon --model models/axon_v3.etf \\
         --pairs 20 --card-report
 
       # Compare paired-seed card swaps (A/B sideboard / maindeck tuning)
@@ -21,7 +20,6 @@ defmodule Mix.Tasks.PremeMl.Playtest do
         --deck my_deck.yaml \\
         --against opp1.yaml --against opp2.yaml \\
         --swap "Trygon Predator:2,Quench:2 -> Acidic Slime:2,Rancor:2" \\
-        --pilot entity --model models/entity_st_l.etf \\
         --pairs 16 --card-report
 
   ## Options
@@ -30,8 +28,7 @@ defmodule Mix.Tasks.PremeMl.Playtest do
     * `--deck PATH` — base decklist (`.yaml` or MTGO `.txt`)
     * `--against PATH` — opponent decklist (repeatable)
     * `--swap SPEC` — candidate swap in `"RemoveA:2,RemoveB:1 -> AddC:3"` syntax (repeatable)
-    * `--pilot KIND` — `heuristic` (default), `scholar`, `axon`, or `entity`
-    * `--model PATH` — saved `.etf` model path for `scholar`/`axon`/`entity` pilots
+    * `--pilot KIND` — `heuristic` (default)
     * `--preme-root PATH` — path to PREME checkout (defaults to `PREME_ROOT` or `../preme`)
     * `--pairs N` — mirror pairs per opponent (2 games/pair, default `10`)
     * `--seed N` — deterministic RNG base seed (default `500000`)
@@ -43,7 +40,7 @@ defmodule Mix.Tasks.PremeMl.Playtest do
   use Mix.Task
 
   alias PremeAgents.Decks
-  alias PremeMl.{AxonBot, BumblebeeBot, DeckLab, EntityBot, ScholarBot}
+  alias PremeMl.DeckLab
 
   @impl Mix.Task
   def run(argv) do
@@ -57,7 +54,6 @@ defmodule Mix.Tasks.PremeMl.Playtest do
           against: :keep,
           swap: :keep,
           pilot: :string,
-          model: :string,
           preme_root: :string,
           pairs: :integer,
           seed: :integer,
@@ -76,7 +72,7 @@ defmodule Mix.Tasks.PremeMl.Playtest do
     conc = Keyword.get(opts, :concurrency, 8)
     max_turns = Keyword.get(opts, :max_turns, 60)
     card_report? = Keyword.get(opts, :card_report, false)
-    pilot = build_pilot(Keyword.get(opts, :pilot, "heuristic"), Keyword.get(opts, :model))
+    pilot = build_pilot(Keyword.get(opts, :pilot, "heuristic"))
 
     {base_deck, gauntlet, setup} =
       if Keyword.get(opts, :demo, false) do
@@ -204,48 +200,10 @@ defmodule Mix.Tasks.PremeMl.Playtest do
     end)
   end
 
-  defp build_pilot("heuristic", _model_path) do
+  defp build_pilot("heuristic") do
     %{name: "Heuristic", model: "heuristic", backend: :heuristic, client_opts: []}
   end
 
-  defp build_pilot("scholar", model_path) do
-    path = model_path || Mix.raise("--model PATH required for --pilot scholar")
-    bundle = ScholarBot.load!(path)
-
-    %{
-      name: "Scholar",
-      model: "preme-ml/scholar",
-      backend: :local,
-      client_opts: [local_scorer: ScholarBot.scorer(bundle)]
-    }
-  end
-
-  defp build_pilot("axon", model_path) do
-    path = model_path || Mix.raise("--model PATH required for --pilot axon")
-    rt = path |> AxonBot.load!() |> AxonBot.compile_runtime()
-
-    %{
-      name: "Axon",
-      model: "preme-ml/axon",
-      backend: :local,
-      client_opts: [local_scorer: AxonBot.scorer(rt)]
-    }
-  end
-
-  defp build_pilot("entity", model_path) do
-    path = model_path || Mix.raise("--model PATH required for --pilot entity")
-    enc = BumblebeeBot.load_encoder(batch_size: 32, sequence_length: 80)
-    rt = path |> EntityBot.load!() |> EntityBot.compile_runtime(enc)
-
-    %{
-      name: "EntityBot",
-      model: "preme-ml/entity",
-      backend: :local,
-      client_opts: [local_scorer: EntityBot.scorer(rt)]
-    }
-  end
-
-  defp build_pilot(other, _),
-    do:
-      Mix.raise("Unsupported --pilot #{inspect(other)} (expected heuristic|scholar|axon|entity)")
+  defp build_pilot(other),
+    do: Mix.raise("Unsupported pilot #{inspect(other)} (expected heuristic)")
 end

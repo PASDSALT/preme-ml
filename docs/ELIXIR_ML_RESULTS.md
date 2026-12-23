@@ -1,3 +1,5 @@
+> Historical results. See commit `ea179ca` for the retired implementation.
+
 # Elixir ML Game-AI Ladder, Rung 7 Entity-Link Transformers, Pure RL & DeckLab for PREME (*Magic: The Gathering*)
 
 > **Historical & unreliable results notice:** All win rates, validation metrics, and ablation tables in this document are **historical and unreliable** and should not be used as a baseline. They were generated from earlier recordings predating `preme-agents` `a028278`/`c7e048e` (which had missing combat history, label misalignment, and split leakage across mirrored deals), with a `1 + 4p` score-scale bug, and using search/RL modules (`ismcts_bot.ex`, `mcts_bot.ex`, `pure_rl.ex`, `self_play.ex`) whose lookahead had silent failures. Those retired modules have been removed from `lib/` and remain available in git at commit `b2c6209`.

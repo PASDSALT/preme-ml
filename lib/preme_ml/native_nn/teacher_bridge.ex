@@ -12,7 +12,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
       divergence).
     * Matches choice answers strictly by `chosen_key` (including inside
       `sub_decisions`) and reads full distributions from `choice_probabilities`
-      via `PremeMl.NativeState.choice_probabilities/2` — never falling back to
+      via `PremeMl.NativeNN.TeacherBridge.choice_probabilities/2` — never falling back to
       display labels or the 8-item display shortlist.
     * Handles `metric: :yes_no` directly from recorded `yes_answer` / `yes_prob`
       (`:mulligan`, `:confirm_may`, `:choose_kicker`, `:choose_buyback`,
@@ -20,15 +20,47 @@ defmodule PremeMl.NativeNN.TeacherBridge do
     * Decomposes joint combat distributions (`:attackers`, `:blockers`) into `Native`
       sequential per-creature steps via exact chain-rule conditionals
       `P(a_i | assigned_{<i})`.
-    * Splits strictly by deal `(matchup_id, seed)` via `PremeMl.Dataset.split_for_deal/3`,
+    * Splits strictly by deal `(matchup_id, seed)` via `PremeMl.NativeNN.TeacherBridge.split_for_deal/3`,
       so mirrored games of the same deal (even across different folders) always land
       on the same side of `:train` vs `:val`.
   """
 
-  alias PremeMl.Dataset
   alias PremeMl.RecordingGate
   alias PremeMl.Native.State
-  alias PremeMl.NativeState
+
+  @doc """
+  Deterministic deal-level split (`:train` or `:val`) keyed strictly by
+  `(matchup_id, seed)` so both mirrored games of a deal (and any duplicate runs
+  of the same deal across folders) always land on the same side.
+  """
+  def split_for_deal(matchup_id, seed, val_mod \\ 10)
+      when is_integer(val_mod) and val_mod > 0 do
+    if :erlang.phash2({matchup_id, seed}, val_mod) == 0, do: :val, else: :train
+  end
+
+  @doc """
+  Recover probabilities by option key from `choice_probabilities` using the
+  original indexed engine items. Handles duplicate display labels and decisions
+  with more than 8 options. Refuses partial, malformed, negative, or zero-sum maps.
+  """
+  def choice_probabilities(items, probs) when is_list(items) and is_map(probs) do
+    keys = Enum.map(items, &elem(&1, 0))
+
+    if length(items) > 1 and
+         length(Enum.uniq(keys)) == length(items) and
+         map_size(probs) == length(items) and
+         Enum.all?(keys, fn k ->
+           p = Map.get(probs, k)
+           is_number(p) and p >= 0 and p <= 1
+         end) and
+         Enum.sum(Map.values(probs)) > 0 do
+      {:ok, Map.take(probs, keys)}
+    else
+      :ambiguous
+    end
+  end
+
+  def choice_probabilities(_, _), do: :ambiguous
 
   @doc """
   Extracts native v2 training & validation rows from a list of `.json.gz` replay
@@ -42,7 +74,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
     * `:include_substituted?` — include decisions flagged `substituted?: true` or
       with non-nil `recovery` metadata (default `false`, excluding substituted
       decisions from imitation labels by default)
-    * `:val_mod` — hash modulo for validation split (default `10`, shared with `PremeMl.Dataset`)
+    * `:val_mod` — hash modulo for validation split (default `10`)
   """
   def extract_replays(paths, {matches, setup}, opts \\ []) when is_list(paths) do
     teachers = Keyword.get(opts, :teachers, :all)
@@ -370,7 +402,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
   defp extract_one(path, matches, setup, teachers, include_substituted?, digest, val_mod) do
     case RecordingGate.load_source(path, digest) do
       {:ok, r, source} ->
-        split = Dataset.split_for_deal(r.matchup_id, r.seed, val_mod)
+        split = split_for_deal(r.matchup_id, r.seed, val_mod)
         winner = get_in(r, [:result, :winner_player_id])
         outcome = get_in(r, [:result, :outcome])
         total_decs = Enum.count(Map.get(r, :beats, []), &is_map(Map.get(&1, :decision)))
@@ -1117,7 +1149,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
   defp choice_key_probs(items, _d) when length(items) < 2, do: {:skip, :trivial_choice}
 
   defp choice_key_probs(items, %{choice_probabilities: probs}) when is_map(probs) do
-    case NativeState.choice_probabilities(items, probs) do
+    case choice_probabilities(items, probs) do
       {:ok, key_probs} -> {:ok, key_probs}
       :ambiguous -> {:skip, :alignment_mismatch}
     end

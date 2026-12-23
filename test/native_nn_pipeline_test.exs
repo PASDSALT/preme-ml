@@ -32,11 +32,11 @@ defmodule PremeMl.NativeNNPipelineTest do
     {store, [{"synthetic-mirror", %{a: deck, b: deck}}]}
   end
 
-  test "Dataset.split_for_deal keeps identical (matchup_id, seed) deals together and populates both splits" do
+  test "TeacherBridge.split_for_deal keeps identical (matchup_id, seed) deals together and populates both splits" do
     splits =
       for seed <- 1..200 do
-        s1 = PremeMl.Dataset.split_for_deal("1998-draw-go-vs-white-weenie", seed)
-        s2 = PremeMl.Dataset.split_for_deal("1998-draw-go-vs-white-weenie", seed)
+        s1 = PremeMl.NativeNN.TeacherBridge.split_for_deal("1998-draw-go-vs-white-weenie", seed)
+        s2 = PremeMl.NativeNN.TeacherBridge.split_for_deal("1998-draw-go-vs-white-weenie", seed)
         assert s1 == s2
         s1
       end
