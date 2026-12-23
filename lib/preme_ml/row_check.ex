@@ -373,7 +373,8 @@ defmodule PremeMl.RowCheck do
     valid =
       rq.kind == kind and
         row.value_target == if(winner == a.player_id, do: 1.0, else: 0.0) and
-        row.answer == answer and row.selected >= 0 and
+        row.answer == answer and is_integer(row.selected) and row.selected >= 0 and
+        row.selected < length(rq.actions) and
         Enum.fetch!(rq.actions, row.selected) == answer and
         length(rq.actions) == map_size(choices) and
         Enum.sort(rq.actions) == Enum.sort(Map.keys(choices)) and

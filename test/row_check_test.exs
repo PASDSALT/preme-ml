@@ -230,8 +230,79 @@ defmodule PremeMl.RowCheckTest do
       end
     end
 
+    rows = [row | rest]
+    id = hd(Map.keys(row.request.state.nodes))
+    player = row.request.state.viewer
+
+    roots = %{
+      row: [],
+      request: [:request],
+      state: [:request, :state],
+      player: [:request, :state, :players, player],
+      object: [:request, :state, :nodes, id]
+    }
+
+    for {group, fields} <- RowCheck.compared_fields(), key <- fields do
+      path = roots[group] ++ [key]
+
+      bad =
+        case key do
+          :probabilities -> Enum.reverse(row.probabilities)
+          :selected -> -1
+          :actions -> []
+          k when k in [:players, :nodes] -> %{}
+          :edges -> [{99, :attached_to, {:object, 1}}]
+          _ -> :bad
+        end
+
+      assert_raise RuntimeError, fn ->
+        RowCheck.check!(bundle, replay, store, [put_in(row, path, bad) | rest])
+      end
+    end
+
+    i =
+      Enum.find_index(
+        rows,
+        &(&1.request.kind in [:declare_attackers, :declare_blockers] and
+            &1.request.assigned != %{})
+      )
+
+    assert is_integer(i)
+
+    for key <- [:source, :assigned] do
+      bad = List.update_at(rows, i, &put_in(&1, [:request, key], :bad))
+      assert_raise RuntimeError, fn -> RowCheck.check!(bundle, replay, store, bad) end
+    end
+
+    changed =
+      update_in(bundle.attempts, &List.update_at(&1, 0, fn a -> %{a | outcome: :wrong} end))
+
+    assert_raise RuntimeError, ~r/attempt diverged/, fn ->
+      RowCheck.check!(changed, replay, store, rows)
+    end
+
     File.write!(hd(RowCheck.paths(dir)), "changed")
     assert_raise ArgumentError, ~r/stale/, fn -> RowCheck.load_fixture!(dir, store) end
+
+    # Mismatch the bridge's label with the raw teacher answer without affecting game actions.
+    bad =
+      update_in(replay.beats, fn beats ->
+        Enum.map(beats, fn
+          %{decision: %{kind: :mulligan} = d} = beat -> %{beat | decision: %{d | yes_prob: 0.5}}
+          beat -> beat
+        end)
+      end)
+
+    {:ok, _} = PremeAgents.Replay.save!(bad, path)
+    bundle = put_in(bundle.meta.replay_sha256, RecordingGate.fingerprint(File.read!(path)))
+    File.write!(bundle_path, :erlang.term_to_binary(bundle))
+
+    assert_raise RuntimeError, ~r/wrong mulligan_decision/, fn ->
+      RowCheck.check_fixture_batch!(dir, suite)
+    end
+
+    for file <- ["checked-rows.etf", "row-check.json"],
+        do: refute(File.exists?(Path.join(dir, file)))
   end
 
   test "an attached Aura keeps otherwise equal attackers distinct" do
