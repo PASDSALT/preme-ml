@@ -46,14 +46,21 @@ defmodule PremeMl.TeacherBridgeTest do
     File.mkdir_p!(Path.dirname(path))
     {:ok, _} = Replay.save!(replay, path)
     sha = :crypto.hash(:sha256, File.read!(path)) |> Base.encode16(case: :lower)
+    %{preme: [preme_rev | _], preme_agents: [agents_rev | _]} = RecordingGate.approved_revisions()
 
     File.write!(
       path <> ".verification.json",
       Jason.encode!(%{
-        version: 2,
+        version: RecordingGate.receipt_version(),
         status: "verified",
         sha256: sha,
-        store_digest: store_digest
+        store_digest: store_digest,
+        provenance: %{
+          "preme_rev" => preme_rev,
+          "preme_dirty" => false,
+          "preme_agents_rev" => agents_rev,
+          "preme_agents_dirty" => false
+        }
       })
     )
 
@@ -158,7 +165,8 @@ defmodule PremeMl.TeacherBridgeTest do
         game_id: replay.id,
         matchup_id: replay.matchup_id,
         discovery_source: :game_first,
-        card_store_digest: diag.card_store_digest
+        card_store_digest: diag.card_store_digest,
+        provenance: diag.provenance
       })
 
     assert :ok = RecordingGate.certify(path, bundle, setup[:card_store], replay)
@@ -225,7 +233,7 @@ defmodule PremeMl.TeacherBridgeTest do
     cases = [
       {:kind, update_decision_at(replay, first_choice, &%{&1 | kind: :priority})},
       {:kind, update_decision_at(replay, first_choice, &%{&1 | player_id: "wrong-seat"})},
-      {:unindexed, update_decision_at(replay, first_mulligan, &%{&1 | metric: :probability})},
+      {:metric, update_decision_at(replay, first_mulligan, &%{&1 | metric: :probability})},
       {:multi,
        update_decision_at(replay, first_choice, fn d ->
          [pr] = d.prompt_requests
@@ -243,20 +251,12 @@ defmodule PremeMl.TeacherBridgeTest do
          [pr] = d.prompt_requests
          %{d | prompt_requests: [%{pr | observation: pr.observation <> "\nDRIFT"}]}
        end)},
-      {:missing,
-       update_decision_at(replay, first_choice, fn d ->
-         %{d | options: Enum.map(d.options, &Map.put(&1, :chosen?, false))}
-       end)},
-      {:missing,
-       update_decision_at(replay, first_choice, fn d ->
-         %{
-           d
-           | options:
-               Enum.map(d.options, fn opt ->
-                 if opt.chosen?, do: %{opt | label: "Nonexistent choice"}, else: opt
-               end)
-         }
-       end)},
+      {:missing_chosen_key,
+       update_decision_at(replay, first_choice, &Map.delete(&1, :chosen_key))},
+      {:unknown_chosen_key,
+       update_decision_at(replay, first_choice, &Map.put(&1, :chosen_key, "nonexistent_key"))},
+      {:missing_yes_answer,
+       update_decision_at(replay, first_mulligan, &Map.delete(&1, :yes_answer))},
       {:extra, drop_last_prompted_decision(replay)},
       {:fallback, update_decision_at(replay, first_choice, &%{&1 | fallback?: true})},
       {:partial,
@@ -604,15 +604,8 @@ defmodule PremeMl.TeacherBridgeTest do
         if r.result.outcome == "win" and has_single_score_target?, do: {:ok, r}
       end)
 
-    # Align kind and metric so check_kind & check_indexed pass and build_replay_answer hits :other.
-    up2_for_other =
-      update_decision_at(
-        up2_replay,
-        &(&1.kind == :targets and &1.metric == :score),
-        &%{&1 | kind: :choose_targets, metric: :yes_no}
-      )
-
-    up2_path = write_verified_replay(dir, "up2_other", up2_for_other, digest)
+    # pick_targets_by_score now emits req.kind == :targets (matching d.kind), so build_replay_answer hits :other directly.
+    up2_path = write_verified_replay(dir, "up2_other", up2_replay, digest)
 
     up2_out =
       TeacherBridge.extract_replays([up2_path], {[{"up2-match", up2_deck, bear_deck}], setup},
@@ -651,7 +644,7 @@ defmodule PremeMl.TeacherBridgeTest do
       )
       |> update_decision_at(
         &(&1.kind == :mulligan),
-        &%{&1 | options: Enum.map(&1.options, fn o -> Map.put(o, :prob, nil) end)}
+        &Map.put(&1, :yes_prob, nil)
       )
 
     mod_path = write_verified_replay(dir, "skip_reasons", m_replay, digest)

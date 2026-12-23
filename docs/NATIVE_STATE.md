@@ -45,12 +45,12 @@ original instructions when available. Indexed source links resolve
 same-name copies by ID. Keywords are sorted to make embeddings stable
 across processes.
 
-Old recordings lack these fields. The compatibility path for unkeyed
-choices is approximate and can mislabel similar attack plans. For new
-training, check for keyed distributions in the actual recording.
-When reconstructing old games, first verify matching observations and
-questions. Use `NativeState.labels/2` only with the corresponding indexed
-engine items. Discard ambiguous, incomplete or diverged decisions.
+Old recordings lack these fields and are refused by `PremeMl.RecordingGate`.
+Choice alignment uses `choice_probabilities` keyed to prompt criteria
+(`PremeMl.NativeState.choice_probabilities/2` and `PremeMl.Dataset.align_choice/2`)
+and never falls back to display-label matching. Yes/no decisions use recorded
+`yes_answer` and `yes_prob` directly. Discard ambiguous, incomplete or diverged
+decisions.
 
 These fixes change model inputs. Regenerate training examples and
 evaluate old checkpoints before comparing them to prior benchmarks.

@@ -97,10 +97,11 @@ Requires Elixir 1.20, Erlang/OTP 29, and Git. EXLA is configured in [config/conf
 
 ### Run the offline test suite (no replays, card data, GPU, or API keys needed)
 
+Requires a local PREME checkout at commit `62ccc6f` or later via `PREME_PATH` (and local `preme-agents` via `PREME_AGENTS_PATH`); the GitHub `ref:` pins in `mix.exs` / `native/mix.exs` stay unchanged until those commits are published, and `preme-ml` fails at application startup if given an older PREME.
+
 ```sh
-mix deps.get --check-locked
-mix format --check-formatted
-mix test --warnings-as-errors
+PREME_PATH=../preme PREME_AGENTS_PATH=../preme-agents mix format --check-formatted
+PREME_PATH=../preme PREME_AGENTS_PATH=../preme-agents MIX_ENV=test mix test --warnings-as-errors
 ```
 
 This runs the offline test suite: verifying hidden-information legality (including face-down morph masking and sort-order invariance), deal-level train/val splits, skip-reason accounting, `TeacherBridge` divergence rejection, compiling and running Scholar, Axon, Bumblebee, EntityBot, and Rung 7 `EntityLinkBot` models, `NativeNN` training/search/self-play, and end-to-end `DeckLab` playtesting, 17Lands card-impact telemetry, and greedy tuning.

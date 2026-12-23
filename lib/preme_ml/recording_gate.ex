@@ -1,12 +1,39 @@
 defmodule PremeMl.RecordingGate do
   @moduledoc """
   Verify trusted local v4 bundles once, before admitting the paired replay to training.
-  The adjacent JSON receipt binds the result to the exact compressed replay bytes.
+  The adjacent JSON receipt binds the result to the exact compressed replay bytes
+  and records the exact `preme` and `preme-agents` provenance that created it.
   Receipts are local cache entries, not authentication for third-party recordings.
+
+  Approved revisions are kept in one place (`@approved_preme_revs` and
+  `@approved_preme_agents_revs`). Recordings without a provenance stamp, made from
+  a dirty checkout, from an unapproved revision, or carrying an older receipt
+  version are refused with an explicit reason.
   """
   alias Preme.Playtest.Reproducer
   alias PremeAgents.Replay
-  @receipt_version 2
+
+  @receipt_version 3
+
+  # Single source of truth for revisions admitted to training datasets.
+  @approved_preme_revs [
+    "62ccc6f53d511c285cc3b13335c304ce1cdeea04"
+  ]
+
+  @approved_preme_agents_revs [
+    "dcb452881902a9986a0f3783ea5e5d70dce37342"
+  ]
+
+  @spec receipt_version() :: pos_integer()
+  def receipt_version, do: @receipt_version
+
+  @spec approved_revisions() :: %{preme: [String.t()], preme_agents: [String.t()]}
+  def approved_revisions do
+    %{
+      preme: @approved_preme_revs,
+      preme_agents: @approved_preme_agents_revs
+    }
+  end
 
   def certify(path, bundle_path, store, expected \\ nil) do
     bytes = File.read!(path)
@@ -15,12 +42,13 @@ defmodule PremeMl.RecordingGate do
 
     receipt =
       case result do
-        {:ok, store_digest} ->
+        {:ok, store_digest, prov} ->
           %{
             version: @receipt_version,
             sha256: digest,
             status: "verified",
-            store_digest: store_digest
+            store_digest: store_digest,
+            provenance: serialize_provenance(prov)
           }
 
         {:error, why} ->
@@ -33,31 +61,114 @@ defmodule PremeMl.RecordingGate do
       end
 
     File.write!(path <> ".verification.json", Jason.encode!(receipt))
-    if match?({:ok, _}, result), do: :ok, else: result
+    if match?({:ok, _, _}, result), do: :ok, else: result
   end
 
   def load(path, store_digest \\ nil) do
     with {:ok, raw} <- File.read(path <> ".verification.json"),
          {:ok, receipt} <- Jason.decode(raw),
+         :ok <- check_receipt_status(receipt),
+         :ok <- check_receipt_version(receipt),
          %{
-           "version" => @receipt_version,
-           "status" => "verified",
            "sha256" => hash,
            "store_digest" => store
          }
-         when is_binary(store) <- receipt,
+         when is_binary(hash) and is_binary(store) <- receipt,
+         :ok <- check_receipt_provenance(Map.get(receipt, "provenance")),
          :ok <- require_match(is_nil(store_digest) or store_digest == store, :store_mismatch),
          {:ok, bytes} <- File.read(path),
          :ok <- require_match(hash == fingerprint(bytes), :changed_replay) do
       Replay.decode(bytes)
     else
-      %{"status" => "rejected", "reason" => why} -> {:error, {:rejected, why}}
       {:error, :enoent} -> {:error, :missing_verification}
       {:error, _} = err -> err
       _ -> {:error, :invalid_verification}
     end
   rescue
     e -> {:error, {:unreadable_replay, e.__struct__, Exception.message(e)}}
+  end
+
+  @doc false
+  def check_provenance(prov, replay_prov \\ nil)
+
+  def check_provenance(
+        %{
+          preme_rev: preme_rev,
+          preme_dirty?: preme_dirty?,
+          preme_agents_rev: agents_rev,
+          preme_agents_dirty?: agents_dirty?
+        } = prov,
+        replay_prov
+      )
+      when is_binary(preme_rev) and is_boolean(preme_dirty?) and
+             is_binary(agents_rev) and is_boolean(agents_dirty?) do
+    cond do
+      not is_nil(replay_prov) and replay_prov != prov ->
+        {:error, :provenance_mismatch}
+
+      preme_dirty? ->
+        {:error, :dirty_preme}
+
+      agents_dirty? ->
+        {:error, :dirty_preme_agents}
+
+      preme_rev not in @approved_preme_revs ->
+        {:error, {:unapproved_preme_revision, preme_rev}}
+
+      agents_rev not in @approved_preme_agents_revs ->
+        {:error, {:unapproved_preme_agents_revision, agents_rev}}
+
+      true ->
+        :ok
+    end
+  end
+
+  def check_provenance(_, _), do: {:error, :missing_provenance}
+
+  defp check_receipt_status(%{"status" => "verified"}), do: :ok
+
+  defp check_receipt_status(%{"status" => "rejected", "reason" => why}),
+    do: {:error, {:rejected, why}}
+
+  defp check_receipt_status(_), do: {:error, :invalid_verification}
+
+  defp check_receipt_version(%{"version" => @receipt_version}), do: :ok
+
+  defp check_receipt_version(%{"version" => v}) when is_integer(v),
+    do: {:error, {:outdated_verification, v}}
+
+  defp check_receipt_version(_), do: {:error, :invalid_verification}
+
+  defp check_receipt_provenance(%{
+         "preme_rev" => preme_rev,
+         "preme_dirty" => preme_dirty?,
+         "preme_agents_rev" => agents_rev,
+         "preme_agents_dirty" => agents_dirty?
+       })
+       when is_binary(preme_rev) and is_boolean(preme_dirty?) and
+              is_binary(agents_rev) and is_boolean(agents_dirty?) do
+    check_provenance(%{
+      preme_rev: preme_rev,
+      preme_dirty?: preme_dirty?,
+      preme_agents_rev: agents_rev,
+      preme_agents_dirty?: agents_dirty?
+    })
+  end
+
+  defp check_receipt_provenance(_), do: {:error, :missing_provenance}
+
+  defp serialize_provenance(%{
+         preme_rev: preme_rev,
+         preme_dirty?: preme_dirty?,
+         preme_agents_rev: agents_rev,
+         preme_agents_dirty?: agents_dirty?
+       }) do
+    %{
+      "preme_rev" => preme_rev,
+      "preme_dirty" => preme_dirty?,
+      "preme_agents_rev" => agents_rev,
+      "preme_agents_dirty" => agents_dirty?
+    }
   end
 
   defp fingerprint(bytes),
@@ -68,6 +179,7 @@ defmodule PremeMl.RecordingGate do
 
   defp verify(bytes, bundle_path, store, expected) do
     b = bundle_path |> File.read!() |> :erlang.binary_to_term()
+    prov = get_in(b, [:meta, :provenance])
 
     with {:ok, r} <- Replay.decode(bytes),
          :ok <-
@@ -78,6 +190,7 @@ defmodule PremeMl.RecordingGate do
            ),
          :ok <-
            require_match(b.version == 4 and is_binary(b.meta.card_store_digest), :unversioned),
+         :ok <- check_provenance(prov, Map.get(r, :provenance)),
          :ok <-
            require_match(
              r.id == b.meta.game_id and r.matchup_id == b.meta.matchup_id and r.seed == b.seed,
@@ -106,9 +219,8 @@ defmodule PremeMl.RecordingGate do
              :length
            ),
          :ok <- align(r, b.attempts),
-         {:clean, steps} when steps == b.steps <- Reproducer.verify_bundle(bundle_path, store),
-         :ok <- PremeMl.Native.Verification.check_mana_rollbacks(store, b) do
-      {:ok, b.meta.card_store_digest}
+         {:clean, steps} when steps == b.steps <- Reproducer.verify_bundle(bundle_path, store) do
+      {:ok, b.meta.card_store_digest, prov}
     else
       {:error, _} = error -> error
       other -> {:error, {:replay_failed, other}}

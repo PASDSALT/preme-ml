@@ -10,6 +10,12 @@ defmodule PremeNative.MixProject do
     ]
   end
 
+  def application do
+    [
+      mod: {PremeMl.Native.Application, []}
+    ]
+  end
+
   defp preme_dependency do
     case System.get_env("PREME_PATH") do
       path when is_binary(path) and path != "" ->

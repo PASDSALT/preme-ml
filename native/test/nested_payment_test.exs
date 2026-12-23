@@ -122,19 +122,34 @@ defmodule PremeMl.Native.NestedPaymentTest do
 
     {:cancelled, rollback} = List.last(attempts).outcome
     assert rollback.root_attempt == 1
+    assert rollback.rolled_back_attempts == [1, 2, 3, 4, 6]
 
-    check = fn root ->
-      records =
-        List.update_at(attempts, -1, &%{&1 | outcome: {:cancelled, %{root_attempt: root}}})
+    # Preme.Playtest.Session now tracks activation IDs directly and Reproducer.verify_bundle
+    # compares exact :outcome (both root_attempt and rolled_back_attempts) on every attempt.
+    # Replaying through Session with a tampered root_attempt or rolled_back_attempts diverges.
+    {replayed_attempts, {^done, _}} =
+      Enum.map_reduce(actions, {state, Preme.Playtest.Session.new()}, fn {pid, action},
+                                                                         {g, session} ->
+        {{:ok, next, _}, record, updated} =
+          Preme.Playtest.Session.run(session, g, pid, action, card_store: store, source: :policy)
 
-      PremeMl.Native.Verification.check_prefix(state, store, records)
-    end
+        {record, {next, updated}}
+      end)
 
-    assert :ok = PremeMl.Native.Verification.check_prefix(state, store, attempts)
+    assert List.last(replayed_attempts).outcome == List.last(attempts).outcome
 
-    assert :ok = check.(1)
+    tampered_root =
+      List.update_at(attempts, -1, fn rec ->
+        %{rec | outcome: {:cancelled, %{rollback | root_attempt: 3}}}
+      end)
 
-    assert {:error, {:mana_rollback_mismatch, {6, 3, {:activate_mana_ability, ^oid, {:line, 1}}}}} =
-             check.(3)
+    refute List.last(replayed_attempts).outcome == List.last(tampered_root).outcome
+
+    tampered_children =
+      List.update_at(attempts, -1, fn rec ->
+        %{rec | outcome: {:cancelled, %{rollback | rolled_back_attempts: [1, 6]}}}
+      end)
+
+    refute List.last(replayed_attempts).outcome == List.last(tampered_children).outcome
   end
 end

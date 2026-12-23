@@ -13,6 +13,7 @@ defmodule PremeMl.MixProject do
 
   def application do
     [
+      mod: {PremeMl.Application, []},
       extra_applications: [:logger, :crypto]
     ]
   end

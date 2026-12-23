@@ -7,13 +7,14 @@ weights absent from the application path.
 
 ## Run a complete example
 
+Requires a local PREME checkout at commit `62ccc6f` or later via `PREME_PATH` (the GitHub `ref:` pin in `native/mix.exs` stays unchanged until `62ccc6f` is published; `preme_native` fails at application startup if given an older PREME).
+
 From the repository root, run the following commands.
 
 ```sh
 cd native
-mix deps.get
-mix test
-mix run examples/play.exs
+PREME_PATH=../../preme mix test
+PREME_PATH=../../preme mix run examples/play.exs
 ```
 
 [The example](examples/play.exs) builds a synthetic card store, records

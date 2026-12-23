@@ -466,9 +466,23 @@ defmodule PremeMl.PhaseBTest do
     # Synthetic receipt isolates the label filters. Real v4 verification is covered by BenchRecordingTest.
     hash = :crypto.hash(:sha256, File.read!(replay_path)) |> Base.encode16(case: :lower)
 
+    %{preme: [preme_rev | _], preme_agents: [agents_rev | _]} =
+      PremeMl.RecordingGate.approved_revisions()
+
     File.write!(
       replay_path <> ".verification.json",
-      Jason.encode!(%{version: 2, status: "verified", sha256: hash, store_digest: "fixture"})
+      Jason.encode!(%{
+        version: PremeMl.RecordingGate.receipt_version(),
+        status: "verified",
+        sha256: hash,
+        store_digest: "fixture",
+        provenance: %{
+          "preme_rev" => preme_rev,
+          "preme_dirty" => false,
+          "preme_agents_rev" => agents_rev,
+          "preme_agents_dirty" => false
+        }
+      })
     )
 
     ds_default = Dataset.extract([run_dir])

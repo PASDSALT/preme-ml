@@ -5,7 +5,7 @@ defmodule PremeMl.DatasetSplitTest do
   alias Preme.Deck.Pool
   alias PremeAgents.Decks.Deck
   alias PremeAgents.Replay
-  alias PremeMl.{Bench, Dataset}
+  alias PremeMl.{Bench, Dataset, RecordingGate}
   alias PremeMl.NativeNN.TeacherBridge
 
   defp synthetic_replay(matchup_id, game_id, seed) do
@@ -90,9 +90,22 @@ defmodule PremeMl.DatasetSplitTest do
     {:ok, _} = Replay.save!(replay, path)
     sha = :crypto.hash(:sha256, File.read!(path)) |> Base.encode16(case: :lower)
 
+    %{preme: [preme_rev | _], preme_agents: [agents_rev | _]} = RecordingGate.approved_revisions()
+
     File.write!(
       path <> ".verification.json",
-      Jason.encode!(%{version: 2, status: "verified", sha256: sha, store_digest: store_digest})
+      Jason.encode!(%{
+        version: RecordingGate.receipt_version(),
+        status: "verified",
+        sha256: sha,
+        store_digest: store_digest,
+        provenance: %{
+          "preme_rev" => preme_rev,
+          "preme_dirty" => false,
+          "preme_agents_rev" => agents_rev,
+          "preme_agents_dirty" => false
+        }
+      })
     )
 
     path

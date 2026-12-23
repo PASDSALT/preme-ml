@@ -5,8 +5,19 @@ defmodule PremeMl.DatasetCountsTest do
 
   alias Preme.{CardDefinition, CardStore, ManaCost}
   alias PremeAgents.Replay
-  alias PremeMl.Dataset
+  alias PremeMl.{Dataset, RecordingGate}
   alias PremeMl.NativeNN.{ExpertIteration, Runtime, Trainer}
+
+  defp approved_receipt_provenance do
+    %{preme: [preme_rev | _], preme_agents: [agents_rev | _]} = RecordingGate.approved_revisions()
+
+    %{
+      "preme_rev" => preme_rev,
+      "preme_dirty" => false,
+      "preme_agents_rev" => agents_rev,
+      "preme_agents_dirty" => false
+    }
+  end
 
   defp base_proj(turn \\ 3) do
     %{
@@ -69,6 +80,8 @@ defmodule PremeMl.DatasetCountsTest do
         kind: :mulligan,
         metric: :yes_no,
         fallback?: false,
+        yes_answer: true,
+        yes_prob: 0.9,
         prompt_requests: [
           %{
             observation: "Turn 0",
@@ -123,7 +136,13 @@ defmodule PremeMl.DatasetCountsTest do
 
     File.write!(
       path <> ".verification.json",
-      Jason.encode!(%{version: 2, status: "verified", sha256: sha, store_digest: "fixture"})
+      Jason.encode!(%{
+        version: RecordingGate.receipt_version(),
+        status: "verified",
+        sha256: sha,
+        store_digest: "fixture",
+        provenance: approved_receipt_provenance()
+      })
     )
 
     path
@@ -208,8 +227,8 @@ defmodule PremeMl.DatasetCountsTest do
       make_beat(12, missing_opts_choice),
       make_beat(13, out_of_range_choice),
       make_beat(14, bad_align_choice),
-      make_beat(15, good_noul_dec(%{options: []})),
-      make_beat(16, good_noul_dec(%{options: [%{label: "Decline", prob: 0.4, chosen?: true}]})),
+      make_beat(15, good_noul_dec() |> Map.delete(:yes_prob)),
+      make_beat(16, good_noul_dec(%{yes_prob: nil})),
       make_beat(17, good_choice_dec(%{metric: :score})),
       make_beat(18, good_choice_dec(%{backend: :jev}))
     ]
@@ -237,11 +256,10 @@ defmodule PremeMl.DatasetCountsTest do
     assert ds.skipped[:play_draw] == 1
     assert ds.skipped[:missing_prompt] == 1
     assert ds.skipped[:prompt_mismatch] == 1
-    # missing_opts_choice + empty-options noul
-    assert ds.skipped[:missing_options] == 2
+    assert ds.skipped[:missing_options] == 1
     assert ds.skipped[:option_count_out_of_range] == 1
-    # bad_align_choice + noul without yes option
-    assert ds.skipped[:alignment_mismatch] == 2
+    assert ds.skipped[:alignment_mismatch] == 1
+    assert ds.skipped[:missing_yes_probability] == 2
     assert ds.skipped[:unsupported_metric] == 1
     assert ds.skipped[:filtered_backend] == 1
 
@@ -303,7 +321,13 @@ defmodule PremeMl.DatasetCountsTest do
 
     File.write!(
       draw_path <> ".verification.json",
-      Jason.encode!(%{version: 2, status: "verified", sha256: sha, store_digest: "fixture"})
+      Jason.encode!(%{
+        version: RecordingGate.receipt_version(),
+        status: "verified",
+        sha256: sha,
+        store_digest: "fixture",
+        provenance: approved_receipt_provenance()
+      })
     )
 
     # 3. Unreadable corrupt gzip replay (rejected with unknown decision count)
@@ -313,7 +337,13 @@ defmodule PremeMl.DatasetCountsTest do
 
     File.write!(
       bad_path <> ".verification.json",
-      Jason.encode!(%{version: 2, status: "verified", sha256: bad_sha, store_digest: "fixture"})
+      Jason.encode!(%{
+        version: RecordingGate.receipt_version(),
+        status: "verified",
+        sha256: bad_sha,
+        store_digest: "fixture",
+        provenance: approved_receipt_provenance()
+      })
     )
 
     output =

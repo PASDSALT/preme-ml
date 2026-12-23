@@ -113,21 +113,36 @@ defmodule PremeMl.NativeStateTest do
       assert :skip = Dataset.align_choice(crit, %{trace | choice_probabilities: bad})
     end
 
-    assert {:ok, [{"Pass priority", 1.0}]} =
+    assert :skip =
              Dataset.align_choice(%{"k" => "Pass priority"}, %{
                options: [%{label: "Pass priority", prob: 1.0}]
              })
   end
 
-  test "recovery aligns unique labels only" do
-    items = request().items
+  test "key-based choice_probabilities aligns duplicate labels and >8 options" do
+    items =
+      for i <- 0..10 do
+        {"o#{String.pad_leading(Integer.to_string(i), 3, "0")}", {:target, i}, "Target Scholar",
+         "Scholar (20 life)"}
+      end
+
+    probs = Map.new(items, fn {k, _, _, _} -> {k, if(k == "o010", do: 0.7, else: 0.03)} end)
+
+    assert {:ok, aligned} = NativeState.choice_probabilities(items, probs)
+    assert map_size(aligned) == 11
+    assert aligned["o010"] == 0.7
+    assert :ambiguous = NativeState.choice_probabilities(items, Map.delete(probs, "o000"))
+    assert :ambiguous = NativeState.choice_probabilities(items, Map.put(probs, "o000", -0.1))
+
+    # Legacy labels/2 still refuses duplicates and partial lists
+    r_items = request().items
 
     [a, b] =
       opts = [%{label: "Pass priority", prob: 0.1}, %{label: "Cast Counterspell", prob: 0.9}]
 
-    assert {:ok, %{"o000" => 0.9, "o001" => 0.1}} = NativeState.labels(items, opts)
-    assert :ambiguous = NativeState.labels(items, [a, a])
-    assert :ambiguous = NativeState.labels(items, [b])
+    assert {:ok, %{"o000" => 0.9, "o001" => 0.1}} = NativeState.labels(r_items, opts)
+    assert :ambiguous = NativeState.labels(r_items, [a, a])
+    assert :ambiguous = NativeState.labels(r_items, [b])
   end
 
   test "a recorded public sickness flag is restored by object ID only" do

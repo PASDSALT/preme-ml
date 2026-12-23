@@ -380,7 +380,8 @@ defmodule PremeMl.Bench do
       matchup_id: job.matchup_id,
       discovery_source: :game_first,
       caller_rev: RunLedger.git_revision(),
-      card_store_digest: diag.card_store_digest
+      card_store_digest: diag.card_store_digest,
+      provenance: Map.get(diag, :provenance)
     })
   end
 

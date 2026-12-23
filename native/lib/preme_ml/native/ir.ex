@@ -642,7 +642,7 @@ defmodule PremeMl.Native.IR do
 
     acc =
       if kind in [:replacement, :prevention] or ab[:applies_to] != nil or ab[:replace_with] != nil or
-           ab[:pattern] != nil do
+           ab[:pattern] != nil or ab[:modification] != nil do
         merge_replacement(acc, ab, d + 1)
       else
         acc
@@ -777,23 +777,131 @@ defmodule PremeMl.Native.IR do
   defp merge_replacement(acc, ab, _d) do
     rep = ab[:replace_with] || ab[:modification]
     applies = ab[:applies_to] || ab[:pattern]
+    merge_replacement_transform(acc, rep, applies, ab[:kind])
+  end
 
-    cond do
-      rep == :enters_tapped or match?({:enters_tapped, _}, rep) or
-          match?({:enters_tapped_unless, _}, rep) ->
-        put_in_set(acc, :effects, :replacement_tap)
+  defp merge_replacement_transform(acc, [_ | _] = parts, _applies, _kind) do
+    Enum.reduce(parts, acc, &merge_entry_part(&2, &1))
+  end
 
-      ab[:kind] == :prevention or match?({:prevent_damage, _}, rep) or
-          match?({:prevent, _}, rep) ->
-        put_in_set(acc, :effects, :replacement_prevent)
+  defp merge_replacement_transform(acc, {:optional, decision, yes, no}, _applies, _kind)
+       when is_list(yes) and is_list(no) and (yes != [] or no != []) do
+    acc = merge_entry_decision(acc, decision)
+    Enum.reduce(yes ++ no, acc, &merge_entry_part(&2, &1))
+  end
 
-      match?({:move_zone, :exile}, rep) or match?({:exile, _}, rep) or
-          applies == :dies ->
-        put_in_set(acc, :effects, :replacement_exile)
+  defp merge_replacement_transform(
+         acc,
+         {:enters_with_counters, "+1/+1", _count},
+         _applies,
+         _kind
+       ),
+       do: put_in_set(acc, :effects, :add_p1p1)
 
-      true ->
-        put_in_set(acc, :effects, :lock_rule)
-    end
+  defp merge_replacement_transform(acc, {:enters_with_counters, kind, _count}, _applies, _kind)
+       when is_binary(kind) or is_atom(kind),
+       do: put_in_set(acc, :effects, :add_other_counter)
+
+  defp merge_replacement_transform(acc, {:devour, _n}, _applies, _kind) do
+    acc
+    |> put_in_set(:effects, :add_p1p1)
+    |> put_in_set(:costs, :sacrifice)
+  end
+
+  defp merge_replacement_transform(acc, {:enter_as_copy, _, _, _}, _applies, _kind),
+    do: put_in_set(acc, :effects, :lock_rule)
+
+  defp merge_replacement_transform(acc, {:look_hand_and_choose_name, _}, _applies, _kind),
+    do: put_in_set(acc, :effects, :lock_rule)
+
+  defp merge_replacement_transform(acc, :prevent, _applies, _kind),
+    do: put_in_set(acc, :effects, :replacement_prevent)
+
+  defp merge_replacement_transform(acc, {:prevent_amount, _}, _applies, _kind),
+    do: put_in_set(acc, :effects, :replacement_prevent)
+
+  defp merge_replacement_transform(acc, {:prevent_damage, _}, _applies, _kind),
+    do: put_in_set(acc, :effects, :replacement_prevent)
+
+  defp merge_replacement_transform(acc, {:prevent, _}, _applies, _kind),
+    do: put_in_set(acc, :effects, :replacement_prevent)
+
+  defp merge_replacement_transform(acc, :halve_floor, applies, kind) do
+    if kind == :prevention or match?({:damage, _}, applies),
+      do: put_in_set(acc, :effects, :replacement_prevent),
+      else: put_in_set(acc, :effects, :lock_rule)
+  end
+
+  defp merge_replacement_transform(acc, {:redirect, :exile}, _applies, _kind),
+    do: put_in_set(acc, :effects, :replacement_exile)
+
+  defp merge_replacement_transform(acc, {:move_zone, :exile}, _applies, _kind),
+    do: put_in_set(acc, :effects, :replacement_exile)
+
+  defp merge_replacement_transform(acc, {:exile, _}, _applies, _kind),
+    do: put_in_set(acc, :effects, :replacement_exile)
+
+  defp merge_replacement_transform(acc, {:redirect, :battlefield, _}, _applies, _kind),
+    do: put_in_set(acc, :effects, :reanimate)
+
+  defp merge_replacement_transform(acc, {:redirect, :owner_library, _}, _applies, _kind),
+    do: put_in_set(acc, :effects, :to_library)
+
+  defp merge_replacement_transform(acc, {:multiply_amount, _}, _applies, _kind),
+    do: put_in_set(acc, :effects, :lock_rule)
+
+  defp merge_replacement_transform(acc, {:add_amount, _}, _applies, _kind),
+    do: put_in_set(acc, :effects, :lock_rule)
+
+  defp merge_replacement_transform(acc, nil, _applies, :prevention),
+    do: put_in_set(acc, :effects, :replacement_prevent)
+
+  defp merge_replacement_transform(acc, nil, :dies, _kind),
+    do: put_in_set(acc, :effects, :replacement_exile)
+
+  defp merge_replacement_transform(_acc, unknown, applies, kind) do
+    raise ArgumentError,
+          "unknown replacement transform #{inspect(unknown)} (kind=#{inspect(kind)}, applies=#{inspect(applies)})"
+  end
+
+  defp merge_entry_decision(acc, choice) when choice in [:riot, :unleash], do: acc
+
+  defp merge_entry_decision(acc, {:pay_life, _n}),
+    do: put_in_set(acc, :costs, :pay_life)
+
+  defp merge_entry_decision(acc, {:return, _pred}), do: acc
+  defp merge_entry_decision(acc, {:reveal, _pred, _control}), do: acc
+
+  defp merge_entry_decision(_acc, unknown) do
+    raise ArgumentError, "unknown optional entry decision: #{inspect(unknown)}"
+  end
+
+  defp merge_entry_part(acc, :tapped), do: put_in_set(acc, :effects, :replacement_tap)
+
+  defp merge_entry_part(acc, {:grant, :haste}) do
+    acc
+    |> put_in_set(:effects, :grant_keyword)
+    |> put_in_set(:keywords, :haste)
+  end
+
+  defp merge_entry_part(acc, {:choose, kind}) when kind in [:color, :creature_type],
+    do: put_in_set(acc, :effects, :lock_rule)
+
+  defp merge_entry_part(acc, {:counters, "+1/+1", _count}),
+    do: put_in_set(acc, :effects, :add_p1p1)
+
+  defp merge_entry_part(acc, {:counters, :sunburst, :colors_spent}) do
+    acc
+    |> put_in_set(:effects, :add_p1p1)
+    |> put_in_set(:effects, :add_other_counter)
+  end
+
+  defp merge_entry_part(acc, {:counters, kind, _count})
+       when is_binary(kind) or is_atom(kind),
+       do: put_in_set(acc, :effects, :add_other_counter)
+
+  defp merge_entry_part(_acc, unknown) do
+    raise ArgumentError, "unknown entry replacement part: #{inspect(unknown)}"
   end
 
   # --- Recursive IR.Op Walker ---
@@ -975,6 +1083,10 @@ defmodule PremeMl.Native.IR do
 
   defp walk_op({:register_effect, :prevention, _}, acc, _d),
     do: put_in_set(acc, :effects, :replacement_prevent)
+
+  defp walk_op({:register_effect, :replacement, %{modification: mod} = spec}, acc, _d) do
+    merge_replacement_transform(acc, mod, spec[:pattern], spec[:kind] || :replacement)
+  end
 
   defp walk_op({:register_effect, _, _}, acc, _d), do: put_in_set(acc, :effects, :pump_pt)
 

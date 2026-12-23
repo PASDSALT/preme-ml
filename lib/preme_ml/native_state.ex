@@ -17,9 +17,32 @@ defmodule PremeMl.NativeState do
   def supported?(_), do: false
 
   @doc """
-  Recover probabilities by exact display label using the original indexed
-  engine items. Refuse duplicates, partial traces and mismatched option sets.
-  The caller must verify that this is the same decision before calling.
+  Recover probabilities by option key from `choice_probabilities` using the
+  original indexed engine items. Handles duplicate display labels and decisions
+  with more than 8 options. Refuses partial, malformed, negative, or zero-sum maps.
+  """
+  def choice_probabilities(items, probs) when is_list(items) and is_map(probs) do
+    keys = Enum.map(items, &elem(&1, 0))
+
+    if length(items) > 1 and
+         length(Enum.uniq(keys)) == length(items) and
+         map_size(probs) == length(items) and
+         Enum.all?(keys, fn k ->
+           p = Map.get(probs, k)
+           is_number(p) and p >= 0 and p <= 1
+         end) and
+         Enum.sum(Map.values(probs)) > 0 do
+      {:ok, Map.take(probs, keys)}
+    else
+      :ambiguous
+    end
+  end
+
+  def choice_probabilities(_, _), do: :ambiguous
+
+  @doc """
+  Legacy display-label recovery kept only for backwards compatibility in tests.
+  Do not use for training labels; use `choice_probabilities/2` instead.
   """
   def labels(items, options) do
     labels = Map.new(options, &{&1.label, &1.prob})

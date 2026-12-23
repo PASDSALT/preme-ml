@@ -35,17 +35,18 @@ Native recording replays finished games before emitting rows. The checks apply
 when generating examples. They do not independently verify arbitrary arrays
 passed directly to a trainer.
 
-Version 2 receipts invalidate cached approvals from before the scripted-game
-and mana rollback checks. Re-certify trusted pairs before extraction. An
-override callback marks the entire recording as scripted even if all choices
+Version 3 receipts require clean, approved `preme` and `preme-agents` provenance
+stamps in both the v4 bundle (`meta.provenance`) and the `.verification.json`
+receipt, invalidating older v1/v2 receipts and unstamped or dirty-checkout
+recordings. Approved revisions are listed in one place in `PremeMl.RecordingGate`.
+An override callback marks the entire recording as scripted even if all choices
 happen to agree with the policy. For changed choices the replay also retains
-the original proposal. Certification rejects either marker. Older files may
-lack both markers. Only re-certify legacy games with known policy provenance.
+the original proposal. Certification rejects either marker.
 
-A nested payment can replay cleanly while assigning a cancellation to the
-wrong decision. For histories with explicit mana activation and cancellation,
-file certification and native verification replay through the last cancellation.
-They compare each raw mana cancellation's object and ability to the action at
-the reported root. A mismatch rejects the game as `:mana_rollback_mismatch`.
-This check cannot establish the complete set of reversed children or tell
-apart repeated activations with the same object and ability.
+`Preme.Playtest.Session` assigns each manual mana activation a private
+`activation_id` and unwinds cancellations directly from PREME's
+`ActionCancelled.reversed_mana_abilities`. `Preme.Playtest.Reproducer.verify_bundle/2`
+replays every attempt through `Session` and checks exact `:outcome` equality
+(including both `root_attempt` and `rolled_back_attempts`), so file certification
+and native verification use PREME's answer directly without a separate
+object/ability comparison pass.

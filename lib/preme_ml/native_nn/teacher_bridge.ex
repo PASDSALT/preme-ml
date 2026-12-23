@@ -5,12 +5,18 @@ defmodule PremeMl.NativeNN.TeacherBridge do
   value_target, step_subcount)` at `$0` API cost.
 
   Safeguards:
-    * Replays each game through `PremeAgents.play/3` with strict alignment checks
-      (matching viewer, kind, questions, and observation — discarding the entire game on divergence).
-    * Uses `PremeMl.NativeState.labels/2` for exact probability alignment (never
-      greedy pretty-text joins).
-    * Handles `metric: :yes_no` directly (`:mulligan`, `:confirm_may`, `:choose_kicker`,
-      `:choose_buyback`).
+    * Replays each game through `PremeAgents.play/3` using each seat's recorded
+      backend (`:heuristic` for heuristic seats, `:local` for model seats) with
+      strict alignment checks (matching viewer, kind, questions, observation,
+      metric, and recorded answer key/boolean — discarding the entire game on
+      divergence).
+    * Matches choice answers strictly by `chosen_key` (including inside
+      `sub_decisions`) and reads full distributions from `choice_probabilities`
+      via `PremeMl.NativeState.choice_probabilities/2` — never falling back to
+      display labels or the 8-item display shortlist.
+    * Handles `metric: :yes_no` directly from recorded `yes_answer` / `yes_prob`
+      (`:mulligan`, `:confirm_may`, `:choose_kicker`, `:choose_buyback`,
+      `:pay_optional_cost`).
     * Decomposes joint combat distributions (`:attackers`, `:blockers`) into `Native`
       sequential per-creature steps via exact chain-rule conditionals
       `P(a_i | assigned_{<i})`.
@@ -405,16 +411,24 @@ defmodule PremeMl.NativeNN.TeacherBridge do
           {[{dec_idx, {:skip, reason}} | unp_acc], step_acc}
         else
           expanded =
-            if d.options == [] and is_list(d.sub_decisions) and
+            if d.options == [] and is_list(d.sub_decisions) and d.sub_decisions != [] and
                  length(d.sub_decisions) == length(d.prompt_requests) do
               Enum.zip_with(d.sub_decisions, d.prompt_requests, fn sub, pr ->
                 {dec_idx,
-                 %{
-                   d
-                   | options: sub.options,
-                     prompt_requests: [pr],
-                     fallback?: Map.get(sub, :fallback?, false) or Map.get(d, :fallback?, false)
-                 }}
+                 d
+                 |> Map.put(:options, Map.get(sub, :options, []))
+                 |> Map.put(:prompt_requests, [pr])
+                 |> Map.put(:kind, Map.get(sub, :kind) || d.kind)
+                 |> Map.put(:metric, Map.get(sub, :metric) || d.metric)
+                 |> Map.put(:chosen_key, Map.get(sub, :chosen_key))
+                 |> Map.put(:choice_probabilities, Map.get(sub, :choice_probabilities))
+                 |> Map.put(:yes_answer, Map.get(sub, :yes_answer))
+                 |> Map.put(:yes_prob, Map.get(sub, :yes_prob))
+                 |> Map.put(:from_sub_decision?, true)
+                 |> Map.put(
+                   :fallback?,
+                   Map.get(sub, :fallback?, false) or Map.get(d, :fallback?, false)
+                 )}
               end)
             else
               [{dec_idx, d}]
@@ -465,18 +479,28 @@ defmodule PremeMl.NativeNN.TeacherBridge do
       end
     end
 
+    max_turns = max(60, get_in(r, [:result, :turn_count]) || 60)
+
+    last_seq =
+      case List.last(r.beats) do
+        %{seq: s} when is_integer(s) -> s
+        _ -> 1500
+      end
+
+    max_steps = max(1500, last_seq + 100)
+
     opts =
       [
         id: r.id,
         matchup_id: r.matchup_id,
         seed: r.seed,
-        max_turns: 60,
-        max_steps: 1500,
-        seat1_backend: :local,
+        max_turns: max_turns,
+        max_steps: max_steps,
+        seat1_backend: seat_backend(r, "seat1"),
         seat1_name: r.seats["seat1"].display_name,
         seat1_model: r.seats["seat1"].model,
         seat1_client_opts: [local_scorer: scorer],
-        seat2_backend: :local,
+        seat2_backend: seat_backend(r, "seat2"),
         seat2_name: r.seats["seat2"].display_name,
         seat2_model: r.seats["seat2"].model,
         seat2_client_opts: [local_scorer: scorer]
@@ -595,29 +619,30 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
         with :ok <- check_not_fallback(d),
              :ok <- check_kind(req, d),
-             :ok <- check_indexed(req, d),
              {:ok, pr} <- check_single_prompt(d),
              {:ok, k, q} <- check_single_question(req),
              :ok <- check_questions_match(pr, req),
              :ok <- check_observation_match(pr, req),
-             {:ok, chosen} <- check_chosen(d),
-             {:ok, ans, chosen_key_or_bool} <- build_replay_answer(q, req, chosen) do
+             :ok <- check_metric(q, d),
+             {:ok, ans, chosen_key_or_bool} <- build_replay_answer(q, d) do
           substituted? =
             Map.get(d, :substituted?, false) == true or not is_nil(Map.get(d, :recovery))
 
           step_outcome =
             cond do
               not teacher_allowed?(d.backend, teachers) ->
-                {:skip, :filtered_teacher}
-
-              chosen_key_or_bool == nil ->
-                {:skip, :ambiguous_label}
+                if d.backend in [:heuristic, "heuristic"],
+                  do: {:skip, :heuristic_backend},
+                  else: {:skip, :filtered_teacher}
 
               not is_nil(Map.get(d, :rolled_back_by)) ->
                 {:skip, :rolled_back}
 
               not include_substituted? and substituted? ->
                 {:skip, :substituted}
+
+              Map.get(d, :from_sub_decision?, false) == true ->
+                {:skip, :multi_step}
 
               true ->
                 vt = if req.proj.viewer_id == winner, do: 1.0, else: 0.0
@@ -638,6 +663,13 @@ defmodule PremeMl.NativeNN.TeacherBridge do
     end
   end
 
+  defp seat_backend(r, seat) do
+    case get_in(r, [:seats, seat, :backend]) do
+      b when b in [:heuristic, "heuristic"] -> :heuristic
+      _ -> :local
+    end
+  end
+
   defp check_not_fallback(d) do
     if Map.get(d, :fallback?, false) == true, do: {:mismatch, :fallback}, else: :ok
   end
@@ -646,10 +678,6 @@ defmodule PremeMl.NativeNN.TeacherBridge do
     if req.proj.viewer_id == d.player_id and req.kind == d.kind,
       do: :ok,
       else: {:mismatch, :kind}
-  end
-
-  defp check_indexed(req, d) do
-    if is_list(req.items) or d.metric == :yes_no, do: :ok, else: {:mismatch, :unindexed}
   end
 
   defp check_single_prompt(d) do
@@ -674,41 +702,46 @@ defmodule PremeMl.NativeNN.TeacherBridge do
     if pr.observation == req.observation, do: :ok, else: {:mismatch, :observation}
   end
 
-  defp check_chosen(d) do
-    case Enum.find(d.options, & &1.chosen?) do
-      nil -> {:mismatch, :missing}
-      chosen -> {:ok, chosen}
+  defp check_metric(%{"type" => "choice"}, %{metric: :probability}), do: :ok
+  defp check_metric(%{"type" => "choice"}, _d), do: {:mismatch, :metric}
+  defp check_metric(%{"type" => "noul"}, %{metric: :yes_no}), do: :ok
+  defp check_metric(%{"type" => "noul"}, _d), do: {:mismatch, :metric}
+  defp check_metric(_q, _d), do: :ok
+
+  defp build_replay_answer(%{"type" => "choice"} = q, d) do
+    criteria = q["criteria"] || %{}
+
+    case Map.get(d, :chosen_key) do
+      key when is_binary(key) ->
+        if Map.has_key?(criteria, key) do
+          ans = %{
+            "probabilities" =>
+              Map.new(criteria, fn {id, _} ->
+                {id, if(id == key, do: 1.0, else: 0.0)}
+              end)
+          }
+
+          {:ok, ans, key}
+        else
+          {:mismatch, :unknown_chosen_key}
+        end
+
+      _ ->
+        {:mismatch, :missing_chosen_key}
     end
   end
 
-  defp build_replay_answer(%{"type" => "choice"} = q, %{items: items}, chosen)
-       when is_list(items) do
-    matches = for {id, _, _, s} <- items, s == chosen.label, do: id
+  defp build_replay_answer(%{"type" => "noul"}, d) do
+    case Map.get(d, :yes_answer) do
+      yes when is_boolean(yes) ->
+        {:ok, %{"noul" => if(yes, do: 1.0, else: 0.0)}, yes}
 
-    case matches do
-      [] ->
-        {:mismatch, :missing}
-
-      [key | _] ->
-        ans = %{
-          "probabilities" =>
-            Map.new(q["criteria"], fn {id, _} ->
-              {id, if(id == key, do: 1.0, else: 0.0)}
-            end)
-        }
-
-        {:ok, ans, if(length(matches) == 1, do: key, else: nil)}
+      _ ->
+        {:mismatch, :missing_yes_answer}
     end
   end
 
-  defp build_replay_answer(%{"type" => "choice"}, _req, _chosen), do: {:mismatch, :unindexed}
-
-  defp build_replay_answer(%{"type" => "noul"}, _req, chosen) do
-    yes = String.starts_with?(chosen.label, ["Yes", "Top", "Pay", "Keep", "Discard"])
-    {:ok, %{"noul" => if(yes, do: 1.0, else: 0.0)}, yes}
-  end
-
-  defp build_replay_answer(_q, _req, _chosen), do: {:mismatch, :other}
+  defp build_replay_answer(_q, _d), do: {:mismatch, :other}
 
   defp total_fallbacks(%{seat_stats: stats}) when is_map(stats) do
     Enum.reduce(Map.values(stats), 0, fn seat_stat, acc ->
@@ -724,7 +757,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
     case req.kind do
       :mulligan when is_boolean(chosen_val) ->
-        case yes_prob(d.options) do
+        case yes_prob(d) do
           {:ok, p_keep} ->
             probs = [p_keep, 1.0 - p_keep]
             sel = if chosen_val, do: 0, else: 1
@@ -753,9 +786,9 @@ defmodule PremeMl.NativeNN.TeacherBridge do
         end
 
       k
-      when k in [:confirm_may, :kicker, :choose_kicker, :choose_buyback] and
+      when k in [:confirm_may, :kicker, :choose_kicker, :choose_buyback, :pay_optional_cost] and
              is_boolean(chosen_val) ->
-        case yes_prob(d.options) do
+        case yes_prob(d) do
           {:ok, p_yes} ->
             native_kind = if k == :kicker, do: :choose_kicker, else: k
             probs = [1.0 - p_yes, p_yes]
@@ -784,8 +817,43 @@ defmodule PremeMl.NativeNN.TeacherBridge do
             {:skip, :missing_yes_probability}
         end
 
+      :pay_optional_cost when is_binary(chosen_val) ->
+        with {:ok, key_probs} <- choice_key_probs(req.items, d),
+             {:ok, chosen_bool} <- find_item_value(req.items, chosen_val),
+             true <- is_boolean(chosen_bool),
+             {k_false, _, _, _} <- Enum.find(req.items, &(elem(&1, 1) === false)),
+             {k_true, _, _, _} <- Enum.find(req.items, &(elem(&1, 1) === true)) do
+          probs =
+            normalize_probs([Map.get(key_probs, k_false, 0.0), Map.get(key_probs, k_true, 0.0)])
+
+          sel = if chosen_bool, do: 1, else: 0
+
+          {:ok,
+           [
+             %{
+               request: %{
+                 state: state,
+                 kind: :pay_optional_cost,
+                 source: source,
+                 assigned: %{},
+                 actions: [false, true]
+               },
+               selected: sel,
+               answer: chosen_bool,
+               probabilities: probs,
+               value_target: vt,
+               step_subcount: 1,
+               teacher: d.backend
+             }
+           ]}
+        else
+          {:skip, reason} -> {:skip, reason}
+          :error -> {:skip, :chosen_not_found}
+          _ -> {:skip, :unsupported_optional_cost}
+        end
+
       :priority when is_binary(chosen_val) ->
-        case NativeState.labels(req.items, d.options) do
+        case choice_key_probs(req.items, d) do
           {:ok, key_probs} ->
             actions = Enum.map(req.items, &elem(&1, 1))
             keys = Enum.map(req.items, &elem(&1, 0))
@@ -820,12 +888,12 @@ defmodule PremeMl.NativeNN.TeacherBridge do
                  ]}
             end
 
-          _ ->
-            {:skip, :alignment_mismatch}
+          {:skip, reason} ->
+            {:skip, reason}
         end
 
       :targets when is_binary(chosen_val) ->
-        case NativeState.labels(req.items, d.options) do
+        case choice_key_probs(req.items, d) do
           {:ok, key_probs} ->
             actions =
               Enum.map(req.items, fn {_, v, _, _} ->
@@ -875,12 +943,12 @@ defmodule PremeMl.NativeNN.TeacherBridge do
                  ]}
             end
 
-          _ ->
-            {:skip, :alignment_mismatch}
+          {:skip, reason} ->
+            {:skip, reason}
         end
 
       :mulligan_bottom when is_binary(chosen_val) ->
-        case NativeState.labels(req.items, d.options) do
+        case choice_key_probs(req.items, d) do
           {:ok, key_probs} ->
             actions = Enum.map(req.items, &elem(&1, 1))
             keys = Enum.map(req.items, &elem(&1, 0))
@@ -918,23 +986,19 @@ defmodule PremeMl.NativeNN.TeacherBridge do
                  ]}
             end
 
-          _ ->
-            {:skip, :alignment_mismatch}
+          {:skip, reason} ->
+            {:skip, reason}
         end
 
       k when k in [:attackers, :blockers] and is_binary(chosen_val) ->
-        with {:ok, key_probs} <- NativeState.labels(req.items, d.options),
-             {:maps, true} <- {:maps, Enum.all?(req.items, &is_map(elem(&1, 1)))} do
+        with {:ok, key_probs} <- choice_key_probs(req.items, d),
+             {:maps, true} <- {:maps, Enum.all?(req.items, &is_map(elem(&1, 1)))},
+             {:chosen, {:ok, chosen_plan}} <- {:chosen, find_item_value(req.items, chosen_val)} do
           native_kind = if k == :attackers, do: :declare_attackers, else: :declare_blockers
 
           plan_probs =
             Enum.map(req.items, fn {key, plan, _, _} ->
               {plan, Map.get(key_probs, key, 0.0)}
-            end)
-
-          chosen_plan =
-            Enum.find_value(req.items, %{}, fn {key, plan, _, _} ->
-              if key == chosen_val, do: plan, else: nil
             end)
 
           candidates =
@@ -957,8 +1021,9 @@ defmodule PremeMl.NativeNN.TeacherBridge do
             do: {:skip, :combat_decomposition_empty},
             else: {:ok, decomposed}
         else
+          {:skip, reason} -> {:skip, reason}
           {:maps, false} -> {:skip, :non_map_combat_plan}
-          _ -> {:skip, :alignment_mismatch}
+          {:chosen, :error} -> {:skip, :chosen_not_found}
         end
 
       other_kind ->
@@ -966,17 +1031,29 @@ defmodule PremeMl.NativeNN.TeacherBridge do
     end
   end
 
-  defp yes_prob(options) do
-    yes_opt =
-      Enum.find(options, fn o ->
-        String.starts_with?(o.label || "", ["Yes", "Keep", "Pay", "Top", "Discard"])
-      end)
+  defp choice_key_probs(items, _d) when not is_list(items), do: {:skip, :unindexed}
+  defp choice_key_probs(items, _d) when length(items) < 2, do: {:skip, :trivial_choice}
 
-    case yes_opt do
-      %{prob: p} when is_number(p) and p >= 0.0 and p <= 1.0 -> {:ok, p * 1.0}
-      _ -> :error
+  defp choice_key_probs(items, %{choice_probabilities: probs}) when is_map(probs) do
+    case NativeState.choice_probabilities(items, probs) do
+      {:ok, key_probs} -> {:ok, key_probs}
+      :ambiguous -> {:skip, :alignment_mismatch}
     end
   end
+
+  defp choice_key_probs(_items, _d), do: {:skip, :missing_choice_probabilities}
+
+  defp find_item_value(items, key) do
+    case Enum.find(items, &(elem(&1, 0) == key)) do
+      {^key, val, _, _} -> {:ok, val}
+      nil -> :error
+    end
+  end
+
+  defp yes_prob(%{yes_prob: p}) when is_number(p) and p >= 0.0 and p <= 1.0,
+    do: {:ok, p * 1.0}
+
+  defp yes_prob(_), do: :error
 
   defp normalize_probs(ps) do
     z = Enum.sum(ps)
@@ -985,7 +1062,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
   defp uniform(n), do: List.duplicate(1.0 / max(1, n), n)
 
-  defp teacher_allowed?(_, :all), do: true
+  defp teacher_allowed?(backend, :all), do: backend not in [:heuristic, "heuristic"]
 
   defp teacher_allowed?(backend, allowed) when is_list(allowed) do
     backend in allowed or to_string(backend) in Enum.map(allowed, &to_string/1)

@@ -78,7 +78,9 @@ defmodule PremeMl.BenchRecordingTest do
     receipt_path = path <> ".verification.json"
     receipt = File.read!(receipt_path)
     File.write!(receipt_path, Jason.encode!(Map.put(Jason.decode!(receipt), "version", 1)))
-    assert {:error, :invalid_verification} = RecordingGate.load(path)
+    assert {:error, {:outdated_verification, 1}} = RecordingGate.load(path)
+    File.write!(receipt_path, Jason.encode!(Map.put(Jason.decode!(receipt), "version", 2)))
+    assert {:error, {:outdated_verification, 2}} = RecordingGate.load(path)
     File.write!(receipt_path, receipt)
     assert {:error, :store_mismatch} = RecordingGate.load(path, "different store")
     bundle = Enum.find(bundles, &String.contains?(&1, "/" <> replay.id <> "/"))

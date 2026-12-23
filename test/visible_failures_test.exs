@@ -208,6 +208,15 @@ defmodule PremeMl.VisibleFailuresTest do
        %{
          tmp_dir: dir
        } do
+    %{preme: [preme_rev | _], preme_agents: [agents_rev | _]} = RecordingGate.approved_revisions()
+
+    prov = %{
+      "preme_rev" => preme_rev,
+      "preme_dirty" => false,
+      "preme_agents_rev" => agents_rev,
+      "preme_agents_dirty" => false
+    }
+
     # 1a. Corrupt gzip replay bytes -> Replay.decode returns {:error, {:gunzip_failed, msg}}
     bad_replay = Path.join(dir, "corrupt.json.gz")
     File.write!(bad_replay, "not valid gzip bytes")
@@ -215,7 +224,13 @@ defmodule PremeMl.VisibleFailuresTest do
 
     File.write!(
       bad_replay <> ".verification.json",
-      Jason.encode!(%{version: 2, status: "verified", sha256: sha, store_digest: "d"})
+      Jason.encode!(%{
+        version: RecordingGate.receipt_version(),
+        status: "verified",
+        sha256: sha,
+        store_digest: "d",
+        provenance: prov
+      })
     )
 
     assert {:error, {:gunzip_failed, gz_msg}} = RecordingGate.load(bad_replay)
@@ -228,7 +243,13 @@ defmodule PremeMl.VisibleFailuresTest do
 
     File.write!(
       non_map_replay <> ".verification.json",
-      Jason.encode!(%{version: 2, status: "verified", sha256: sha2, store_digest: "d"})
+      Jason.encode!(%{
+        version: RecordingGate.receipt_version(),
+        status: "verified",
+        sha256: sha2,
+        store_digest: "d",
+        provenance: prov
+      })
     )
 
     assert {:error, {:unreadable_replay, BadMapError, exc_msg}} =

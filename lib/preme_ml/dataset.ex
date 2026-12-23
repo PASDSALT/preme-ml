@@ -124,7 +124,10 @@ defmodule PremeMl.Dataset do
         end
       )
 
-    result = Map.put(per_game, :skipped, per_game.stats.skipped)
+    result =
+      per_game
+      |> Map.put(:skipped, per_game.stats.skipped)
+      |> Map.put(:gate_version, RecordingGate.receipt_version())
 
     if log? do
       IO.puts(format_stats(result))
@@ -249,7 +252,21 @@ defmodule PremeMl.Dataset do
   end
 
   def load!(path) do
-    path |> File.read!() |> :erlang.binary_to_term()
+    expected = RecordingGate.receipt_version()
+    ds = path |> File.read!() |> :erlang.binary_to_term()
+
+    case ds do
+      %{gate_version: ^expected} ->
+        ds
+
+      %{gate_version: got} ->
+        raise ArgumentError,
+              "refusing dataset #{path}: gate_version=#{inspect(got)}, expected #{expected} (re-extract from verified recordings)"
+
+      _ ->
+        raise ArgumentError,
+              "refusing unstamped legacy dataset #{path}: missing gate_version=#{expected} (re-extract from verified recordings)"
+    end
   end
 
   # --- Per-Replay Extraction ---
@@ -517,7 +534,7 @@ defmodule PremeMl.Dataset do
 
   defp choice_alignment_skip_reason(dec) do
     case Map.get(dec, :options) do
-      opts when is_list(opts) and opts != [] -> :alignment_mismatch
+      opts when is_list(opts) and opts != [] -> :missing_choice_probabilities
       _ -> :missing_options
     end
   end
@@ -588,43 +605,31 @@ defmodule PremeMl.Dataset do
   end
 
   defp extract_noul_example(proj, pid, dec, won?) do
-    opts = Map.get(dec, :options, []) || []
     kind = Map.get(dec, :kind)
 
-    if opts == [] do
-      {:skip, :missing_options}
-    else
-      question =
-        with [%{questions: qs} | _] <- Map.get(dec, :prompt_requests),
-             [%{"instructions" => text}] when is_binary(text) <- Map.values(qs) do
-          text
-        else
-          _ -> Map.get(dec, :question, "")
-        end
+    case Map.get(dec, :yes_prob) do
+      p when is_number(p) and p >= 0.0 and p <= 1.0 ->
+        question =
+          with [%{questions: qs} | _] <- Map.get(dec, :prompt_requests),
+               [%{"instructions" => text}] when is_binary(text) <- Map.values(qs) do
+            text
+          else
+            _ -> Map.get(dec, :question, "")
+          end
 
-      yes_opt =
-        Enum.find(opts, fn o ->
-          lbl = String.downcase(to_string(Map.get(o, :label, "")))
+        vec = Features.noul_features(proj, pid, kind, question)
+        {:ok, %{kind: kind, vec: vec, prob: p * 1.0, won?: won?}}
 
-          String.starts_with?(lbl, "keep") or lbl == "yes" or String.starts_with?(lbl, "pay") or
-            lbl == "top"
-        end)
-
-      case yes_opt do
-        %{prob: p} when is_number(p) ->
-          vec = Features.noul_features(proj, pid, kind, question)
-          {:ok, %{kind: kind, vec: vec, prob: p * 1.0, won?: won?}}
-
-        _ ->
-          {:skip, :alignment_mismatch}
-      end
+      _ ->
+        {:skip, :missing_yes_probability}
     end
   end
 
   @doc """
-  Join a single choice prompt to its recorded distribution by shuffled key.
-  Malformed keyed records are skipped. Only pre-key replays use the
-  historical approximate matching of display labels.
+  Join a single choice prompt to its recorded distribution strictly by shuffled
+  option key (`choice_probabilities`). Malformed or unkeyed records are skipped;
+  display-label fallback matching is disabled so duplicate labels or truncated
+  display lists can never misassign probabilities.
   """
   def align_choice(crit, %{choice_probabilities: probs}) do
     if is_map(probs) and map_size(probs) == map_size(crit) and
@@ -636,134 +641,7 @@ defmodule PremeMl.Dataset do
     end
   end
 
-  def align_choice(crit, %{options: opts}) when length(opts) == map_size(crit),
-    do: align_criteria_with_probs(crit, opts)
-
   def align_choice(_, _), do: :skip
-
-  # Legacy traces lack keys.
-  # Both lists have identical length K; we match via normalized label/card-name overlap.
-  defp align_criteria_with_probs(crit, opts) do
-    crit_vals =
-      crit
-      |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.map(&elem(&1, 1))
-
-    # Build remaining pool of opts {idx, label, prob}
-    pool =
-      opts
-      |> Enum.with_index()
-      |> Enum.map(fn {o, i} -> {i, to_string(Map.get(o, :label, "")), Map.get(o, :prob, 0.0)} end)
-
-    if Enum.any?(pool, fn {_, _, p} -> not is_number(p) end) do
-      :skip
-    else
-      # Greedy best-match bipartite matching from criteria strings to option labels
-      {matched, _rem} =
-        Enum.reduce(crit_vals, {[], pool}, fn ctext, {acc, rem_pool} ->
-          case Enum.max_by(rem_pool, fn {_, lbl, _} -> match_score(ctext, lbl) end, fn -> nil end) do
-            nil ->
-              {acc, rem_pool}
-
-            {idx, _lbl, prob} = best ->
-              if match_score(ctext, elem(best, 1)) > 0 do
-                {[{ctext, prob * 1.0} | acc], Enum.reject(rem_pool, &(elem(&1, 0) == idx))}
-              else
-                {acc, rem_pool}
-              end
-          end
-        end)
-
-      if length(matched) == length(crit_vals) do
-        {:ok, Enum.reverse(matched)}
-      else
-        :skip
-      end
-    end
-  end
-
-  defp match_score(ctext, lbl) do
-    c = String.downcase(ctext)
-    l = String.downcase(lbl)
-
-    cond do
-      c == l ->
-        1000
-
-      l == "pass priority" and String.starts_with?(c, "pass priority") ->
-        950
-
-      String.starts_with?(l, "hold back") and String.starts_with?(c, "do not attack") ->
-        950
-
-      String.starts_with?(l, "no blocks") and String.starts_with?(c, "do not block") ->
-        950
-
-      String.starts_with?(l, "play ") and String.starts_with?(c, "play land:") ->
-        name = String.trim_leading(l, "play ")
-        if String.contains?(c, name), do: 900 + String.length(name), else: 0
-
-      String.starts_with?(l, "bottom ") ->
-        name = String.trim_leading(l, "bottom ")
-        if String.contains?(c, name), do: 850 + String.length(name), else: 0
-
-      String.starts_with?(l, "choose ") ->
-        name = String.trim_leading(l, "choose ")
-        if String.contains?(c, name), do: 850 + String.length(name), else: 0
-
-      String.starts_with?(l, "cast ") and
-          (String.starts_with?(c, "cast:") or String.starts_with?(c, "cast ")) ->
-        name =
-          l
-          |> String.trim_leading("cast ")
-          |> String.replace(~r/\s*\(\d+\/\d+\).*$/, "")
-          |> String.replace(~r/\s*\[.*$/, "")
-          |> String.trim()
-
-        if name != "" and String.contains?(c, name), do: 880 + String.length(name), else: 0
-
-      String.starts_with?(l, "activate ") and
-          (String.starts_with?(c, "activate ") or String.starts_with?(c, "activate:")) ->
-        name =
-          l
-          |> String.trim_leading("activate ")
-          |> String.split(":")
-          |> hd()
-          |> String.trim()
-
-        if name != "" and String.contains?(c, name),
-          do: 820 + String.length(name),
-          else: token_overlap(c, l)
-
-      String.contains?(c, l) and String.length(l) >= 3 ->
-        700 + String.length(l)
-
-      true ->
-        token_overlap(c, l)
-    end
-  end
-
-  defp token_overlap(c, l) do
-    l_toks =
-      l
-      |> String.replace(~r/[^a-z0-9\s]/, " ")
-      |> String.split()
-      |> Enum.filter(&(String.length(&1) >= 2))
-      |> MapSet.new()
-
-    if MapSet.size(l_toks) == 0 do
-      0
-    else
-      c_toks =
-        c
-        |> String.replace(~r/[^a-z0-9\s]/, " ")
-        |> String.split()
-        |> MapSet.new()
-
-      hits = MapSet.size(MapSet.intersection(l_toks, c_toks))
-      if hits == 0, do: 0, else: round(hits * 100 / MapSet.size(l_toks))
-    end
-  end
 
   defp normalize_probs(probs) do
     sum = Enum.sum(probs)
