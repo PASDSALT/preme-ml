@@ -47,7 +47,7 @@ defmodule PremeMl.Native do
     actions = Enum.reject(legal, &(&1 == :concede or match?({:activate_mana_ability, _, _}, &1)))
     teacher = fn -> elem(Heuristic.choose_action(view, legal, events, ctx), 0) end
     {action, ctx} = decide(view, events, :priority, actions, teacher, ctx)
-    emit_submit(ctx, action, :priority, false)
+    emit_submit(ctx, action, :priority)
     {action, ctx}
   end
 
@@ -57,15 +57,15 @@ defmodule PremeMl.Native do
       maybe_track_sickness(view, events, Sickness.proven_awake_from_prompt(prompt), ctx)
 
     {answer, ctx} = prompt_answer(view, prompt, events, ctx)
-    emit_submit(ctx, {:respond, prompt.id, answer}, prompt.kind, prompt[:cancellable?] == true)
+    emit_submit(ctx, {:respond, prompt.id, answer}, prompt.kind)
     {answer, ctx}
   end
 
-  defp emit_submit(ctx, action, kind, cancellable?) do
+  defp emit_submit(ctx, action, kind) do
     if ctx[:on_submit], do: ctx.on_submit.(action)
 
     if ctx[:on_submit_meta],
-      do: ctx.on_submit_meta.(%{action: action, kind: kind, cancellable?: cancellable?})
+      do: ctx.on_submit_meta.(%{action: action, kind: kind})
   end
 
   defp maybe_track_sickness(view, events, proven_awake, %{track_sickness?: true} = ctx) do

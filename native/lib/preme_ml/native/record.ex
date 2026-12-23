@@ -164,7 +164,8 @@ defmodule PremeMl.Native.Record do
     |> Enum.group_by(& &1.decision_ref)
   end
 
-  defp collect_rolled_back(attempts) do
+  @doc false
+  def collect_rolled_back(attempts) do
     Enum.reduce(attempts, MapSet.new(), fn
       %{
         attempt_index: idx,

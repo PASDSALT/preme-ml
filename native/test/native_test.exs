@@ -175,6 +175,27 @@ defmodule PremeMl.NativeTest do
                max_turns: 60
              )
 
+    game =
+      Native.play(store, ds, %{a: Native.seat(:teacher), b: Native.seat(:teacher)},
+        seed: 88,
+        max_turns: 60
+      )
+
+    digest = CardStore.snapshot_digest(store)
+    assert :ok = Native.Verification.check(store, ds, game, digest)
+
+    bad =
+      Map.update!(game, :attempts, fn ats ->
+        List.update_at(
+          ats,
+          0,
+          &Map.put(&1, :outcome, {:cancelled, %{root_attempt: 1, rolled_back_attempts: [1]}})
+        )
+      end)
+
+    assert {:error, {:error, {:diverged, 1, _, _}}} =
+             Native.Verification.check(store, ds, bad, digest)
+
     assert {:error, {:verification_exception, mod, msg}} =
              Native.Verification.check(
                store,

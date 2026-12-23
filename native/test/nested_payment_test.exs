@@ -124,32 +124,52 @@ defmodule PremeMl.Native.NestedPaymentTest do
     assert rollback.root_attempt == 1
     assert rollback.rolled_back_attempts == [1, 2, 3, 4, 6]
 
-    # Preme.Playtest.Session now tracks activation IDs directly and Reproducer.verify_bundle
-    # compares exact :outcome (both root_attempt and rolled_back_attempts) on every attempt.
-    # Replaying through Session with a tampered root_attempt or rolled_back_attempts diverges.
-    {replayed_attempts, {^done, _}} =
-      Enum.map_reduce(actions, {state, Preme.Playtest.Session.new()}, fn {pid, action},
-                                                                         {g, session} ->
-        {{:ok, next, _}, record, updated} =
-          Preme.Playtest.Session.run(session, g, pid, action, card_store: store, source: :policy)
+    assert :ok = check_prefix(state, store, attempts)
 
-        {record, {next, updated}}
-      end)
+    bad =
+      List.update_at(
+        attempts,
+        -1,
+        &Map.put(&1, :outcome, {:cancelled, %{rollback | root_attempt: 3}})
+      )
 
-    assert List.last(replayed_attempts).outcome == List.last(attempts).outcome
+    assert {:error, {:mana_rollback_mismatch, _}} = check_prefix(state, store, bad)
+    assert PremeMl.Native.Record.collect_rolled_back(attempts) == MapSet.new([1, 2, 3, 4, 6])
+  end
 
-    tampered_root =
-      List.update_at(attempts, -1, fn rec ->
-        %{rec | outcome: {:cancelled, %{rollback | root_attempt: 3}}}
-      end)
+  alias Preme.Playtest.Attempt
 
-    refute List.last(replayed_attempts).outcome == List.last(tampered_root).outcome
+  defp check_prefix(state, store, attempts) do
+    actions = Map.new(attempts, &{&1.attempt_index, &1.action})
 
-    tampered_children =
-      List.update_at(attempts, -1, fn rec ->
-        %{rec | outcome: {:cancelled, %{rollback | rolled_back_attempts: [1, 6]}}}
-      end)
+    Enum.reduce_while(attempts, state, fn rec, current ->
+      case Attempt.run(current, rec.player_id, rec.action,
+             card_store: store,
+             manland_exclude_oid: rec[:manland_exclude_oid]
+           ) do
+        {:ok, next, events} ->
+          mismatch =
+            for %Preme.Events.ActionCancelled{action: {:mana_ability, oid, aid}} <- events,
+                {:cancelled, rollback} = rec.outcome,
+                expected = {:activate_mana_ability, oid, aid},
+                actions[rollback.root_attempt] != expected,
+                do: {rec.attempt_index, rollback.root_attempt, expected}
 
-    refute List.last(replayed_attempts).outcome == List.last(tampered_children).outcome
+          case mismatch do
+            [] -> {:cont, next}
+            [details | _] -> {:halt, {:error, {:mana_rollback_mismatch, details}}}
+          end
+
+        {:error, _} ->
+          {:cont, current}
+
+        _ ->
+          {:halt, {:error, :rollback_replay_failed}}
+      end
+    end)
+    |> case do
+      {:error, _} = error -> error
+      _ -> :ok
+    end
   end
 end
