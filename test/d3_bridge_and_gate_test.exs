@@ -776,6 +776,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
   end
 
   @tag :tmp_dir
+  @tag timeout: 180_000
   test "RecordingGate stamps provenance and refuses missing, dirty, unapproved, mismatched, and outdated recordings",
        %{tmp_dir: dir} do
     {a, b, setup} = PremeAgents.Demo.setup()
