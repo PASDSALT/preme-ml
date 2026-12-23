@@ -184,13 +184,28 @@ defmodule PremeMl.RowCheckTest do
 
     loaded = RowCheck.load_fixture!(dir, store)
 
-    compared = RowCheck.compared_fields()
-    # Prompt metadata is derived by projection. Actions and prompt source are checked separately.
-    skipped = %{prompt: "projection-specific prompt metadata"}
+    expected = %{
+      player: ~w(life mana_pool mana_supply hand_size library_size counters)a,
+      state:
+        ~w(version viewer turn step active phase priority passed combat blocked prompt players nodes edges)a,
+      object:
+        ~w(zone owner_id controller_id tapped? damage_marked counters kind face_down? power toughness loyalty defense mana_value types supertypes subtypes colors mana_cost printed abilities keywords keyword_spec repeatable_mana_colors summoning_sick? renowned? token? position stack)a,
+      prompt: ~w(min max count min_targets max_targets optional? has_x? face_down_count)a,
+      request: ~w(kind source assigned actions)a,
+      row: ~w(value_target selected answer probabilities step_subcount teacher)a
+    }
 
-    for row <- loaded.train_rows ++ loaded.val_rows do
-      assert Enum.sort(Map.keys(row.request.state)) ==
-               Enum.sort(compared.state ++ Map.keys(skipped))
+    assert Map.new(expected, fn {k, v} -> {k, Enum.sort(v)} end) ==
+             Map.new(RowCheck.compared_fields(), fn {k, v} -> {k, Enum.sort(v)} end)
+
+    for r <- loaded.train_rows ++ loaded.val_rows do
+      st = r.request.state
+      assert Map.keys(r) -- [:request | expected.row] == []
+      assert Map.keys(r.request) -- [:state | expected.request] == []
+      assert Map.keys(st) -- expected.state == []
+      assert Map.keys(st.prompt) -- expected.prompt == []
+      for p <- Map.values(st.players), do: assert(Map.keys(p) -- expected.player == [])
+      for n <- Map.values(st.nodes), do: assert(Map.keys(n) -- expected.object == [])
     end
 
     for split <- [:train_rows, :val_rows],
@@ -226,6 +241,40 @@ defmodule PremeMl.RowCheckTest do
     one = PremeMl.NativeNN.TeacherBridge.build_fixture([path], suite, log?: false)
     [row | rest] = one.train_rows ++ one.val_rows
 
+    # Play the opening decision through the policy callback used by Native.play.
+    decks =
+      Map.new(bundle.deck_names, fn {pid, names} ->
+        {pid, Enum.map(names, &Map.fetch!(store.by_name, &1))}
+      end)
+
+    {:awaiting_input, _, _, initial, _} =
+      Preme.Playtest.Attempt.new_game(store, decks, bundle.turn_order, bundle.seed)
+
+    [a | _] = bundle.attempts
+
+    {{:ok, gs, _}, _, _} =
+      Preme.Playtest.Session.run(Preme.Playtest.Session.new(), initial, a.player_id, a.action,
+        card_store: store
+      )
+
+    pid = gs.pending_prompt.player_id
+
+    {mod, ctx} =
+      PremeMl.Native.seat(fn rq ->
+        send(self(), {:native, rq})
+        List.duplicate(1.0, length(rq.actions))
+      end)
+
+    mod.answer_prompt(
+      Preme.Projection.for_player(gs, pid),
+      Preme.Projection.describe_prompt(gs, pid),
+      [%{type: :draw_card, player_id: pid}],
+      Map.put(ctx, :card_store, store)
+    )
+
+    assert_received {:native, rq}
+    assert rq == row.request
+
     for corrupt <- [
           rest,
           [row, row | rest],
@@ -247,10 +296,11 @@ defmodule PremeMl.RowCheckTest do
       request: [:request],
       state: [:request, :state],
       player: [:request, :state, :players, player],
-      object: [:request, :state, :nodes, id]
+      object: [:request, :state, :nodes, id],
+      prompt: [:request, :state, :prompt]
     }
 
-    for {group, fields} <- RowCheck.compared_fields(), key <- fields do
+    for {group, fields} <- expected, key <- fields do
       path = roots[group] ++ [key]
 
       bad =

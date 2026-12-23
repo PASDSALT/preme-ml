@@ -1,7 +1,6 @@
 defmodule PremeMl.Native.State do
   @moduledoc """
-  Versioned graph built exclusively from an engine player projection and
-  that seat's filtered events. IDs join nodes and edges within a decision.
+  Versioned graph built exclusively from an engine player projection. IDs join nodes and edges within a decision.
   Printed rules are supplemental (fetched via `Preme.CardStore.fetch_face_abilities/2`
   and scrubbed via `Preme.IR.mechanical_abilities/1`) and distinct from live
   engine characteristics (`summoning_sick?`, `repeatable_mana_colors`,
@@ -23,9 +22,9 @@ defmodule PremeMl.Native.State do
     echo? cumulative_upkeep? megamorph? station?)a
 
   @prompt_fields ~w(min max count min_targets max_targets optional? has_x?
-    allow_repeat? face_down_count source_kind)a
+    face_down_count)a
 
-  def build(view, events, store) do
+  def build(view, _events, store) do
     me = view.viewer_id
 
     zones =
@@ -101,10 +100,7 @@ defmodule PremeMl.Native.State do
     attacking = for a <- attacks, do: {a.attacker_id, :attacks, ref(a.target)}
     blocking = for a <- attacks, b <- a.blocked_by, do: {b, :blocks, {:object, a.attacker_id}}
 
-    prompt_meta =
-      opts
-      |> Map.take(@prompt_fields)
-      |> maybe_put(:constraint, get_in(opts, [:spec, :constraint]))
+    prompt_meta = Map.take(opts, @prompt_fields)
 
     %{
       version: 2,
@@ -121,8 +117,7 @@ defmodule PremeMl.Native.State do
       passed: view[:passed_priority],
       combat:
         Map.take(view.combat || %{}, [:damage_step, :attackers_declared?, :blockers_declared?]),
-      blocked: for(a <- attacks, a[:blocked?], do: a.attacker_id),
-      events: Enum.map(events, &sanitize_event/1)
+      blocked: for(a <- attacks, a[:blocked?], do: a.attacker_id)
     }
   end
 
@@ -195,9 +190,6 @@ defmodule PremeMl.Native.State do
     |> Enum.uniq_by(& &1.object_id)
   end
 
-  defp maybe_put(map, _k, nil), do: map
-  defp maybe_put(map, k, v), do: Map.put(map, k, v)
-
   defp count(%{count: n}), do: n
   defp count(xs) when is_list(xs), do: length(xs)
   defp count(_), do: 0
@@ -206,57 +198,6 @@ defmodule PremeMl.Native.State do
   defp ref(%{object_id: id}), do: {:object, id}
   defp ref({k, _} = r) when k in [:object, :player], do: r
   defp ref(_), do: nil
-
-  defp sanitize_event(ev) when is_map(ev) do
-    base =
-      Map.take(ev, [
-        :type,
-        :actor_player_id,
-        :player_id,
-        :active_player_id,
-        :controller_id,
-        :object_id,
-        :new_object_id,
-        :amount,
-        :delta,
-        :from,
-        :to,
-        :from_zone,
-        :to_zone,
-        :phase,
-        :step
-      ])
-
-    base =
-      case ev[:card] do
-        %{object_id: oid} = c ->
-          Map.put(base, :card, Map.take(c, [:object_id, :controller_id]))
-          |> Map.put_new(:object_id, oid)
-
-        _ ->
-          base
-      end
-
-    base =
-      case ev[:target] do
-        %{player_id: pid} when not is_nil(pid) -> Map.put(base, :target_player_id, pid)
-        _ -> base
-      end
-
-    case ev[:cards] do
-      xs when is_list(xs) ->
-        Map.put(
-          base,
-          :cards,
-          Enum.map(xs, &if(is_map(&1), do: Map.take(&1, [:object_id, :controller_id]), else: %{}))
-        )
-
-      _ ->
-        base
-    end
-  end
-
-  defp sanitize_event(_), do: %{}
 
   defp card(c, store) do
     # The projection masks face-down characteristics. Never use the
@@ -274,7 +215,7 @@ defmodule PremeMl.Native.State do
         _ -> []
       end
 
-    live = for a <- c[:abilities] || [], do: Map.take(a, [:id, :kind, :granted?, :from_keyword?])
+    live = for %{kind: :mana} <- c[:abilities] || [], do: %{kind: :mana}
     stack = Map.take(c[:stack_info] || %{}, [:kind, :ability_id, :x_value, :hybrid_choice])
     Map.merge(Map.take(c, @fields), %{abilities: live, printed: printed, stack: stack})
   end

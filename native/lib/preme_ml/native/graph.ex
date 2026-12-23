@@ -63,8 +63,7 @@ defmodule PremeMl.Native.Graph do
         ) ++
         if(s.viewer in List.wrap(s[:passed]), do: [{{:passed, :me}, 1.0}], else: []) ++
         [turn: min(s.turn, 30) / 15] ++
-        numbers(prompt, min: 4, max: 4, count: 4, face_down_count: 4) ++
-        event_features(s[:events] || [], s.viewer)
+        numbers(prompt, min: 4, max: 4, count: 4, face_down_count: 4)
 
     actions =
       for a <- r.actions do
@@ -117,14 +116,6 @@ defmodule PremeMl.Native.Graph do
   end
 
   defp assigned_edges(_, _, _), do: []
-
-  defp event_features(events, viewer) do
-    for e <- events, is_atom(e[:type]) do
-      actor = e[:active_player_id] || e[:player_id] || e[:controller_id]
-      mine? = if is_nil(actor), do: :none, else: actor == viewer
-      {{:event, mine?, e[:type]}, 0.15}
-    end
-  end
 
   defp action_extra(%{kind: :choose_x}, x, _s) when is_integer(x) do
     [{{:x_val}, min(x, 12) / 6}, {{:x_zero}, if(x == 0, do: 1.0, else: 0.0)}]

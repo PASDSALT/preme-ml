@@ -18,7 +18,7 @@ defmodule PremeMl.NativeNN.Tensorizer do
   alias PremeMl.Native.{IR, Roles}
 
   @node_dim 172
-  @global_dim 64
+  @global_dim 54
   @act_dim 68
   @edge_dim 14
 
@@ -810,7 +810,7 @@ defmodule PremeMl.NativeNN.Tensorizer do
       eff_bits
   end
 
-  # --- Global Context Vector (exact length = @global_dim = 64) ---
+  # --- Global Context Vector (exact length = @global_dim = 54) ---
 
   defp encode_global(s, kind, me, opp) do
     kind_oh = one_hot_with_other(kind, @decision_kinds)
@@ -860,48 +860,7 @@ defmodule PremeMl.NativeNN.Tensorizer do
       bool_f(prompt[:has_x?] == true)
     ]
 
-    ev_vec = encode_events(s[:events] || [], me, opp)
-    kind_oh ++ phase_oh ++ step_oh ++ scalars ++ ev_vec
-  end
-
-  defp encode_events(events, me, opp) do
-    init = List.duplicate(0.0, 10)
-
-    Enum.reduce(events, init, fn e, acc ->
-      bucket =
-        case e[:type] do
-          t when t in [:cast_spell, :play_land] -> 0
-          t when t in [:declare_attackers, :declare_blockers] -> 1
-          t when t in [:deal_damage, :life_change] -> 2
-          t when t in [:destroy_permanent, :move_zone, :create_token, :control_changed] -> 3
-          t when t in [:draw_card, :counter_stack_object, :discard_card] -> 4
-          _ -> nil
-        end
-
-      if bucket != nil do
-        actor =
-          e[:actor_player_id] || e[:player_id] || e[:controller_id] || e[:active_player_id] ||
-            e[:target_player_id] ||
-            if(e[:type] == :control_changed, do: e[:to], else: nil)
-
-        cond do
-          actor == me ->
-            List.update_at(acc, bucket, &min(&1 + 0.25, 2.0))
-
-          actor == opp ->
-            List.update_at(acc, bucket + 5, &min(&1 + 0.25, 2.0))
-
-          true ->
-            # Actorless public events (e.g. destroy_permanent / counter_stack_object / creature damage)
-            # are split symmetrically instead of being misattributed to the opponent.
-            acc
-            |> List.update_at(bucket, &min(&1 + 0.125, 2.0))
-            |> List.update_at(bucket + 5, &min(&1 + 0.125, 2.0))
-        end
-      else
-        acc
-      end
-    end)
+    kind_oh ++ phase_oh ++ step_oh ++ scalars
   end
 
   # --- Action Encoding (exact length = @act_dim = 68) ---

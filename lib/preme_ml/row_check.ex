@@ -223,7 +223,7 @@ defmodule PremeMl.RowCheck do
             Enum.reduce(expected, left, fn label, rest ->
               case rest do
                 [row | tail] ->
-                  verify_row!(row, label, st, a, winner, length(expected))
+                  verify_row!(row, label, st, a, winner, length(expected), store)
                   tail
 
                 [] ->
@@ -258,13 +258,16 @@ defmodule PremeMl.RowCheck do
 
   @player_fields ~w(life mana_pool mana_supply hand_size library_size counters)a
   @object_fields ~w(zone owner_id controller_id tapped? damage_marked counters kind face_down? power toughness loyalty defense mana_value types supertypes subtypes colors mana_cost)a
-  @state_fields ~w(version viewer turn step active phase priority passed combat blocked events players nodes edges)a
+  @facts ~w(printed abilities keywords keyword_spec repeatable_mana_colors summoning_sick? renowned? token? position stack)a
+  @prompt_fields ~w(min max count min_targets max_targets optional? has_x? face_down_count)a
+  @state_fields ~w(version viewer turn step active phase priority passed combat blocked prompt players nodes edges)a
   @doc false
   def compared_fields,
     do: %{
       state: @state_fields,
       player: @player_fields,
-      object: @object_fields,
+      object: @object_fields ++ @facts,
+      prompt: @prompt_fields,
       row: ~w(value_target selected answer probabilities step_subcount teacher)a,
       request: ~w(kind source assigned actions)a
     }
@@ -326,7 +329,96 @@ defmodule PremeMl.RowCheck do
 
   defp colors(_), do: []
 
-  defp board!(s, st, pid) do
+  @printed_fields ~w(id kind cost effect event condition targets keywords modes
+    mode_count allow_repeat_modes? modifications statics filter other_filter
+    applies_to replace_with pattern modification source_zones timing
+    activation_condition trigger_condition max_per_turn sacrificer mana amount
+    choice count action cycling? equip? affinity? unearth? encore? ninjutsu?
+    echo? cumulative_upkeep? megamorph? station?)a
+  defp object_facts(o, c, st, store) do
+    sd = o.stack_data || %{}
+
+    stack =
+      if o.zone == :stack do
+        if o.kind == :ability do
+          %{
+            kind: if(sd[:kind] == :triggered_ability, do: :triggered, else: :activated),
+            ability_id: sd[:ability_id],
+            x_value: sd[:x_value],
+            hybrid_choice: sd[:hybrid_choice]
+          }
+        else
+          %{kind: :spell, x_value: sd[:x_value], hybrid_choice: sd[:hybrid_choice]}
+        end
+      else
+        %{}
+      end
+
+    printed =
+      with false <- o.face_down? or o.kind == :token,
+           name when is_binary(name) <- c.name,
+           {:ok, abs} <- Preme.CardStore.fetch_face_abilities(store, name) do
+        for a <- Preme.IR.mechanical_abilities(abs), is_map(a), do: Map.take(a, @printed_fields)
+      else
+        _ -> []
+      end
+
+    facts = %{
+      token?: o.kind == :token,
+      renowned?: Map.get(o.meta, :renowned?, false),
+      printed: printed,
+      stack: stack,
+      keywords: c.keywords |> Enum.map(&keyword/1) |> Enum.uniq() |> Enum.sort(),
+      abilities: for(a <- c.abilities, Preme.Characteristics.mana_ability?(a), do: %{kind: :mana})
+    }
+
+    case Preme.Zones.zone_kind(o.zone) do
+      z when z in [:graveyard, :stack] ->
+        Map.put(facts, :position, Enum.find_index(st.zones[o.zone], &(&1 == o.object_id)))
+
+      :battlefield ->
+        mana =
+          for %{cost: [:tap], effect: effect} = a <- c.abilities,
+              Preme.Characteristics.mana_ability?(a),
+              Preme.Characteristics.functions_in_zone?(a, :battlefield),
+              color <- colors(effect),
+              uniq: true,
+              do: color
+
+        Map.merge(facts, %{
+          repeatable_mana_colors: Enum.sort(mana),
+          keyword_spec: Enum.flat_map(c.keywords, &spec/1),
+          summoning_sick?: Preme.Characteristics.summoning_sick_for?(o, c)
+        })
+
+      _ ->
+        facts
+    end
+  end
+
+  defp keyword({:ward, costs}) when is_list(costs),
+    do: {:ward, Preme.RulesText.describe_cost_list(costs)}
+
+  defp keyword({:protection, p, _}), do: keyword({:protection, p})
+  defp keyword({:protection, :everything} = kw), do: kw
+
+  defp keyword({k, p}) when k in [:protection, :hexproof_from],
+    do: {k, Preme.RulesText.describe_hexproof_quality(p)}
+
+  defp keyword({k, m}) when k in [:squad, :offspring] and is_map(m),
+    do: {k, Preme.ManaCost.format(m)}
+
+  defp keyword(k), do: k
+  defp spec({:protection, p, _}), do: spec({:protection, p})
+  defp spec({:protection, p}), do: [%{kind: :protection, predicate: plain(p)}]
+  defp spec({:ward, c}) when is_list(c), do: [%{kind: :ward, costs: plain(c)}]
+  defp spec(_), do: []
+  defp plain(t) when is_tuple(t), do: %{op: elem(t, 0), args: plain(tl(Tuple.to_list(t)))}
+  defp plain(l) when is_list(l), do: Enum.map(l, &plain/1)
+  defp plain(m) when is_map(m), do: Map.new(m, fn {k, v} -> {k, plain(v)} end)
+  defp plain(x), do: x
+
+  defp board!(s, st, pid, store) do
     bf = st.zones[:battlefield] || []
     combat = st.combat || %{}
 
@@ -352,7 +444,8 @@ defmodule PremeMl.RowCheck do
       passed: Enum.filter(st.turn_order, &MapSet.member?(st.passed_priority, &1)),
       combat: Map.take(combat, [:damage_step, :attackers_declared?, :blockers_declared?]),
       blocked: Enum.sort(blocked),
-      events: []
+      prompt:
+        Map.take(if(st.pending_prompt, do: st.pending_prompt.options, else: %{}), @prompt_fields)
     }
 
     for {k, v} <- meta, do: equal!(k, Map.fetch!(s, k), v)
@@ -395,6 +488,9 @@ defmodule PremeMl.RowCheck do
 
       want = Map.put(want, :zone, Preme.Zones.zone_kind(o.zone))
       for k <- @object_fields, do: equal!(k, Map.fetch!(n, k), Map.fetch!(want, k))
+      facts = object_facts(o, chars[id], st, store)
+      equal!(:object_fields, Map.take(n, @facts), facts)
+      equal!(:unknown_object_fields, Map.drop(n, @facts ++ @object_fields), %{})
     end
 
     attachments =
@@ -452,9 +548,9 @@ defmodule PremeMl.RowCheck do
       Map.get(data[:trigger] || %{}, :source_object_id)
   end
 
-  defp verify_row!(row, {kind, source, assigned, answer, choices}, st, a, winner, count) do
+  defp verify_row!(row, {kind, source, assigned, answer, choices}, st, a, winner, count, store) do
     rq = row.request
-    board!(rq.state, st, a.player_id)
+    board!(rq.state, st, a.player_id, store)
     equal!(:step_subcount, row.step_subcount, count)
     equal!(:teacher, row.teacher, :local)
     equal!(:source, rq.source, source)

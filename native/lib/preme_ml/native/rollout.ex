@@ -66,7 +66,7 @@ defmodule PremeMl.Native.Rollout do
             {row, index} ->
               req = row.request
               true = pid == req.state.viewer
-              expected_state = State.strip_derived_sickness(%{req.state | events: []})
+              expected_state = State.strip_derived_sickness(req.state)
               true = projection(gs, pid, store) == expected_state
               actions = Enum.map(req.actions, &candidate(action, req, &1))
 

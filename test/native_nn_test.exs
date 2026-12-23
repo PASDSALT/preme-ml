@@ -381,7 +381,7 @@ defmodule PremeMl.NativeNNTest do
     assert game.prompt_retries == 0
   end
 
-  test "Tensorizer handles passed lists, PREME events, color/pile prompts, and full card-vec tie-breaking" do
+  test "Tensorizer handles passed lists, color/pile prompts, and full card-vec tie-breaking" do
     p = player_state()
 
     # Two cards with identical MV/P/T/types/colors, differing ONLY in +1/+1 counters -> still ID-invariant!
@@ -402,10 +402,6 @@ defmodule PremeMl.NativeNNTest do
         combat: %{},
         blocked: [],
         prompt: %{},
-        events: [
-          %{type: :life_change, player_id: :a, delta: -2},
-          %{type: :destroy_permanent, object_id: id1}
-        ],
         nodes: %{id1 => c_plain, id2 => c_buffed},
         edges: []
       }
