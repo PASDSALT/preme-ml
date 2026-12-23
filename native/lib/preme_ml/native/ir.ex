@@ -709,7 +709,53 @@ defmodule PremeMl.Native.IR do
   defp classify_event(:beginning_of_upkeep), do: :upkeep_end
   defp classify_event(:beginning_of_end_step), do: :upkeep_end
   defp classify_event(:beginning_of_combat), do: :upkeep_end
-  defp classify_event(_), do: :other_trigger
+
+  defp classify_event({:damage, pair})
+       when pair in [{:either, :any}, {:combat, :any}, {:combat, :player}], do: :combat_damage
+
+  defp classify_event({:damage, pair})
+       when pair in [{:combat, :creature}, {:either, :self}, {:noncombat, :opponent}],
+       do: :other_trigger
+
+  defp classify_event({:any_of, events}) do
+    Enum.each(events, &classify_event/1)
+    :other_trigger
+  end
+
+  defp classify_event({kind, _})
+       when kind in [:step_begins, :nth_card_drawn, :attacks_with_count], do: :other_trigger
+
+  defp classify_event(event)
+       when event in [
+              :activates_nonmana_ability,
+              :attacks_alone,
+              :became_plotted,
+              :becomes_blocked,
+              :becomes_blocked_by,
+              :becomes_tapped,
+              :becomes_targeted,
+              :becomes_untapped,
+              :blocks_creature,
+              :counters_put,
+              :cycled,
+              :discards_card,
+              :draws_card,
+              :explores,
+              :foretold,
+              :investigate,
+              :last_time_counter_removed,
+              :life_gained,
+              :life_lost,
+              :player_counters_added,
+              :sacrificed,
+              :sacrificed_batch,
+              :state_trigger,
+              :time_counter_removed,
+              :turned_face_up
+            ],
+       do: :other_trigger
+
+  defp classify_event(event), do: raise(ArgumentError, "unknown trigger event #{inspect(event)}")
 
   defp merge_modifications(acc, mods, is_static?, filter, d) when is_list(mods) do
     acc =

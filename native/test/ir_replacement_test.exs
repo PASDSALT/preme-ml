@@ -3,6 +3,20 @@ defmodule PremeMl.Native.IRReplacementTest do
 
   alias PremeMl.Native.{IR, PremeCompat}
 
+  test "damage triggers and spell redirects preserve their features" do
+    for pair <- [{:either, :any}, {:combat, :any}, {:combat, :player}] do
+      assert IR.extract_ability(%{kind: :triggered, event: {:damage, pair}}).trigger_events ==
+               MapSet.new([:combat_damage])
+    end
+
+    assert_raise ArgumentError, ~r/unknown trigger/, fn ->
+      IR.extract_ability(%{kind: :triggered, event: :unknown})
+    end
+
+    op = {:register_effect, :replacement, %{modification: {:redirect, :exile}}}
+    assert :replacement_exile in IR.extract_ability(%{kind: :spell, effect: op}).effects
+  end
+
   defp card_with(abilities) do
     %{
       subtypes: [],
@@ -14,7 +28,7 @@ defmodule PremeMl.Native.IRReplacementTest do
     }
   end
 
-  test "PremeCompat.check/0 passes on preme 62ccc6f" do
+  test "PremeCompat.check/0 passes on preme ae2bb8c" do
     assert :ok = PremeCompat.check()
     assert :ok = PremeCompat.check!()
   end

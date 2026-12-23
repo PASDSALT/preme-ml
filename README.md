@@ -97,7 +97,7 @@ Requires Elixir 1.20, Erlang/OTP 29, and Git. EXLA is configured in [config/conf
 
 ### Run the offline test suite (no replays, card data, GPU, or API keys needed)
 
-Requires a local PREME checkout at commit `62ccc6f` or later via `PREME_PATH` (and local `preme-agents` via `PREME_AGENTS_PATH`); the GitHub `ref:` pins in `mix.exs` / `native/mix.exs` stay unchanged until those commits are published, and `preme-ml` fails at application startup if given an older PREME.
+Requires a local PREME checkout at commit `ae2bb8c` or later via `PREME_PATH` (and local `preme-agents` via `PREME_AGENTS_PATH`); the GitHub `ref:` pins in `mix.exs` / `native/mix.exs` stay unchanged until those commits are published, and `preme-ml` fails at application startup if given an older PREME.
 
 ```sh
 PREME_PATH=../preme PREME_AGENTS_PATH=../preme-agents mix format --check-formatted

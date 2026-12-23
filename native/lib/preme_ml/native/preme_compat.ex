@@ -1,14 +1,14 @@
 defmodule PremeMl.Native.PremeCompat do
   @moduledoc """
   Startup compatibility check verifying that the loaded `preme` dependency
-  provides the reviewed P3a engine features (`62ccc6f` or newer):
+  provides the reviewed P3a engine features (`ae2bb8c` or newer):
     * E28 private mana activation IDs in `Preme.Prompt.StackContext`
     * P3a composed battlefield entry parts (`decode_entry_parts/1`) and departure rechecks
     * Public object IDs with `name: nil` for face-down attackers and blockers in
       `Preme.Projection.filter_events/4`
   """
 
-  @required_preme_commit "62ccc6f"
+  @required_preme_commit "ae2bb8c"
 
   @spec check!() :: :ok
   def check! do
@@ -29,6 +29,7 @@ defmodule PremeMl.Native.PremeCompat do
   @spec check() :: :ok | {:error, [String.t()]}
   def check do
     checks = [
+      {"structured damage triggers", exported?(Preme.IR.DamageTrigger, :validate, 1)},
       {"Preme.Prompt.StackContext.next_activation_id/1 (E28 mana activation IDs)",
        exported?(Preme.Prompt.StackContext, :next_activation_id, 1)},
       {"Preme.Templates.Decoder.Replacements.decode_entry_parts/1 (P3a entry parts)",
@@ -103,7 +104,5 @@ defmodule PremeMl.Native.PremeCompat do
     else
       _ -> false
     end
-  rescue
-    _ -> false
   end
 end
