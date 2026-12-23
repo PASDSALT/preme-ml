@@ -62,41 +62,22 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
   def choice_probabilities(_, _), do: :ambiguous
 
-  @doc """
-  Extracts native v2 training & validation rows from a list of `.json.gz` replay
-  paths using a loaded `suite.etf` (`{matches, setup}`).
-
-  Options:
-    * `:teachers` — list of allowed backend atoms/strings (default `[:gemini, :jev, "gemini", "jev"]`,
-      or `:all`)
-    * `:max_concurrency` — parallel replay workers (default `6`)
-    * `:max_replays` — optional cap (default `:all`)
-    * `:include_substituted?` — include decisions flagged `substituted?: true` or
-      with non-nil `recovery` metadata (default `false`, excluding substituted
-      decisions from imitation labels by default)
-    * `:val_mod` — hash modulo for validation split (default `10`)
-  """
-  def extract_replays(paths, {matches, setup}, opts \\ []) when is_list(paths) do
-    teachers = Keyword.get(opts, :teachers, :all)
+  @doc false
+  def build_for_check(paths, {matches, setup}, opts \\ []) when is_list(paths) do
     concurrency = Keyword.get(opts, :max_concurrency, 6)
-    max_replays = Keyword.get(opts, :max_replays, :all)
-    include_substituted? = Keyword.get(opts, :include_substituted?, false)
     val_mod = Keyword.get(opts, :val_mod, 10)
     log? = Keyword.get(opts, :log?, true)
     timeout_ms = Keyword.get(opts, :timeout_ms, 180_000)
 
     digest = Preme.CardStore.snapshot_digest(setup[:card_store])
 
-    selected_paths =
-      paths
-      |> Enum.sort()
-      |> then(fn ps -> if is_integer(max_replays), do: Enum.take(ps, max_replays), else: ps end)
+    selected_paths = Enum.sort(paths)
 
     results =
       selected_paths
       |> Task.async_stream(
         fn path ->
-          extract_one(path, matches, setup, teachers, include_substituted?, digest, val_mod)
+          extract_one(path, matches, setup, digest, val_mod)
         end,
         max_concurrency: concurrency,
         timeout: timeout_ms,
@@ -399,7 +380,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
   # --- Single Replay Recovery ---
 
-  defp extract_one(path, matches, setup, teachers, include_substituted?, digest, val_mod) do
+  defp extract_one(path, matches, setup, digest, val_mod) do
     case RecordingGate.load_source(path, digest) do
       {:ok, r, source} ->
         split = split_for_deal(r.matchup_id, r.seed, val_mod)
@@ -420,7 +401,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
           case matched do
             {_mid, d1, d2} ->
               {:ok, ^split, status, rows, stats} =
-                replay_game(split, r, d1, d2, setup, winner, teachers, include_substituted?)
+                replay_game(split, r, d1, d2, setup, winner)
 
               {:ok, split, status, rows, Map.put(stats, :source, source)}
 
@@ -434,12 +415,12 @@ defmodule PremeMl.NativeNN.TeacherBridge do
     end
   end
 
-  defp replay_game(split, %{unrecorded_options: [{seat, option} | _]} = r, _, _, _, _, _, _) do
+  defp replay_game(split, %{unrecorded_options: [{seat, option} | _]} = r, _, _, _, _) do
     {:ok, split, {:unrecorded_option, seat, option}, [],
      rejected_bridge_stats(Enum.count(r.beats, &is_map(&1.decision)))}
   end
 
-  defp replay_game(split, r, d1, d2, setup, winner, teachers, include_substituted?) do
+  defp replay_game(split, r, d1, d2, setup, winner) do
     indexed_decisions =
       for b <- r.beats, d = b.decision, is_map(d) do
         d
@@ -518,9 +499,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
                    ref_rows,
                    ref_outcomes,
                    store,
-                   winner,
-                   teachers,
-                   include_substituted?
+                   winner
                  ) do
               {:ok, answers} ->
                 {:ok, answers}
@@ -675,9 +654,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
          ref_rows,
          ref_outcomes,
          store,
-         winner,
-         teachers,
-         include_substituted?
+         winner
        ) do
     case Process.get(ref_ds) do
       [] ->
@@ -701,7 +678,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
           step_outcome =
             cond do
-              not teacher_allowed?(d.backend, teachers) ->
+              d.backend not in [:local, "local"] ->
                 if d.backend in [:heuristic, "heuristic"],
                   do: {:skip, :heuristic_backend},
                   else: {:skip, :filtered_teacher}
@@ -709,7 +686,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
               not is_nil(Map.get(d, :rolled_back_by)) ->
                 {:skip, :rolled_back}
 
-              not include_substituted? and substituted? ->
+              substituted? ->
                 {:skip, :substituted}
 
               Map.get(d, :from_sub_decision?, false) == true ->
@@ -1175,10 +1152,4 @@ defmodule PremeMl.NativeNN.TeacherBridge do
   end
 
   defp uniform(n), do: List.duplicate(1.0 / max(1, n), n)
-
-  defp teacher_allowed?(backend, :all), do: backend not in [:heuristic, "heuristic"]
-
-  defp teacher_allowed?(backend, allowed) when is_list(allowed) do
-    backend in allowed or to_string(backend) in Enum.map(allowed, &to_string/1)
-  end
 end

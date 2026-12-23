@@ -39,8 +39,8 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     * `:search_horizon` — rollout horizon steps (default `6`)
     * `:awr_beta` — advantage temperature for non-searched self-play Policy weights (default `1.5`)
     * `:explore_eps` — early-turn Gumbel exploration noise during self-play (default `0.25`)
-    * `:anchor_rows` — optional clean teacher rows mixed into each generation's training set
-    * `:val_rows` — optional held-out validation rows for epoch selection & logging
+    * `:anchor_rows` — checked batch directory for teacher rows mixed into each generation's training set
+    * `:val_rows` — checked batch directory for held-out validation rows for epoch selection & logging
     * `:eval_pairs` — mirror-paired eval deals per matchup vs prev gen & Heuristic (default `1`, `0` to skip)
     * `:train_base_seed` — disjoint seed base for self-play (default `82_000_000`)
     * `:eval_base_seed` — disjoint seed base for evaluation gates (default `88_000_000`)
@@ -58,8 +58,21 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     search_horizon = Keyword.get(opts, :search_horizon, 6)
     awr_beta = Keyword.get(opts, :awr_beta, 1.5)
     explore_eps = Keyword.get(opts, :explore_eps, 0.25)
-    anchor_rows = Keyword.get(opts, :anchor_rows, [])
-    val_rows = Keyword.get(opts, :val_rows, [])
+
+    anchor_rows =
+      case Keyword.fetch(opts, :anchor_rows) do
+        :error -> []
+        {:ok, path} when is_binary(path) -> PremeMl.RowCheck.load!(path, store).train_rows
+        _ -> raise ArgumentError, "expected checked batch directory for anchor_rows"
+      end
+
+    val_rows =
+      case Keyword.fetch(opts, :val_rows) do
+        :error -> []
+        {:ok, path} when is_binary(path) -> PremeMl.RowCheck.load!(path, store).val_rows
+        _ -> raise ArgumentError, "expected checked batch directory for val_rows"
+      end
+
     eval_pairs = Keyword.get(opts, :eval_pairs, 1)
     train_seed_base = Keyword.get(opts, :train_base_seed, 82_000_000)
     eval_seed_base = Keyword.get(opts, :eval_base_seed, 88_000_000)

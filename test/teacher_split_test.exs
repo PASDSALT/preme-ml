@@ -175,7 +175,7 @@ defmodule PremeMl.TeacherSplitTest do
       p2 = save_with_receipt(dir_b, r2, digest)
 
       tb =
-        TeacherBridge.extract_replays([p1, p2], {[{"bears", deck, deck}], setup},
+        TeacherBridge.build_for_check([p1, p2], {[{"bears", deck, deck}], setup},
           val_mod: 4,
           max_concurrency: 2
         )

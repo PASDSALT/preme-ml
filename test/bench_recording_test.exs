@@ -86,7 +86,7 @@ defmodule PremeMl.BenchRecordingTest do
     assert :ok = RecordingGate.certify(path, bundle, setup[:card_store])
     {:ok, _} = PremeAgents.Replay.save!(%{replay | seed: replay.seed + 1}, path)
     assert {:error, :changed_replay} = RecordingGate.load(path)
-    bridge = PremeMl.NativeNN.TeacherBridge.extract_replays([path], {[{"demo", a, b}], setup})
+    bridge = PremeMl.NativeNN.TeacherBridge.build_for_check([path], {[{"demo", a, b}], setup})
     assert bridge.train_rows == [] and bridge.val_rows == []
     assert bridge.status_counts[{:verification_failed, :changed_replay}] == 1
   end

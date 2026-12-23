@@ -130,6 +130,7 @@ defmodule PremeMl.RowCheckTest do
   @tag :tmp_dir
   test "every row kind is independently checked before dataset admission", %{tmp_dir: dir} do
     suite = FixedGames.setup()
+    store = elem(suite, 1)[:card_store]
 
     for seed <- [1, 2] do
       {:ok, r, d} = FixedGames.game(suite, seed)
@@ -152,8 +153,8 @@ defmodule PremeMl.RowCheckTest do
       )
     end
 
-    assert_raise ArgumentError, ~r/row check/, fn -> RowCheck.require_batch!(dir) end
-    games = RowCheck.check_batch!(dir, suite)
+    assert_raise ArgumentError, ~r/row check/, fn -> RowCheck.load_fixture!(dir, store) end
+    games = RowCheck.check_fixture_batch!(dir, suite)
     kinds = MapSet.new(Enum.flat_map(games, &Map.keys(&1.kinds)))
 
     assert kinds ==
@@ -161,12 +162,29 @@ defmodule PremeMl.RowCheckTest do
                ~w(priority choose_targets mulligan_decision mulligan_bottom declare_attackers declare_blockers confirm_may choose_kicker choose_buyback pay_optional_cost)a
              )
 
-    assert map_size(RowCheck.require_batch!(dir)) == 2
+    assert_raise ArgumentError, fn -> RowCheck.load!(dir, store) end
 
-    result =
-      PremeMl.NativeNN.TeacherBridge.extract_replays(RowCheck.paths(dir), suite, log?: false)
+    results =
+      for p <- RowCheck.paths(dir),
+          do: PremeMl.NativeNN.TeacherBridge.build_for_check([p], suite, log?: false)
 
-    assert length(result.sources) == 2
+    loaded = RowCheck.load_fixture!(dir, store)
+
+    for split <- [:train_rows, :val_rows],
+        do: assert(loaded[split] == Enum.flat_map(results, & &1[split]))
+
+    for file <- ["checked-rows.etf", "replays/fixed-1.json.gz.verification.json"] do
+      file = Path.join(dir, file)
+      old = File.read!(file)
+      File.write!(file, old <> " ")
+      assert_raise ArgumentError, fn -> RowCheck.load_fixture!(dir, store) end
+      File.write!(file, old)
+    end
+
+    extra = Path.join(dir, "replays/extra.json.gz")
+    File.cp!(hd(RowCheck.paths(dir)), extra)
+    assert_raise ArgumentError, fn -> RowCheck.load_fixture!(dir, store) end
+    File.rm!(extra)
     path = hd(RowCheck.paths(dir))
     {:ok, replay} = PremeAgents.Replay.load(path)
 
@@ -174,7 +192,7 @@ defmodule PremeMl.RowCheckTest do
       Path.wildcard(Path.join([dir, "ledger", "repro", replay.id, "findings", "*.etf"]))
 
     bundle = :erlang.binary_to_term(File.read!(bundle_path))
-    one = PremeMl.NativeNN.TeacherBridge.extract_replays([path], suite, log?: false)
+    one = PremeMl.NativeNN.TeacherBridge.build_for_check([path], suite, log?: false)
     [row | rest] = one.train_rows ++ one.val_rows
 
     for corrupt <- [
@@ -190,6 +208,6 @@ defmodule PremeMl.RowCheckTest do
     end
 
     File.write!(hd(RowCheck.paths(dir)), "changed")
-    assert_raise ArgumentError, ~r/stale/, fn -> RowCheck.require_batch!(dir) end
+    assert_raise ArgumentError, ~r/stale/, fn -> RowCheck.load_fixture!(dir, store) end
   end
 end

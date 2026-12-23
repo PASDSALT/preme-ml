@@ -24,25 +24,49 @@ defmodule PremeMl.RowCheck do
 
   def paths(dir), do: Path.wildcard(Path.join([dir, "replays", "*.json.gz"])) |> Enum.sort()
 
-  def check_batch!(dir, {_, setup} = suite) do
-    receipt = Path.join(dir, @receipt)
+  @rows "checked-rows.etf"
+  @root Path.expand("../..", __DIR__)
 
-    case File.rm(receipt) do
-      :ok -> :ok
-      {:error, :enoent} -> :ok
-      {:error, reason} -> raise File.Error, reason: reason, path: receipt, action: "invalidate"
+  def check_batch!(dir, suite), do: write_batch!(dir, suite, :verified)
+  @doc false
+  def check_fixture_batch!(dir, suite), do: write_batch!(dir, suite, :fixture)
+
+  defp checkout do
+    {rev, 0} = System.cmd("git", ["rev-parse", "HEAD"], cd: @root)
+    {status, 0} = System.cmd("git", ["status", "--porcelain"], cd: @root)
+    {String.trim(rev), status == ""}
+  end
+
+  defp write_batch!(dir, {_, setup} = suite, mode) do
+    receipt = Path.join(dir, @receipt)
+    file = Path.join(dir, @rows)
+
+    for path <- [receipt, file] do
+      case File.rm(path) do
+        :ok -> :ok
+        {:error, :enoent} -> :ok
+        {:error, reason} -> raise File.Error, reason: reason, path: path, action: "invalidate"
+      end
     end
 
+    {commit, clean} = checkout()
     store = Keyword.fetch!(setup, :card_store)
     digest = Preme.CardStore.snapshot_digest(store)
 
-    games =
+    batches =
       for path <- paths(dir) do
         id = Path.basename(path, ".json.gz")
         [bp] = Path.wildcard(Path.join([dir, "ledger", "repro", id, "findings", "*.etf"]))
+        {:ok, raw} = PremeAgents.Replay.load(path)
+
+        for {_, seat} <- raw.seats,
+            seat.backend not in [:local, :heuristic, "local", "heuristic"] do
+          raise ArgumentError, "hosted teachers unsupported, local teachers only"
+        end
+
         :ok = RecordingGate.certify(path, bp, store)
         {:ok, replay, source} = RecordingGate.load_source(path, digest)
-        result = PremeMl.NativeNN.TeacherBridge.extract_replays([path], suite, log?: false)
+        result = PremeMl.NativeNN.TeacherBridge.build_for_check([path], suite, log?: false)
 
         unless result.status_counts == %{complete: 1} and result.sources == [source],
           do: raise("bridge refused #{id}: #{inspect(result.status_counts)}")
@@ -51,38 +75,83 @@ defmodule PremeMl.RowCheck do
         rows = result.train_rows ++ result.val_rows
         check!(bundle, replay, store, rows)
 
-        %{
+        game = %{
           file: Path.basename(path),
           sha256: source.replay_sha256,
           rows: length(rows),
           kinds: Enum.frequencies_by(rows, & &1.request.kind),
           verification: verification(path)
         }
+
+        {game, result.train_rows, result.val_rows}
       end
 
+    games = Enum.map(batches, &elem(&1, 0))
     if Enum.sum_by(games, & &1.rows) == 0, do: raise("no checked teacher rows")
-    File.write!(receipt, Jason.encode!(%{version: 1, games: games}))
+
+    bytes =
+      :erlang.term_to_binary(
+        %{
+          train_rows: Enum.flat_map(batches, &elem(&1, 1)),
+          val_rows: Enum.flat_map(batches, &elem(&1, 2))
+        },
+        [:compressed]
+      )
+
+    stamp = %{
+      version: 2,
+      mode: mode,
+      games: games,
+      commit: commit,
+      clean: clean and checkout() == {commit, true},
+      store_digest: digest,
+      rows_sha256: RecordingGate.fingerprint(bytes)
+    }
+
+    File.write!(file, bytes)
+    File.write!(receipt, Jason.encode!(stamp))
     games
   end
 
   defp verification(path), do: RecordingGate.fingerprint(File.read!(path <> ".verification.json"))
 
-  def require_batch!(dir) do
-    with {:ok, bytes} <- File.read(Path.join(dir, @receipt)),
-         {:ok, %{"version" => 1, "games" => [_ | _] = games}} <- Jason.decode(bytes),
+  def load!(dir, store), do: read_batch!(dir, store, "verified")
+  @doc false
+  def load_fixture!(dir, store), do: read_batch!(dir, store, "fixture")
+
+  defp read_batch!(dir, store, mode) do
+    digest = Preme.CardStore.snapshot_digest(store)
+
+    with {:ok, json} <- File.read(Path.join(dir, @receipt)),
+         {:ok,
+          %{
+            "mode" => ^mode,
+            "version" => 2,
+            "games" => [_ | _] = games,
+            "store_digest" => ^digest,
+            "commit" => rev
+          } = stamp} <- Jason.decode(json),
+         true <-
+           mode == "fixture" or
+             (stamp["clean"] == true and is_binary(rev) and byte_size(rev) == 40),
          true <- Enum.map(games, & &1["file"]) == Enum.map(paths(dir), &Path.basename/1),
-         true <- Enum.sum_by(games, & &1["rows"]) > 0 do
-      Map.new(games, fn g ->
+         {:ok, bytes} <- File.read(Path.join(dir, @rows)),
+         true <- RecordingGate.fingerprint(bytes) == stamp["rows_sha256"] do
+      for g <- games do
         path = Path.join([dir, "replays", g["file"]])
 
-        unless verification(path) == g["verification"] and
-                 RecordingGate.fingerprint(File.read!(path)) == g["sha256"],
-               do: raise(ArgumentError, "stale row check for #{path}")
+        with {:ok, _, source} <- RecordingGate.load_source(path, digest),
+             true <-
+               source.replay_sha256 == g["sha256"] and verification(path) == g["verification"] do
+          :ok
+        else
+          _ -> raise ArgumentError, "stale row check for #{path}"
+        end
+      end
 
-        {path, g["sha256"]}
-      end)
+      :erlang.binary_to_term(bytes)
     else
-      _ -> raise ArgumentError, "missing or incomplete row check for #{dir}"
+      _ -> raise ArgumentError, "missing, dirty or stale row check for #{dir}"
     end
   end
 

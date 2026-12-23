@@ -197,7 +197,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
     {path, _bundle} = certify_game!(dir, replay, diag, store)
 
     out =
-      TeacherBridge.extract_replays([path], {[{"hbears", deck, deck}], setup},
+      TeacherBridge.build_for_check([path], {[{"hbears", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -440,7 +440,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
     {path, _bundle} = certify_game!(dir, replay, diag, store)
 
     out =
-      TeacherBridge.extract_replays([path], {[{"dup-match", deck, deck}], setup},
+      TeacherBridge.build_for_check([path], {[{"dup-match", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -500,7 +500,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     bad_q_out =
-      TeacherBridge.extract_replays([bad_q_path], {[{"dup-match", deck, deck}], setup},
+      TeacherBridge.build_for_check([bad_q_path], {[{"dup-match", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -524,7 +524,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     bad_obs_out =
-      TeacherBridge.extract_replays([bad_obs_path], {[{"dup-match", deck, deck}], setup},
+      TeacherBridge.build_for_check([bad_obs_path], {[{"dup-match", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -546,7 +546,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     missing_key_out =
-      TeacherBridge.extract_replays([missing_key_path], {[{"dup-match", deck, deck}], setup},
+      TeacherBridge.build_for_check([missing_key_path], {[{"dup-match", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -567,7 +567,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     unknown_key_out =
-      TeacherBridge.extract_replays([unknown_key_path], {[{"dup-match", deck, deck}], setup},
+      TeacherBridge.build_for_check([unknown_key_path], {[{"dup-match", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -590,7 +590,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     missing_yes_out =
-      TeacherBridge.extract_replays([missing_yes_path], {[{"dup-match", deck, deck}], setup},
+      TeacherBridge.build_for_check([missing_yes_path], {[{"dup-match", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -616,7 +616,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     bad_ans_out =
-      TeacherBridge.extract_replays([bad_ans_path], {[{"dup-match", deck, deck}], setup},
+      TeacherBridge.build_for_check([bad_ans_path], {[{"dup-match", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -643,7 +643,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     bad_noul_out =
-      TeacherBridge.extract_replays([bad_noul_path], {[{"dup-match", deck, deck}], setup},
+      TeacherBridge.build_for_check([bad_noul_path], {[{"dup-match", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -766,7 +766,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
     {path, _bundle} = certify_game!(dir, replay, diag, store)
 
     out =
-      TeacherBridge.extract_replays([path], {[{"seq-combat", deck, deck}], setup},
+      TeacherBridge.build_for_check([path], {[{"seq-combat", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
