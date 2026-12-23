@@ -14,7 +14,7 @@ defmodule PremeMl.RecordingGate do
   alias PremeAgents.Replay
 
   @receipt_version 4
-  @test_env Mix.env() == :test
+  @approved_store "c0050e236585921cc405208cc4d5afcbc47f41bb54ee209b72c59ceb813400dd"
 
   # Single source of truth for revisions admitted to training datasets.
   @approved_preme_revs [
@@ -22,20 +22,15 @@ defmodule PremeMl.RecordingGate do
   ]
 
   @approved_preme_agents_revs [
-    "b91cdf81fa6736da7c6252cec8b8a0cc43638542"
+    "4095d653ddd9eae3c1964c46983654c92b87846f"
   ]
 
   @spec receipt_version() :: pos_integer()
   def receipt_version, do: @receipt_version
 
   @spec approved_revisions() :: %{preme: [String.t()], preme_agents: [String.t()]}
-  def approved_revisions do
-    if @test_env do
-      Application.get_env(:preme_ml, :recording_test_revisions, production_revisions())
-    else
-      production_revisions()
-    end
-  end
+  def approved_revisions, do: production_revisions()
+  def approved_store, do: @approved_store
 
   def production_revisions do
     %{
@@ -45,9 +40,17 @@ defmodule PremeMl.RecordingGate do
   end
 
   def certify(path, bundle_path, store, expected \\ nil) do
+    certify_as(path, bundle_path, store, expected, :verified)
+  end
+
+  @doc false
+  def certify_fixture(path, bundle_path, store, expected \\ nil),
+    do: certify_as(path, bundle_path, store, expected, :fixture)
+
+  defp certify_as(path, bundle_path, store, expected, mode) do
     bytes = File.read!(path)
     digest = fingerprint(bytes)
-    result = verify(bytes, bundle_path, store, expected)
+    result = verify(bytes, bundle_path, store, expected, mode)
 
     receipt =
       case result do
@@ -78,7 +81,16 @@ defmodule PremeMl.RecordingGate do
     with {:ok, replay, _} <- load_source(path, store_digest), do: {:ok, replay}
   end
 
-  def load_source(path, store_digest) do
+  @doc false
+  def load_fixture(path, digest \\ nil) do
+    with {:ok, replay, _} <- load_fixture_source(path, digest), do: {:ok, replay}
+  end
+
+  @doc false
+  def load_fixture_source(path, digest), do: read_source(path, digest, :fixture)
+  def load_source(path, digest), do: read_source(path, digest, :verified)
+
+  defp read_source(path, store_digest, mode) do
     with {:ok, raw} <- File.read(path <> ".verification.json"),
          {:ok, receipt} <- Jason.decode(raw),
          :ok <- check_receipt_status(receipt),
@@ -89,11 +101,19 @@ defmodule PremeMl.RecordingGate do
          }
          when is_binary(hash) and is_binary(store) <- receipt,
          :ok <- check_receipt_provenance(Map.get(receipt, "provenance")),
-         :ok <- require_match(@test_env or receipt["build_check"] == "verified", :unchecked_build),
+         :ok <- require_match(receipt["build_check"] == Atom.to_string(mode), :unchecked_build),
+         :ok <- require_match(mode == :fixture or store == @approved_store, :unapproved_store),
          :ok <- require_match(is_nil(store_digest) or store_digest == store, :store_mismatch),
          {:ok, bytes} <- File.read(path),
          :ok <- require_match(hash == fingerprint(bytes), :changed_replay) do
       with {:ok, replay} <- Replay.decode(bytes),
+           :ok <-
+             require_match(
+               mode == :fixture or
+                 (replay.provenance[:build_check] == :verified and
+                    serialize_provenance(replay.provenance) == receipt["provenance"]),
+               :unchecked_build
+             ),
            do:
              {:ok, replay,
               %{provenance: receipt["provenance"], store_digest: store, replay_sha256: hash}}
@@ -195,7 +215,7 @@ defmodule PremeMl.RecordingGate do
   defp require_match(true, _), do: :ok
   defp require_match(false, why), do: {:error, why}
 
-  defp verify(bytes, bundle_path, store, expected) do
+  defp verify(bytes, bundle_path, store, expected, mode) do
     b = bundle_path |> File.read!() |> :erlang.binary_to_term()
     prov = get_in(b, [:meta, :provenance])
 
@@ -210,7 +230,14 @@ defmodule PremeMl.RecordingGate do
            require_match(b.version == 4 and is_binary(b.meta.card_store_digest), :unversioned),
          :ok <- check_provenance(prov, Map.get(r, :provenance)),
          :ok <- require_match(r[:provenance] == prov, :missing_provenance),
-         :ok <- require_match(@test_env or prov[:build_check] == :verified, :unchecked_build),
+         :ok <- require_match(prov[:build_check] == mode, :unchecked_build),
+         :ok <-
+           require_match(
+             mode == :fixture or
+               (b.meta.card_store_digest == @approved_store and
+                  Preme.CardStore.snapshot_digest(store) == @approved_store),
+             :unapproved_store
+           ),
          :ok <-
            require_match(
              r.id == b.meta.game_id and r.matchup_id == b.meta.matchup_id and r.seed == b.seed,

@@ -29,6 +29,7 @@ defmodule PremeMl.BenchRecordingTest do
 
     out =
       PremeMl.Bench.run_series([{"demo", a, b}], setup, local, profile,
+        fixture?: true,
         record_dir: dir,
         pairs_per_matchup: 1
       )
@@ -61,32 +62,33 @@ defmodule PremeMl.BenchRecordingTest do
     path =
       Enum.find(
         Path.wildcard(Path.join(dir, "replays/*.json.gz")),
-        &match?({:ok, _}, RecordingGate.load(&1))
+        &match?({:ok, _}, RecordingGate.load_fixture(&1))
       )
 
-    {:ok, replay} = RecordingGate.load(path)
+    assert {:error, :unchecked_build} = RecordingGate.load(path)
+    {:ok, replay} = RecordingGate.load_fixture(path)
     receipt_path = path <> ".verification.json"
     receipt = File.read!(receipt_path)
     File.write!(receipt_path, Jason.encode!(Map.put(Jason.decode!(receipt), "version", 1)))
-    assert {:error, {:outdated_verification, 1}} = RecordingGate.load(path)
+    assert {:error, {:outdated_verification, 1}} = RecordingGate.load_fixture(path)
     File.write!(receipt_path, Jason.encode!(Map.put(Jason.decode!(receipt), "version", 2)))
-    assert {:error, {:outdated_verification, 2}} = RecordingGate.load(path)
+    assert {:error, {:outdated_verification, 2}} = RecordingGate.load_fixture(path)
     File.write!(receipt_path, receipt)
-    assert {:error, :store_mismatch} = RecordingGate.load(path, "different store")
+    assert {:error, :store_mismatch} = RecordingGate.load_fixture(path, "different store")
     bundle = Enum.find(bundles, &String.contains?(&1, "/" <> replay.id <> "/"))
     other = hd(bundles -- [bundle])
-    assert {:error, :identity} = RecordingGate.certify(path, other, setup[:card_store])
-    assert {:error, {:rejected, _}} = RecordingGate.load(path)
-    assert :ok = RecordingGate.certify(path, bundle, setup[:card_store])
+    assert {:error, :identity} = RecordingGate.certify_fixture(path, other, setup[:card_store])
+    assert {:error, {:rejected, _}} = RecordingGate.load_fixture(path)
+    assert :ok = RecordingGate.certify_fixture(path, bundle, setup[:card_store])
     bytes = File.read!(path)
     scripted = put_in(replay.result.scripted?, true)
     {:ok, _} = PremeAgents.Replay.save!(scripted, path)
-    assert {:error, :scripted} = RecordingGate.certify(path, bundle, setup[:card_store])
+    assert {:error, :scripted} = RecordingGate.certify_fixture(path, bundle, setup[:card_store])
     File.write!(path, bytes)
-    assert :ok = RecordingGate.certify(path, bundle, setup[:card_store])
+    assert :ok = RecordingGate.certify_fixture(path, bundle, setup[:card_store])
     {:ok, _} = PremeAgents.Replay.save!(%{replay | seed: replay.seed + 1}, path)
-    assert {:error, :changed_replay} = RecordingGate.load(path)
-    bridge = PremeMl.NativeNN.TeacherBridge.build_for_check([path], {[{"demo", a, b}], setup})
+    assert {:error, :changed_replay} = RecordingGate.load_fixture(path)
+    bridge = PremeMl.NativeNN.TeacherBridge.build_fixture([path], {[{"demo", a, b}], setup})
     assert bridge.train_rows == [] and bridge.val_rows == []
     assert bridge.status_counts[{:verification_failed, :changed_replay}] == 1
   end

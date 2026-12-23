@@ -53,6 +53,7 @@ defmodule PremeMl.VisibleFailuresTest do
       capture_io(fn ->
         out =
           Bench.run_series([{"demo", a, b}], setup, profile, profile,
+            fixture?: true,
             record_dir: dir,
             pairs_per_matchup: 1,
             max_turns: 1,
@@ -76,6 +77,7 @@ defmodule PremeMl.VisibleFailuresTest do
     # Resuming via ledger preserves rejected_count and certification_error
     resumed_ledger =
       Bench.run_series([{"demo", a, b}], setup, profile, profile,
+        fixture?: true,
         record_dir: dir,
         pairs_per_matchup: 1,
         max_turns: 1,
@@ -92,6 +94,7 @@ defmodule PremeMl.VisibleFailuresTest do
 
     resumed_file =
       Bench.run_series([{"demo", a, b}], setup, profile, profile,
+        fixture?: true,
         record_dir: dir,
         pairs_per_matchup: 1,
         max_turns: 1,
@@ -227,13 +230,14 @@ defmodule PremeMl.VisibleFailuresTest do
       Jason.encode!(%{
         version: RecordingGate.receipt_version(),
         status: "verified",
+        build_check: :fixture,
         sha256: sha,
         store_digest: "d",
         provenance: prov
       })
     )
 
-    assert {:error, {:gunzip_failed, gz_msg}} = RecordingGate.load(bad_replay)
+    assert {:error, {:gunzip_failed, gz_msg}} = RecordingGate.load_fixture(bad_replay)
     assert is_binary(gz_msg) and byte_size(gz_msg) > 0
 
     # 1b. Valid gzip of non-map JSON -> Replay.validate_replay raises BadMapError, preserved by load/2
@@ -246,6 +250,7 @@ defmodule PremeMl.VisibleFailuresTest do
       Jason.encode!(%{
         version: RecordingGate.receipt_version(),
         status: "verified",
+        build_check: :fixture,
         sha256: sha2,
         store_digest: "d",
         provenance: prov
@@ -253,7 +258,7 @@ defmodule PremeMl.VisibleFailuresTest do
     )
 
     assert {:error, {:unreadable_replay, BadMapError, exc_msg}} =
-             RecordingGate.load(non_map_replay)
+             RecordingGate.load_fixture(non_map_replay)
 
     assert is_binary(exc_msg) and byte_size(exc_msg) > 0
 
@@ -262,7 +267,7 @@ defmodule PremeMl.VisibleFailuresTest do
     File.write!(bad_bundle, "not an etf term")
 
     assert {:error, {:invalid_recording, b_mod, b_msg}} =
-             RecordingGate.certify(bad_replay, bad_bundle, nil)
+             RecordingGate.certify_fixture(bad_replay, bad_bundle, nil)
 
     assert is_atom(b_mod) and b_mod != nil
     assert is_binary(b_msg) and byte_size(b_msg) > 0

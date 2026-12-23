@@ -21,6 +21,7 @@ defmodule PremeMl.TeacherSplitTest do
       Jason.encode!(%{
         version: RecordingGate.receipt_version(),
         status: "verified",
+        build_check: :fixture,
         sha256: sha,
         store_digest: store_digest,
         provenance: %{
@@ -175,7 +176,7 @@ defmodule PremeMl.TeacherSplitTest do
       p2 = save_with_receipt(dir_b, r2, digest)
 
       tb =
-        TeacherBridge.build_for_check([p1, p2], {[{"bears", deck, deck}], setup},
+        TeacherBridge.build_fixture([p1, p2], {[{"bears", deck, deck}], setup},
           val_mod: 4,
           max_concurrency: 2
         )

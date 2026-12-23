@@ -63,6 +63,10 @@ defmodule PremeMl.NativeNN.TeacherBridge do
   def choice_probabilities(_, _), do: :ambiguous
 
   @doc false
+  def build_fixture(paths, suite, opts \\ []),
+    do: build_for_check(paths, suite, Keyword.put(opts, :fixture?, true))
+
+  @doc false
   def build_for_check(paths, {matches, setup}, opts \\ []) when is_list(paths) do
     concurrency = Keyword.get(opts, :max_concurrency, 6)
     val_mod = Keyword.get(opts, :val_mod, 10)
@@ -71,13 +75,18 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
     digest = Preme.CardStore.snapshot_digest(setup[:card_store])
 
+    load =
+      if opts[:fixture?],
+        do: &RecordingGate.load_fixture_source/2,
+        else: &RecordingGate.load_source/2
+
     selected_paths = Enum.sort(paths)
 
     results =
       selected_paths
       |> Task.async_stream(
         fn path ->
-          extract_one(path, matches, setup, digest, val_mod)
+          extract_one(path, matches, setup, digest, val_mod, load)
         end,
         max_concurrency: concurrency,
         timeout: timeout_ms,
@@ -387,8 +396,8 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
   # --- Single Replay Recovery ---
 
-  defp extract_one(path, matches, setup, digest, val_mod) do
-    case RecordingGate.load_source(path, digest) do
+  defp extract_one(path, matches, setup, digest, val_mod, load) do
+    case load.(path, digest) do
       {:ok, r, source} ->
         split = split_for_deal(r.matchup_id, r.seed, val_mod)
         winner = get_in(r, [:result, :winner_player_id])

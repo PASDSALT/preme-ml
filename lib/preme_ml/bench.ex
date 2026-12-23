@@ -113,6 +113,7 @@ defmodule PremeMl.Bench do
     seed_base = Keyword.get(opts, :seed_base, 1_600_000)
     max_conc = Keyword.get(opts, :max_concurrency, 8)
     record_dir = Keyword.get(opts, :record_dir)
+    fixture? = Keyword.get(opts, :fixture?, false)
 
     ledger_dir =
       Keyword.get(opts, :ledger_dir, if(record_dir, do: Path.join(record_dir, "ledger")))
@@ -139,8 +140,13 @@ defmodule PremeMl.Bench do
           if File.exists?(path) do
             case Replay.load(path) do
               {:ok, cached} ->
+                load =
+                  if fixture?,
+                    do: &PremeMl.RecordingGate.load_fixture/1,
+                    else: &PremeMl.RecordingGate.load/1
+
                 cert_err =
-                  case PremeMl.RecordingGate.load(path) do
+                  case load.(path) do
                     {:ok, _} -> nil
                     {:error, reason} -> inspect(reason)
                   end
@@ -174,7 +180,7 @@ defmodule PremeMl.Bench do
       RunLedger.run_pool(
         jobs,
         fn job, _attempt_id ->
-          run_one(job, setup, prof_a, prof_b, record_dir, ledger_dir, max_turns)
+          run_one(job, setup, prof_a, prof_b, record_dir, ledger_dir, max_turns, fixture?)
         end,
         ledger_dir: ledger_dir,
         resume?: resume?,
@@ -291,7 +297,7 @@ defmodule PremeMl.Bench do
     }
   end
 
-  defp run_one(job, setup, prof_a, prof_b, record_dir, ledger_dir, max_turns) do
+  defp run_one(job, setup, prof_a, prof_b, record_dir, ledger_dir, max_turns, fixture?) do
     {s1, s2} = if job.swap?, do: {prof_b, prof_a}, else: {prof_a, prof_b}
     gid = job.game_id
 
@@ -332,8 +338,13 @@ defmodule PremeMl.Bench do
               Map.put(diag, :replay_sha256, hash)
             )
 
+          certify =
+            if fixture?,
+              do: &PremeMl.RecordingGate.certify_fixture/4,
+              else: &PremeMl.RecordingGate.certify/4
+
           cert_err =
-            case PremeMl.RecordingGate.certify(path, bundle, setup[:card_store], replay) do
+            case certify.(path, bundle, setup[:card_store], replay) do
               :ok -> nil
               {:error, reason} -> inspect(reason)
             end

@@ -180,7 +180,7 @@ defmodule PremeMl.RowCheckTest do
 
     results =
       for p <- RowCheck.paths(dir),
-          do: PremeMl.NativeNN.TeacherBridge.build_for_check([p], suite, log?: false)
+          do: PremeMl.NativeNN.TeacherBridge.build_fixture([p], suite, log?: false)
 
     loaded = RowCheck.load_fixture!(dir, store)
 
@@ -215,7 +215,7 @@ defmodule PremeMl.RowCheckTest do
       Path.wildcard(Path.join([dir, "ledger", "repro", replay.id, "findings", "*.etf"]))
 
     bundle = :erlang.binary_to_term(File.read!(bundle_path))
-    one = PremeMl.NativeNN.TeacherBridge.build_for_check([path], suite, log?: false)
+    one = PremeMl.NativeNN.TeacherBridge.build_fixture([path], suite, log?: false)
     [row | rest] = one.train_rows ++ one.val_rows
 
     for corrupt <- [

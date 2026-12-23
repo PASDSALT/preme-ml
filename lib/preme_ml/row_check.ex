@@ -64,9 +64,23 @@ defmodule PremeMl.RowCheck do
           raise ArgumentError, "hosted teachers unsupported, local teachers only"
         end
 
-        :ok = RecordingGate.certify(path, bp, store)
-        {:ok, replay, source} = RecordingGate.load_source(path, digest)
-        result = PremeMl.NativeNN.TeacherBridge.build_for_check([path], suite, log?: false)
+        certify =
+          if mode == :fixture,
+            do: &RecordingGate.certify_fixture/3,
+            else: &RecordingGate.certify/3
+
+        case certify.(path, bp, store) do
+          :ok -> :ok
+          {:error, why} -> raise ArgumentError, "recording refused #{id} #{inspect(why)}"
+        end
+
+        {:ok, replay, source} = source(mode, path, digest)
+
+        result =
+          PremeMl.NativeNN.TeacherBridge.build_for_check([path], suite,
+            log?: false,
+            fixture?: mode == :fixture
+          )
 
         unless result.status_counts == %{complete: 1} and result.sources == [source],
           do: raise("bridge refused #{id}: #{inspect(result.status_counts)}")
@@ -113,6 +127,11 @@ defmodule PremeMl.RowCheck do
     games
   end
 
+  defp source(mode, path, digest) when mode in [:fixture, "fixture"],
+    do: RecordingGate.load_fixture_source(path, digest)
+
+  defp source(_, path, digest), do: RecordingGate.load_source(path, digest)
+
   defp verification(path), do: RecordingGate.fingerprint(File.read!(path <> ".verification.json"))
 
   def load!(dir, store), do: read_batch!(dir, store, "verified")
@@ -140,7 +159,7 @@ defmodule PremeMl.RowCheck do
       for g <- games do
         path = Path.join([dir, "replays", g["file"]])
 
-        with {:ok, _, source} <- RecordingGate.load_source(path, digest),
+        with {:ok, _, source} <- source(mode, path, digest),
              true <-
                source.replay_sha256 == g["sha256"] and verification(path) == g["verification"] do
           :ok

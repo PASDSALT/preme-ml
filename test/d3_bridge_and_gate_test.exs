@@ -12,7 +12,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
   test "production revision allowlists are exact and distinct" do
     assert RecordingGate.production_revisions() == %{
              preme: ["eeb190d1bee8bdebff73411fef1e9b5924b63c2d"],
-             preme_agents: ["b91cdf81fa6736da7c6252cec8b8a0cc43638542"]
+             preme_agents: ["4095d653ddd9eae3c1964c46983654c92b87846f"]
            }
   end
 
@@ -70,7 +70,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
         provenance: diag.provenance
       })
 
-    assert :ok = RecordingGate.certify(path, bundle, store, replay)
+    assert :ok = RecordingGate.certify_fixture(path, bundle, store, replay)
     {path, bundle}
   end
 
@@ -83,6 +83,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
     base = %{
       "version" => RecordingGate.receipt_version(),
       "status" => "verified",
+      "build_check" => "fixture",
       "sha256" => sha,
       "store_digest" => store_digest,
       "provenance" => %{
@@ -197,7 +198,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
     {path, _bundle} = certify_game!(dir, replay, diag, store)
 
     out =
-      TeacherBridge.build_for_check([path], {[{"hbears", deck, deck}], setup},
+      TeacherBridge.build_fixture([path], {[{"hbears", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -440,7 +441,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
     {path, _bundle} = certify_game!(dir, replay, diag, store)
 
     out =
-      TeacherBridge.build_for_check([path], {[{"dup-match", deck, deck}], setup},
+      TeacherBridge.build_fixture([path], {[{"dup-match", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -500,7 +501,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     bad_q_out =
-      TeacherBridge.build_for_check([bad_q_path], {[{"dup-match", deck, deck}], setup},
+      TeacherBridge.build_fixture([bad_q_path], {[{"dup-match", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -524,7 +525,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     bad_obs_out =
-      TeacherBridge.build_for_check([bad_obs_path], {[{"dup-match", deck, deck}], setup},
+      TeacherBridge.build_fixture([bad_obs_path], {[{"dup-match", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -546,7 +547,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     missing_key_out =
-      TeacherBridge.build_for_check([missing_key_path], {[{"dup-match", deck, deck}], setup},
+      TeacherBridge.build_fixture([missing_key_path], {[{"dup-match", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -567,7 +568,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     unknown_key_out =
-      TeacherBridge.build_for_check([unknown_key_path], {[{"dup-match", deck, deck}], setup},
+      TeacherBridge.build_fixture([unknown_key_path], {[{"dup-match", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -590,7 +591,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     missing_yes_out =
-      TeacherBridge.build_for_check([missing_yes_path], {[{"dup-match", deck, deck}], setup},
+      TeacherBridge.build_fixture([missing_yes_path], {[{"dup-match", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -616,7 +617,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     bad_ans_out =
-      TeacherBridge.build_for_check([bad_ans_path], {[{"dup-match", deck, deck}], setup},
+      TeacherBridge.build_fixture([bad_ans_path], {[{"dup-match", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -643,7 +644,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     bad_noul_out =
-      TeacherBridge.build_for_check([bad_noul_path], {[{"dup-match", deck, deck}], setup},
+      TeacherBridge.build_fixture([bad_noul_path], {[{"dup-match", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -766,7 +767,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
     {path, _bundle} = certify_game!(dir, replay, diag, store)
 
     out =
-      TeacherBridge.build_for_check([path], {[{"seq-combat", deck, deck}], setup},
+      TeacherBridge.build_fixture([path], {[{"seq-combat", deck, deck}], setup},
         max_concurrency: 1,
         log?: false
       )
@@ -799,7 +800,9 @@ defmodule PremeMl.D3BridgeAndGateTest do
 
     stripped = Path.join(dir, "unstamped.json.gz")
     {:ok, _} = Replay.save!(Map.delete(replay, :provenance), stripped)
-    assert {:error, :missing_provenance} = RecordingGate.certify(stripped, bundle_path, store)
+
+    assert {:error, :missing_provenance} =
+             RecordingGate.certify_fixture(stripped, bundle_path, store)
 
     # 1. Valid receipt carries version 4 and exact provenance stamp
     receipt = Jason.decode!(File.read!(path <> ".verification.json"))
@@ -809,7 +812,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
     assert receipt["provenance"]["preme_dirty"] == false
     assert receipt["provenance"]["preme_agents_rev"] == diag.provenance.preme_agents_rev
     assert receipt["provenance"]["preme_agents_dirty"] == false
-    assert {:ok, _} = RecordingGate.load(path)
+    assert {:ok, _} = RecordingGate.load_fixture(path)
 
     # 2. Bundle-level certification rejections (each with its own visible reason)
     orig_bundle = bundle_path |> File.read!() |> :erlang.binary_to_term()
@@ -822,7 +825,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
         altered
       )
 
-    assert {:error, :changed_replay} = RecordingGate.certify(altered, bundle_path, store)
+    assert {:error, :changed_replay} = RecordingGate.certify_fixture(altered, bundle_path, store)
 
     index = Enum.find_index(orig_bundle.attempts, &(&1.decision_ref != nil))
 
@@ -837,7 +840,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
 
       bad_path = Path.join(dir, "changed.etf")
       File.write!(bad_path, :erlang.term_to_binary(tampered))
-      result = RecordingGate.certify(path, bad_path, store)
+      result = RecordingGate.certify_fixture(path, bad_path, store)
 
       if key == :decision_ref,
         do: assert(result == {:error, :decision_refs}),
@@ -851,8 +854,8 @@ defmodule PremeMl.D3BridgeAndGateTest do
 
     bad_path = Path.join(dir, "engine.etf")
     File.write!(bad_path, :erlang.term_to_binary(bad))
-    assert {:error, {:diverged, 1, _, _}} = RecordingGate.certify(path, bad_path, store)
-    assert :ok = RecordingGate.certify(path, bundle_path, store)
+    assert {:error, {:diverged, 1, _, _}} = RecordingGate.certify_fixture(path, bad_path, store)
+    assert :ok = RecordingGate.certify_fixture(path, bundle_path, store)
 
     cert_cases = [
       {:missing_provenance,
@@ -883,8 +886,8 @@ defmodule PremeMl.D3BridgeAndGateTest do
       {:ok, _} = Replay.save!(replay_no_prov, r_path)
       File.write!(bad_b_path, :erlang.term_to_binary(bad_bundle))
 
-      assert {:error, ^expected_err} = RecordingGate.certify(r_path, bad_b_path, store)
-      assert {:error, {:rejected, _}} = RecordingGate.load(r_path)
+      assert {:error, ^expected_err} = RecordingGate.certify_fixture(r_path, bad_b_path, store)
+      assert {:error, {:rejected, _}} = RecordingGate.load_fixture(r_path)
     end
 
     # Provenance mismatch between replay and bundle
@@ -893,7 +896,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
     {:ok, _} = Replay.save!(mismatched_replay, mismatch_path)
 
     assert {:error, :provenance_mismatch} =
-             RecordingGate.certify(mismatch_path, bundle_path, store)
+             RecordingGate.certify_fixture(mismatch_path, bundle_path, store)
 
     # 3. Receipt-level load/2 rejections (old versions, missing/dirty/unapproved provenance)
     load_cases = [
@@ -912,7 +915,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
     for {expected_err, overrides} <- load_cases do
       p = Path.join(dir, "load_case_#{System.unique_integer([:positive])}.json.gz")
       write_receipt!(p, replay, diag.card_store_digest, overrides)
-      assert {:error, ^expected_err} = RecordingGate.load(p)
+      assert {:error, ^expected_err} = RecordingGate.load_fixture(p)
     end
   end
 

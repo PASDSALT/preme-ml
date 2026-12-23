@@ -53,6 +53,7 @@ defmodule PremeMl.TeacherBridgeTest do
       Jason.encode!(%{
         version: RecordingGate.receipt_version(),
         status: "verified",
+        build_check: :fixture,
         sha256: sha,
         store_digest: store_digest,
         provenance: %{
@@ -170,7 +171,7 @@ defmodule PremeMl.TeacherBridgeTest do
         provenance: diag.provenance
       })
 
-    assert :ok = RecordingGate.certify(path, bundle, setup[:card_store], replay)
+    assert :ok = RecordingGate.certify_fixture(path, bundle, setup[:card_store], replay)
     {path, replay, {[{"bears", deck, deck}], setup}, diag.card_store_digest}
   end
 
@@ -180,7 +181,7 @@ defmodule PremeMl.TeacherBridgeTest do
       {path, replay, setup, _} = record_clean_game(dir, opts)
       assert Map.take(replay.decision_options["seat1"], Keyword.keys(opts)) == Map.new(opts)
       assert replay.decision_options["seat1"] != replay.decision_options["seat2"]
-      result = TeacherBridge.build_for_check([path], setup, log?: false)
+      result = TeacherBridge.build_fixture([path], setup, log?: false)
       assert result.status_counts == %{complete: 1}
     end
   end
@@ -232,7 +233,7 @@ defmodule PremeMl.TeacherBridgeTest do
     bad = Map.put(replay, :unrecorded_options, [{"seat2", :deck_strategy}])
     p = write_verified_replay(dir, "seat-option", bad, digest)
 
-    assert TeacherBridge.build_for_check([p], suite, log?: false).status_counts == %{
+    assert TeacherBridge.build_fixture([p], suite, log?: false).status_counts == %{
              {:unrecorded_option, "seat2", :deck_strategy} => 1
            }
 
@@ -251,7 +252,7 @@ defmodule PremeMl.TeacherBridgeTest do
       write_verified_replay(dir, "trigger", replay, CardStore.snapshot_digest(bad_store))
 
     bad_out =
-      TeacherBridge.build_for_check(
+      TeacherBridge.build_fixture(
         [changed_path],
         {matches, Keyword.put(setup, :card_store, bad_store)},
         log?: false
@@ -261,7 +262,7 @@ defmodule PremeMl.TeacherBridgeTest do
     assert bad_out.train_rows ++ bad_out.val_rows == []
 
     # Sanity: clean certified replay extracts rows, reports :complete, and counts every decision/step
-    clean_out = TeacherBridge.build_for_check([clean_path], suite, max_concurrency: 1)
+    clean_out = TeacherBridge.build_fixture([clean_path], suite, max_concurrency: 1)
     assert clean_out.status_counts == %{complete: 1}
     assert clean_out.games_total == 1
     assert clean_out.games_complete == 1
@@ -340,7 +341,7 @@ defmodule PremeMl.TeacherBridgeTest do
 
     for {{expected_reason, mutated}, idx} <- Enum.with_index(cases) do
       bad_path = write_verified_replay(dir, "mut_#{expected_reason}_#{idx}", mutated, digest)
-      out = TeacherBridge.build_for_check([bad_path], suite, max_concurrency: 1)
+      out = TeacherBridge.build_fixture([bad_path], suite, max_concurrency: 1)
 
       assert out.train_rows == [] and out.val_rows == [],
              "case #{idx} (#{inspect(expected_reason)}) should emit no rows"
@@ -525,7 +526,7 @@ defmodule PremeMl.TeacherBridgeTest do
     scry_path = write_verified_replay(dir, "scry_shared", scry_replay, digest)
 
     scry_out =
-      TeacherBridge.build_for_check([scry_path], {[{"scry-match", scry_deck, bear_deck}], setup},
+      TeacherBridge.build_fixture([scry_path], {[{"scry-match", scry_deck, bear_deck}], setup},
         max_concurrency: 1
       )
 
@@ -555,7 +556,7 @@ defmodule PremeMl.TeacherBridgeTest do
       path = write_verified_replay(dir, "skipped_#{reason}", changed, digest)
 
       out =
-        TeacherBridge.build_for_check([path], {[{"scry-match", scry_deck, bear_deck}], setup},
+        TeacherBridge.build_fixture([path], {[{"scry-match", scry_deck, bear_deck}], setup},
           log?: false
         )
 
@@ -598,7 +599,7 @@ defmodule PremeMl.TeacherBridgeTest do
     modal_path = write_verified_replay(dir, "modal_fallback", modal_replay, digest)
 
     modal_out =
-      TeacherBridge.build_for_check(
+      TeacherBridge.build_fixture(
         [modal_path],
         {[{"modal-match", modal_deck, bear_deck}], setup},
         max_concurrency: 1
@@ -699,7 +700,7 @@ defmodule PremeMl.TeacherBridgeTest do
     up2_path = write_verified_replay(dir, "up2_other", up2_replay, digest)
 
     up2_out =
-      TeacherBridge.build_for_check([up2_path], {[{"up2-match", up2_deck, bear_deck}], setup},
+      TeacherBridge.build_fixture([up2_path], {[{"up2-match", up2_deck, bear_deck}], setup},
         max_concurrency: 1
       )
 
@@ -708,7 +709,7 @@ defmodule PremeMl.TeacherBridgeTest do
 
     # --- :exception preserves exception struct and message ---
     exc_out =
-      TeacherBridge.build_for_check(
+      TeacherBridge.build_fixture(
         [scry_path],
         {[{"scry-match", scry_deck, bear_deck}], Keyword.delete(setup, :pool)},
         max_concurrency: 1
@@ -739,7 +740,7 @@ defmodule PremeMl.TeacherBridgeTest do
       )
 
     mod_path = write_verified_replay(dir, "skip_reasons", m_replay, digest)
-    out = TeacherBridge.build_for_check([mod_path], suite, max_concurrency: 1)
+    out = TeacherBridge.build_fixture([mod_path], suite, max_concurrency: 1)
 
     assert out.status_counts == %{complete: 1}
     assert out.games_total == 1
@@ -757,7 +758,7 @@ defmodule PremeMl.TeacherBridgeTest do
 
     # Timed-out task MUST be counted in games_total and status_counts
     timed_out =
-      TeacherBridge.build_for_check([clean_path], suite,
+      TeacherBridge.build_fixture([clean_path], suite,
         max_concurrency: 1,
         timeout_ms: 1
       )
@@ -772,7 +773,7 @@ defmodule PremeMl.TeacherBridgeTest do
     File.write!(bad_path, "not gzip")
 
     mixed_out =
-      TeacherBridge.build_for_check([clean_path, bad_path], suite,
+      TeacherBridge.build_fixture([clean_path, bad_path], suite,
         max_concurrency: 1,
         log?: false
       )
