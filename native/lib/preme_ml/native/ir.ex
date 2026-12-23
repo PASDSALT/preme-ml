@@ -608,7 +608,7 @@ defmodule PremeMl.Native.IR do
 
     acc =
       if ab[:event],
-        do: put_in_set(acc, :trigger_events, classify_event(ab[:event])),
+        do: add_event(ab[:event], acc),
         else: acc
 
     acc =
@@ -697,6 +697,12 @@ defmodule PremeMl.Native.IR do
   defp merge_cost(acc, {:tap_objects, _, _}), do: put_in_set(acc, :costs, :tap)
   defp merge_cost(acc, _), do: acc
 
+  defp add_event({:any_of, events}, acc), do: Enum.reduce(events, acc, &add_event/2)
+  defp add_event(event, acc), do: put_in_set(acc, :trigger_events, classify_event(event))
+
+  defp classify_event({:step_begins, step})
+       when step in [:upkeep, :end_step, :beginning_of_combat], do: :upkeep_end
+
   defp classify_event(:enters_battlefield), do: :etb
   defp classify_event(:dies), do: :dies
   defp classify_event(:leaves_battlefield), do: :dies
@@ -716,11 +722,6 @@ defmodule PremeMl.Native.IR do
   defp classify_event({:damage, pair})
        when pair in [{:combat, :creature}, {:either, :self}, {:noncombat, :opponent}],
        do: :other_trigger
-
-  defp classify_event({:any_of, events}) do
-    Enum.each(events, &classify_event/1)
-    :other_trigger
-  end
 
   defp classify_event({kind, _})
        when kind in [:step_begins, :nth_card_drawn, :attacks_with_count], do: :other_trigger

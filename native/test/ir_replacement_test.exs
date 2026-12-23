@@ -3,6 +3,23 @@ defmodule PremeMl.Native.IRReplacementTest do
 
   alias PremeMl.Native.{IR, PremeCompat}
 
+  test "step and combined triggers preserve every distinct feature" do
+    features = fn event ->
+      IR.extract_ability(%{kind: :triggered, event: event}).trigger_events
+    end
+
+    for step <- [:upkeep, :end_step, :beginning_of_combat] do
+      assert features.({:step_begins, step}) == MapSet.new([:upkeep_end])
+    end
+
+    assert features.({:step_begins, :draw}) == MapSet.new([:other_trigger])
+    assert features.({:any_of, [:enters_battlefield, :attacks]}) == MapSet.new([:etb, :attacks])
+
+    assert_raise ArgumentError, ~r/unknown trigger/, fn ->
+      features.({:any_of, [:dies, :unknown]})
+    end
+  end
+
   test "damage triggers and spell redirects preserve their features" do
     for pair <- [{:either, :any}, {:combat, :any}, {:combat, :player}] do
       assert IR.extract_ability(%{kind: :triggered, event: {:damage, pair}}).trigger_events ==
