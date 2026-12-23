@@ -262,7 +262,7 @@ defmodule PremeMl.RowCheck do
       (d.metric == :yes_no or (d.metric == :probability and map_size(d.choice_probabilities) > 1))
   end
 
-  @player_fields ~w(life mana_pool hand_size library_size counters)a
+  @player_fields ~w(life mana_pool mana_supply hand_size library_size counters)a
   @object_fields ~w(zone owner_id controller_id tapped? damage_marked counters kind face_down? power toughness loyalty defense mana_value types supertypes subtypes colors mana_cost)a
   @state_fields ~w(version viewer turn step active phase priority passed combat blocked events players nodes edges)a
   @doc false
@@ -282,6 +282,54 @@ defmodule PremeMl.RowCheck do
           "wrong #{field}: got #{inspect(got, limit: 5)}, expected #{inspect(want, limit: 5)}"
         )
   end
+
+  defp supply(st, chars, bf, player) do
+    controlled = for id <- bf, chars[id].controller_id == player, do: {st.objects[id], chars[id]}
+    lands = Enum.filter(controlled, fn {_, c} -> :land in c.types end)
+
+    sources =
+      for {o, c} <- controlled,
+          not o.tapped?,
+          not Preme.Characteristics.summoning_sick_for?(o, c) do
+        for %{cost: [:tap], effect: effect} = a <- c.abilities,
+            Preme.Characteristics.mana_ability?(a),
+            Preme.Characteristics.functions_in_zone?(a, :battlefield),
+            color <- colors(effect),
+            uniq: true,
+            do: color
+      end
+
+    counts = Enum.frequencies(List.flatten(sources))
+
+    Map.merge(
+      Map.new([:any | Preme.ManaTypes.types()], &{&1, Map.get(counts, &1, 0)}),
+      %{
+        total_lands: length(lands),
+        untapped_lands: Enum.count(lands, fn {o, _} -> not o.tapped? end),
+        untapped_sources: Enum.count(sources, &(&1 != []))
+      }
+    )
+  end
+
+  defp colors({:seq, ops}), do: Enum.flat_map(ops, &colors/1)
+
+  defp colors(effect) when is_tuple(effect) and tuple_size(effect) in 2..4 do
+    case {elem(effect, 0), elem(effect, 1)} do
+      {:add_mana_choice, choices} when is_list(choices) ->
+        if Preme.ManaTypes.colored_symbols() -- choices == [], do: [:any | choices], else: choices
+
+      {kind, pool} when kind in [:add_mana, :add_mana_tracked] and is_map(pool) ->
+        Map.keys(pool)
+
+      {:add_mana, color} when is_atom(color) ->
+        [color]
+
+      _ ->
+        []
+    end
+  end
+
+  defp colors(_), do: []
 
   defp board!(s, st, pid) do
     bf = st.zones[:battlefield] || []
@@ -315,11 +363,14 @@ defmodule PremeMl.RowCheck do
     for {k, v} <- meta, do: equal!(k, Map.fetch!(s, k), v)
     equal!(:players, Map.keys(s.players) |> Enum.sort(), Enum.sort(st.turn_order))
 
+    chars = Preme.Layers.evaluate_all(st)
+
     for {id, p} <- st.players do
       want = %{
         life: p.life,
         counters: p.counters,
         mana_pool: Preme.ManaPool.non_zero_map(p.mana_pool),
+        mana_supply: supply(st, chars, bf, id),
         hand_size: length(st.zones[{:hand, id}] || []),
         library_size: length(st.zones[{:library, id}] || [])
       }
@@ -333,7 +384,6 @@ defmodule PremeMl.RowCheck do
 
     ids = Enum.flat_map(zones, &(st.zones[&1] || []))
     equal!(:nodes, Enum.sort(Map.keys(s.nodes)), Enum.sort(ids))
-    chars = Preme.Layers.evaluate_all(st)
 
     for {id, n} <- s.nodes do
       o = st.objects[id]
@@ -358,8 +408,28 @@ defmodule PremeMl.RowCheck do
           is_integer(t),
           do: {id, :attached_to, {:object, t}}
 
-    links = Enum.filter(s.edges, fn {_, k, _} -> k in [:attached_to, :attacks, :blocks] end)
-    equal!(:edges, Enum.sort(links), Enum.sort(attachments ++ attacks ++ blocks))
+    stack = for id <- st.zones[:stack] || [], do: {id, st.objects[id].stack_data || %{}}
+
+    sources =
+      for {id, data} <- stack,
+          st.objects[id].kind == :ability,
+          src = Map.get(data, :source_object_id),
+          is_integer(src),
+          src != id,
+          do: {id, :source, {:object, src}}
+
+    targets =
+      for {id, data} <- stack,
+          {_, refs} <- Map.get(data, :targets) || %{},
+          {type, _} = ref <- List.wrap(refs),
+          type in [:object, :player],
+          do: {id, :targets, ref}
+
+    equal!(
+      :edges,
+      Enum.sort(s.edges),
+      Enum.sort(attachments ++ attacks ++ blocks ++ sources ++ targets)
+    )
   end
 
   defp question_source(kind, _) when kind in [:priority, :mulligan_decision, :mulligan_bottom],

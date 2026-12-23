@@ -34,9 +34,9 @@ bundles, rows and receipts as trusted local files. Never decode external ETF.
   Substitutions, rollbacks, heuristic actions and unsupported decisions
   supply no labels. Duplicate matchup, seed and action histories fail.
 * For supported local decisions RowCheck independently replays engine
-  attempts. It compares player life, counters, mana pool, hand and library
+  attempts. It compares player life, counters, mana pool and supply, hand and library
   sizes, turn and priority, visible object IDs and characteristics, attachments,
-  attacks and blocks, question source, earlier assignments, step count,
+  stack sources, targets, attacks and blocks, question source, earlier assignments, step count,
   actions, selection, conditional odds and result. It trusts recorded raw
   answers. Fixed games also ask their deterministic scorer directly.
 * A successful check saves the exact splits in checked-rows.etf. The
@@ -48,7 +48,7 @@ bundles, rows and receipts as trusted local files. Never decode external ETF.
 ## Limits
 
 The checker does not rederive projection prompt metadata, printed rules,
-derived mana supply, stack source and target edges or every derived ability
+or every derived ability
 flag. Unsupported visibility patterns can cause refusal. Hashes assume a
 trusted writer and local filesystem. They cannot authenticate a rewritten
 receipt. The ML checkout stamp records Git status and does not compare
