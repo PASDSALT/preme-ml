@@ -40,27 +40,6 @@ defmodule PremeMl.NativeState do
 
   def choice_probabilities(_, _), do: :ambiguous
 
-  @doc """
-  Legacy display-label recovery kept only for backwards compatibility in tests.
-  Do not use for training labels; use `choice_probabilities/2` instead.
-  """
-  def labels(items, options) do
-    labels = Map.new(options, &{&1.label, &1.prob})
-    keys = Enum.map(items, &elem(&1, 0))
-    descriptions = Enum.map(items, &elem(&1, 3))
-
-    if length(items) > 1 and length(items) == length(options) and
-         length(Enum.uniq(keys)) == length(items) and
-         length(Enum.uniq(descriptions)) == length(items) and
-         Enum.sort(descriptions) == Enum.sort(Map.keys(labels)) and
-         Enum.all?(Map.values(labels), &(is_number(&1) and &1 >= 0 and &1 <= 1)) and
-         Enum.sum(Map.values(labels)) > 0 do
-      {:ok, Map.new(items, fn {key, _, _, label} -> {key, labels[label]} end)}
-    else
-      :ambiguous
-    end
-  end
-
   def graph(%{proj: p, ctx: ctx} = req) do
     me = p.viewer_id
     other = Enum.find(p.turn_order, &(&1 != me))

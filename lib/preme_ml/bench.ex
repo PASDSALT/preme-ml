@@ -322,10 +322,15 @@ defmodule PremeMl.Bench do
           {:ok, replay, diag} =
             PremeAgents.record_with_diagnostics(job.deck1, job.deck2, play_opts)
 
-          bundle =
-            save_diag_reproducer(ledger_dir || Path.join(record_dir, "ledger"), job, diag)
-
           {:ok, _bytes} = Replay.save!(replay, path)
+          hash = PremeMl.RecordingGate.fingerprint(File.read!(path))
+
+          bundle =
+            save_diag_reproducer(
+              ledger_dir || Path.join(record_dir, "ledger"),
+              job,
+              Map.put(diag, :replay_sha256, hash)
+            )
 
           cert_err =
             case PremeMl.RecordingGate.certify(path, bundle, setup[:card_store], replay) do
@@ -381,6 +386,7 @@ defmodule PremeMl.Bench do
       discovery_source: :game_first,
       caller_rev: RunLedger.git_revision(),
       card_store_digest: diag.card_store_digest,
+      replay_sha256: diag[:replay_sha256],
       provenance: Map.get(diag, :provenance)
     })
   end

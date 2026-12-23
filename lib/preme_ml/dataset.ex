@@ -71,6 +71,7 @@ defmodule PremeMl.Dataset do
       |> Stream.zip(paths)
       |> Enum.reduce(
         %{
+          sources: [],
           games: 0,
           rejected: [],
           value_train: [],
@@ -98,6 +99,7 @@ defmodule PremeMl.Dataset do
             ep_key = if split == :val, do: :entity_policy_val, else: :entity_policy_train
 
             acc
+            |> Map.update!(:sources, &Enum.uniq([g.source | &1]))
             |> Map.put(:games, acc.games + 1)
             |> Map.update!(v_key, &(g.values ++ &1))
             |> Map.update!(p_key, &(g.policies ++ &1))
@@ -251,12 +253,35 @@ defmodule PremeMl.Dataset do
     :ok
   end
 
-  def load!(path) do
+  def load!(path, digest \\ nil) do
     expected = RecordingGate.receipt_version()
     ds = path |> File.read!() |> :erlang.binary_to_term()
 
     case ds do
       %{gate_version: ^expected} ->
+        valid =
+          case ds[:sources] do
+            [_ | _] = sources ->
+              Enum.all?(sources, fn
+                %{provenance: prov, store_digest: hash} when is_binary(hash) and hash != "" ->
+                  RecordingGate.check_receipt_provenance(prov) == :ok and
+                    (digest == nil or digest == hash)
+
+                _ ->
+                  false
+              end)
+
+            _ ->
+              false
+          end
+
+        unless valid,
+          do:
+            raise(
+              ArgumentError,
+              "refusing dataset with missing or unapproved source or store mismatch"
+            )
+
         ds
 
       %{gate_version: got} ->
@@ -282,8 +307,8 @@ defmodule PremeMl.Dataset do
          policy_backends,
          val_mod
        ) do
-    case RecordingGate.load(path) do
-      {:ok, replay} ->
+    case RecordingGate.load_source(path, nil) do
+      {:ok, replay, source} ->
         winner = get_in(replay, [:result, :winner_player_id])
         outcome = get_in(replay, [:result, :outcome])
 
@@ -320,6 +345,7 @@ defmodule PremeMl.Dataset do
 
           {:ok,
            %{
+             source: source,
              split: split,
              values: values,
              policies: policies,

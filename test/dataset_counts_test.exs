@@ -265,9 +265,11 @@ defmodule PremeMl.DatasetCountsTest do
 
     # Used counts match actual emitted examples
     assert ds.stats.used_policy == length(ds.policy_train) + length(ds.policy_val)
+    assert Enum.map(ds.policy_train ++ ds.policy_val, & &1.probs) == [[0.8, 0.2]]
     assert ds.stats.used_noul == length(ds.noul_train) + length(ds.noul_val)
     assert ds.stats.used_value == length(ds.value_train) + length(ds.value_val)
     assert ds.stats.used_policy == 1
+    assert Enum.map(ds.noul_train ++ ds.noul_val, & &1.prob) == [0.9]
     assert ds.stats.used_noul == 1
 
     # Every single decision in accepted games is either used or counted — exact sum identities!

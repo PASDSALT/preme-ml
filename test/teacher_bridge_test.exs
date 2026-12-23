@@ -113,7 +113,7 @@ defmodule PremeMl.TeacherBridgeTest do
     {land, bears, bear_entries, deck, zero_cost}
   end
 
-  defp record_clean_game(dir) do
+  defp record_clean_game(dir, extra \\ []) do
     {land, bears, _entries, deck, _zero_cost} = synthetic_bear_suite()
     store = CardStore.new([land | bears])
     pool = Pool.from_supported(store)
@@ -134,7 +134,7 @@ defmodule PremeMl.TeacherBridgeTest do
               seat1_backend: :local,
               seat1_name: "LocalA",
               seat1_model: "local-a",
-              seat1_client_opts: [local_scorer: &aggressive_scorer/1],
+              seat1_client_opts: [local_scorer: &aggressive_scorer/1] ++ extra,
               seat2_backend: :local,
               seat2_name: "LocalB",
               seat2_model: "local-b",
@@ -166,11 +166,23 @@ defmodule PremeMl.TeacherBridgeTest do
         matchup_id: replay.matchup_id,
         discovery_source: :game_first,
         card_store_digest: diag.card_store_digest,
+        replay_sha256: RecordingGate.fingerprint(File.read!(path)),
         provenance: diag.provenance
       })
 
     assert :ok = RecordingGate.certify(path, bundle, setup[:card_store], replay)
     {path, replay, {[{"bears", deck, deck}], setup}, diag.card_store_digest}
+  end
+
+  @tag :tmp_dir
+  test "per-seat replay settings survive recording", %{tmp_dir: dir} do
+    for opts <- [[temperature: 0.25], [combat_math?: false], [debias_margin: 1.1]] do
+      {path, replay, setup, _} = record_clean_game(dir, opts)
+      assert Map.take(replay.decision_options["seat1"], Keyword.keys(opts)) == Map.new(opts)
+      assert replay.decision_options["seat1"] != replay.decision_options["seat2"]
+      result = TeacherBridge.extract_replays([path], setup, log?: false)
+      assert result.status_counts == %{complete: 1}
+    end
   end
 
   defp update_decision_at(replay, predicate, fun) do
@@ -293,7 +305,7 @@ defmodule PremeMl.TeacherBridgeTest do
   end
 
   @tag :tmp_dir
-  test "rejects :shared, :other, :fallback during replay, and preserves exception type and message",
+  test "skips shared and scored prompts, rejects fallback and preserves exceptions",
        %{tmp_dir: dir} do
     {land, bears, bear_entries, bear_deck, zero_cost} = synthetic_bear_suite()
 
@@ -469,8 +481,8 @@ defmodule PremeMl.TeacherBridgeTest do
         max_concurrency: 1
       )
 
-    assert scry_out.train_rows == [] and scry_out.val_rows == []
-    assert scry_out.status_counts == %{shared: 1}
+    assert scry_out.status_counts == %{complete: 1}
+    assert Map.fetch!(scry_out.skipped, :shared) >= 1
 
     # --- :fallback during replay (modal2 triggers DecisionClient fallback_with_trace) ---
     modal_deck =
@@ -612,8 +624,8 @@ defmodule PremeMl.TeacherBridgeTest do
         max_concurrency: 1
       )
 
-    assert up2_out.train_rows == [] and up2_out.val_rows == []
-    assert up2_out.status_counts == %{other: 1}
+    assert up2_out.status_counts == %{complete: 1}
+    assert Map.fetch!(up2_out.skipped, :score) >= 1
 
     # --- :exception preserves exception struct and message ---
     exc_out =

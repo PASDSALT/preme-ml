@@ -9,6 +9,33 @@ defmodule PremeMl.D3BridgeAndGateTest do
   alias PremeMl.{Dataset, RecordingGate}
   alias PremeMl.NativeNN.TeacherBridge
 
+  test "yes and keep probabilities follow native action order for each viewer" do
+    {:ok, state, _} =
+      Preme.Engine.from_setup(%{turn_order: [:a, :b], players: %{a: %{}, b: %{}}, seed: 5})
+
+    for {pid, p, chosen} <- [{:a, 0.8125, true}, {:b, 0.25, false}],
+        {kind, actions, probs, answer} <- [
+          {:mulligan, [:keep, :mulligan], [p, 1 - p], if(chosen, do: :keep, else: :mulligan)},
+          {:confirm_may, [false, true], [1 - p, p], chosen}
+        ] do
+      req = %{kind: kind, proj: Preme.Projection.for_player(state, pid)}
+
+      assert {:ok, [row]} =
+               TeacherBridge.convert_decision(
+                 req,
+                 %{backend: :local, yes_prob: p},
+                 chosen,
+                 CardStore.new([]),
+                 1.0
+               )
+
+      assert row.request.actions == actions
+      assert row.probabilities == probs
+      assert row.answer == answer
+      assert Enum.at(actions, row.selected) == answer
+    end
+  end
+
   defp synthetic_deck(id, name, cards) do
     %Deck{
       id: id,
@@ -32,6 +59,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
         matchup_id: replay.matchup_id,
         discovery_source: :game_first,
         card_store_digest: diag.card_store_digest,
+        replay_sha256: RecordingGate.fingerprint(File.read!(path)),
         provenance: diag.provenance
       })
 
@@ -412,6 +440,27 @@ defmodule PremeMl.D3BridgeAndGateTest do
 
     assert out.status_counts == %{complete: 1}
     rows = out.train_rows ++ out.val_rows
+
+    assert Enum.sort(Enum.uniq_by(Enum.map(rows, & &1.request.state.viewer), & &1)) == [
+             "seat1",
+             "seat2"
+           ]
+
+    for row <- rows do
+      assert row.value_target ==
+               if(row.request.state.viewer == replay.result.winner_player_id, do: 1.0, else: 0.0)
+
+      if row.request.kind == :priority do
+        assert Enum.at(row.request.actions, row.selected) == row.answer
+        assert_in_delta Enum.at(row.probabilities, row.selected), 0.99, 1.0e-6
+
+        for {p, i} <- Enum.with_index(row.probabilities), i != row.selected do
+          assert_in_delta p, 0.01 / (length(row.probabilities) - 1), 1.0e-6
+        end
+      end
+    end
+
+    assert Enum.any?(rows, &(&1.request.kind == :priority))
     target_rows = Enum.filter(rows, &(&1.request.kind == :choose_targets))
 
     assert target_rows != [],
@@ -742,7 +791,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
 
     # 1. Valid receipt carries version 3 and exact provenance stamp
     receipt = Jason.decode!(File.read!(path <> ".verification.json"))
-    assert receipt["version"] == 3
+    assert receipt["version"] == 4
     assert receipt["status"] == "verified"
     assert receipt["provenance"]["preme_rev"] == diag.provenance.preme_rev
     assert receipt["provenance"]["preme_dirty"] == false
@@ -752,6 +801,46 @@ defmodule PremeMl.D3BridgeAndGateTest do
 
     # 2. Bundle-level certification rejections (each with its own visible reason)
     orig_bundle = bundle_path |> File.read!() |> :erlang.binary_to_term()
+
+    altered = Path.join(dir, "changed.json.gz")
+
+    {:ok, _} =
+      Replay.save!(
+        update_first_decision(replay, fn _ -> true end, &Map.put(&1, :yes_prob, 0.123)),
+        altered
+      )
+
+    assert {:error, :changed_replay} = RecordingGate.certify(altered, bundle_path, store)
+
+    index = Enum.find_index(orig_bundle.attempts, &(&1.decision_ref != nil))
+
+    for {key, value} <- [
+          decision_ref: :unknown,
+          outcome: {:cancelled, %{root_attempt: 1, rolled_back_attempts: [1]}}
+        ] do
+      tampered =
+        Map.update!(orig_bundle, :attempts, fn attempts ->
+          List.update_at(attempts, index, &Map.put(&1, key, value))
+        end)
+
+      bad_path = Path.join(dir, "changed.etf")
+      File.write!(bad_path, :erlang.term_to_binary(tampered))
+      result = RecordingGate.certify(path, bad_path, store)
+
+      if key == :decision_ref,
+        do: assert(result == {:error, :decision_refs}),
+        else: assert(result == {:error, :unmarked_rollback})
+    end
+
+    bad =
+      Map.update!(orig_bundle, :attempts, fn ats ->
+        List.update_at(ats, 0, &Map.put(&1, :step_after, -1))
+      end)
+
+    bad_path = Path.join(dir, "engine.etf")
+    File.write!(bad_path, :erlang.term_to_binary(bad))
+    assert {:error, {:diverged, 1, _, _}} = RecordingGate.certify(path, bad_path, store)
+    assert :ok = RecordingGate.certify(path, bundle_path, store)
 
     cert_cases = [
       {:missing_provenance,
@@ -830,11 +919,24 @@ defmodule PremeMl.D3BridgeAndGateTest do
 
     :ok =
       Dataset.save!(
-        %{gate_version: RecordingGate.receipt_version(), policy_train: []},
+        %{
+          gate_version: RecordingGate.receipt_version(),
+          sources: [%{provenance: receipt["provenance"], store_digest: receipt["store_digest"]}],
+          policy_train: []
+        },
         valid_ds_path
       )
 
-    assert %{gate_version: 3} = Dataset.load!(valid_ds_path)
+    assert %{gate_version: 4} = ds = Dataset.load!(valid_ds_path)
+    assert_raise ArgumentError, fn -> Dataset.load!(valid_ds_path, "wrong") end
+    [src] = ds.sources
+
+    Dataset.save!(
+      %{ds | sources: [put_in(src, [:provenance, "preme_rev"], "revoked")]},
+      valid_ds_path
+    )
+
+    assert_raise ArgumentError, fn -> Dataset.load!(valid_ds_path) end
   end
 
   defp update_first_decision(replay, pred, fun) do

@@ -13,7 +13,7 @@ defmodule PremeMl.RecordingGate do
   alias Preme.Playtest.Reproducer
   alias PremeAgents.Replay
 
-  @receipt_version 3
+  @receipt_version 4
 
   # Single source of truth for revisions admitted to training datasets.
   @approved_preme_revs [
@@ -29,10 +29,10 @@ defmodule PremeMl.RecordingGate do
 
   @spec approved_revisions() :: %{preme: [String.t()], preme_agents: [String.t()]}
   def approved_revisions do
-    %{
+    Application.get_env(:preme_ml, :recording_test_revisions, %{
       preme: @approved_preme_revs,
       preme_agents: @approved_preme_agents_revs
-    }
+    })
   end
 
   def certify(path, bundle_path, store, expected \\ nil) do
@@ -65,6 +65,10 @@ defmodule PremeMl.RecordingGate do
   end
 
   def load(path, store_digest \\ nil) do
+    with {:ok, replay, _} <- load_source(path, store_digest), do: {:ok, replay}
+  end
+
+  def load_source(path, store_digest) do
     with {:ok, raw} <- File.read(path <> ".verification.json"),
          {:ok, receipt} <- Jason.decode(raw),
          :ok <- check_receipt_status(receipt),
@@ -78,7 +82,8 @@ defmodule PremeMl.RecordingGate do
          :ok <- require_match(is_nil(store_digest) or store_digest == store, :store_mismatch),
          {:ok, bytes} <- File.read(path),
          :ok <- require_match(hash == fingerprint(bytes), :changed_replay) do
-      Replay.decode(bytes)
+      with {:ok, replay} <- Replay.decode(bytes),
+           do: {:ok, replay, %{provenance: receipt["provenance"], store_digest: store}}
     else
       {:error, :enoent} -> {:error, :missing_verification}
       {:error, _} = err -> err
@@ -112,10 +117,10 @@ defmodule PremeMl.RecordingGate do
       agents_dirty? ->
         {:error, :dirty_preme_agents}
 
-      preme_rev not in @approved_preme_revs ->
+      preme_rev not in approved_revisions().preme ->
         {:error, {:unapproved_preme_revision, preme_rev}}
 
-      agents_rev not in @approved_preme_agents_revs ->
+      agents_rev not in approved_revisions().preme_agents ->
         {:error, {:unapproved_preme_agents_revision, agents_rev}}
 
       true ->
@@ -139,14 +144,14 @@ defmodule PremeMl.RecordingGate do
 
   defp check_receipt_version(_), do: {:error, :invalid_verification}
 
-  defp check_receipt_provenance(%{
-         "preme_rev" => preme_rev,
-         "preme_dirty" => preme_dirty?,
-         "preme_agents_rev" => agents_rev,
-         "preme_agents_dirty" => agents_dirty?
-       })
-       when is_binary(preme_rev) and is_boolean(preme_dirty?) and
-              is_binary(agents_rev) and is_boolean(agents_dirty?) do
+  def check_receipt_provenance(%{
+        "preme_rev" => preme_rev,
+        "preme_dirty" => preme_dirty?,
+        "preme_agents_rev" => agents_rev,
+        "preme_agents_dirty" => agents_dirty?
+      })
+      when is_binary(preme_rev) and is_boolean(preme_dirty?) and
+             is_binary(agents_rev) and is_boolean(agents_dirty?) do
     check_provenance(%{
       preme_rev: preme_rev,
       preme_dirty?: preme_dirty?,
@@ -155,7 +160,7 @@ defmodule PremeMl.RecordingGate do
     })
   end
 
-  defp check_receipt_provenance(_), do: {:error, :missing_provenance}
+  def check_receipt_provenance(_), do: {:error, :missing_provenance}
 
   defp serialize_provenance(%{
          preme_rev: preme_rev,
@@ -171,7 +176,7 @@ defmodule PremeMl.RecordingGate do
     }
   end
 
-  defp fingerprint(bytes),
+  def fingerprint(bytes),
     do: :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
 
   defp require_match(true, _), do: :ok
@@ -191,6 +196,7 @@ defmodule PremeMl.RecordingGate do
          :ok <-
            require_match(b.version == 4 and is_binary(b.meta.card_store_digest), :unversioned),
          :ok <- check_provenance(prov, Map.get(r, :provenance)),
+         :ok <- require_match(r[:provenance] == prov, :missing_provenance),
          :ok <-
            require_match(
              r.id == b.meta.game_id and r.matchup_id == b.meta.matchup_id and r.seed == b.seed,
@@ -218,6 +224,7 @@ defmodule PremeMl.RecordingGate do
              r.result.turn_count == b.turns and List.last(r.beats).seq == b.steps + 1,
              :length
            ),
+         :ok <- require_match(b.meta[:replay_sha256] == fingerprint(bytes), :changed_replay),
          :ok <- align(r, b.attempts),
          {:clean, steps} when steps == b.steps <- Reproducer.verify_bundle(bundle_path, store) do
       {:ok, b.meta.card_store_digest, prov}

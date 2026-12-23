@@ -72,6 +72,8 @@ defmodule PremeMl.NativeNN.TeacherBridge do
       )
       |> Enum.reduce(
         %{
+          gate_version: RecordingGate.receipt_version(),
+          sources: [],
           games_total: 0,
           games_complete: 0,
           train_rows: [],
@@ -83,6 +85,13 @@ defmodule PremeMl.NativeNN.TeacherBridge do
         },
         fn
           {:ok, {:ok, split, status, rows, extra_v, game_stats}}, acc ->
+            {source, game_stats} = Map.pop(game_stats, :source)
+
+            acc =
+              if status == :complete,
+                do: Map.update!(acc, :sources, &Enum.uniq([source | &1])),
+                else: acc
+
             rk = if split == :val, do: :val_rows, else: :train_rows
             vk = if split == :val, do: :val_extra_value, else: :train_extra_value
 
@@ -360,8 +369,8 @@ defmodule PremeMl.NativeNN.TeacherBridge do
   # --- Single Replay Recovery ---
 
   defp extract_one(path, matches, setup, teachers, include_substituted?, digest, val_mod) do
-    case RecordingGate.load(path, digest) do
-      {:ok, r} ->
+    case RecordingGate.load_source(path, digest) do
+      {:ok, r, source} ->
         split = Dataset.split_for_deal(r.matchup_id, r.seed, val_mod)
         winner = get_in(r, [:result, :winner_player_id])
         outcome = get_in(r, [:result, :outcome])
@@ -379,7 +388,10 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
           case matched do
             {_mid, d1, d2} ->
-              replay_game(split, r, d1, d2, setup, winner, teachers, include_substituted?)
+              {:ok, ^split, status, rows, extra, stats} =
+                replay_game(split, r, d1, d2, setup, winner, teachers, include_substituted?)
+
+              {:ok, split, status, rows, extra, Map.put(stats, :source, source)}
 
             _ ->
               {:ok, split, :unknown_matchup, [], [], rejected_bridge_stats(total_decs)}
@@ -410,28 +422,37 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
           {[{dec_idx, {:skip, reason}} | unp_acc], step_acc}
         else
+          debias? = (get_in(r, [:decision_options, d.player_id, :debias_margin]) || 0) > 0
+
           expanded =
-            if d.options == [] and is_list(d.sub_decisions) and d.sub_decisions != [] and
-                 length(d.sub_decisions) == length(d.prompt_requests) do
-              Enum.zip_with(d.sub_decisions, d.prompt_requests, fn sub, pr ->
-                {dec_idx,
-                 d
-                 |> Map.put(:options, Map.get(sub, :options, []))
-                 |> Map.put(:prompt_requests, [pr])
-                 |> Map.put(:kind, Map.get(sub, :kind) || d.kind)
-                 |> Map.put(:metric, Map.get(sub, :metric) || d.metric)
-                 |> Map.put(:chosen_key, Map.get(sub, :chosen_key))
-                 |> Map.put(:choice_probabilities, Map.get(sub, :choice_probabilities))
-                 |> Map.put(:yes_answer, Map.get(sub, :yes_answer))
-                 |> Map.put(:yes_prob, Map.get(sub, :yes_prob))
-                 |> Map.put(:from_sub_decision?, true)
-                 |> Map.put(
-                   :fallback?,
-                   Map.get(sub, :fallback?, false) or Map.get(d, :fallback?, false)
-                 )}
-              end)
-            else
-              [{dec_idx, d}]
+            cond do
+              debias? and length(d.prompt_requests) > 1 ->
+                Enum.map(d.prompt_requests, fn pr ->
+                  {dec_idx, d |> Map.put(:prompt_requests, [pr]) |> Map.put(:debias_step?, true)}
+                end)
+
+              d.options == [] and is_list(d.sub_decisions) and d.sub_decisions != [] and
+                  length(d.sub_decisions) == length(d.prompt_requests) ->
+                Enum.zip_with(d.sub_decisions, d.prompt_requests, fn sub, pr ->
+                  {dec_idx,
+                   d
+                   |> Map.put(:options, Map.get(sub, :options, []))
+                   |> Map.put(:prompt_requests, [pr])
+                   |> Map.put(:kind, Map.get(sub, :kind) || d.kind)
+                   |> Map.put(:metric, Map.get(sub, :metric) || d.metric)
+                   |> Map.put(:chosen_key, Map.get(sub, :chosen_key))
+                   |> Map.put(:choice_probabilities, Map.get(sub, :choice_probabilities))
+                   |> Map.put(:yes_answer, Map.get(sub, :yes_answer))
+                   |> Map.put(:yes_prob, Map.get(sub, :yes_prob))
+                   |> Map.put(:from_sub_decision?, true)
+                   |> Map.put(
+                     :fallback?,
+                     Map.get(sub, :fallback?, false) or Map.get(d, :fallback?, false)
+                   )}
+                end)
+
+              true ->
+                [{dec_idx, d}]
             end
 
           {unp_acc, Enum.reverse(expanded, step_acc)}
@@ -443,12 +464,10 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
     ref_ds = make_ref()
     ref_rows = make_ref()
-    ref_ev = make_ref()
     ref_mismatch = make_ref()
     ref_outcomes = make_ref()
     Process.put(ref_ds, ds)
     Process.put(ref_rows, [])
-    Process.put(ref_ev, [])
     Process.put(ref_mismatch, nil)
     Process.put(ref_outcomes, [])
     store = setup[:card_store]
@@ -499,11 +518,13 @@ defmodule PremeMl.NativeNN.TeacherBridge do
         seat1_backend: seat_backend(r, "seat1"),
         seat1_name: r.seats["seat1"].display_name,
         seat1_model: r.seats["seat1"].model,
-        seat1_client_opts: [local_scorer: scorer],
+        seat1_client_opts:
+          [local_scorer: scorer] ++ Map.to_list(get_in(r, [:decision_options, "seat1"]) || %{}),
         seat2_backend: seat_backend(r, "seat2"),
         seat2_name: r.seats["seat2"].display_name,
         seat2_model: r.seats["seat2"].model,
-        seat2_client_opts: [local_scorer: scorer]
+        seat2_client_opts:
+          [local_scorer: scorer] ++ Map.to_list(get_in(r, [:decision_options, "seat2"]) || %{})
       ] ++ setup
 
     {status, rows, extra_v, step_outcomes} =
@@ -534,12 +555,11 @@ defmodule PremeMl.NativeNN.TeacherBridge do
               {:exception, e.__struct__, Exception.message(e)}
           end
 
-        {st, Enum.reverse(Process.get(ref_rows, [])), Enum.reverse(Process.get(ref_ev, [])),
+        {st, Enum.reverse(Process.get(ref_rows, [])), [],
          unprompted_outcomes ++ Enum.reverse(Process.get(ref_outcomes, []))}
       after
         Process.delete(ref_ds)
         Process.delete(ref_rows)
-        Process.delete(ref_ev)
         Process.delete(ref_mismatch)
         Process.delete(ref_outcomes)
       end
@@ -620,9 +640,10 @@ defmodule PremeMl.NativeNN.TeacherBridge do
         with :ok <- check_not_fallback(d),
              :ok <- check_kind(req, d),
              {:ok, pr} <- check_single_prompt(d),
-             {:ok, k, q} <- check_single_question(req),
              :ok <- check_questions_match(pr, req),
              :ok <- check_observation_match(pr, req),
+             :ok <- if(d[:debias_step?], do: {:mismatch, :debias}, else: :ok),
+             {:ok, k, q} <- check_single_question(req),
              :ok <- check_metric(q, d),
              {:ok, ans, chosen_key_or_bool} <- build_replay_answer(q, d) do
           substituted? =
@@ -658,7 +679,32 @@ defmodule PremeMl.NativeNN.TeacherBridge do
             end
 
           Process.put(ref_outcomes, [{dec_idx, step_outcome} | Process.get(ref_outcomes)])
-          {:ok, %{k => ans}}
+
+          if req.ctx.temperature > 0 or req.ctx.debias_margin > 0 do
+            {:ok, pr.answers}
+          else
+            {:ok, %{k => ans}}
+          end
+        else
+          {:mismatch, reason} when reason in [:shared, :other, :debias] ->
+            [pr] = d.prompt_requests
+            answers = pr[:answers]
+
+            if is_map(answers) and
+                 Map.keys(answers) |> Enum.sort() == Enum.sort(Map.keys(req.questions)) do
+              skip =
+                if Enum.all?(req.questions, fn {_, q} -> q["type"] == "score" end),
+                  do: :score,
+                  else: if(reason == :debias, do: :debias, else: :shared)
+
+              Process.put(ref_outcomes, [{dec_idx, {:skip, skip}} | Process.get(ref_outcomes)])
+              {:ok, answers}
+            else
+              {:mismatch, :missing_answers}
+            end
+
+          other ->
+            other
         end
     end
   end
@@ -751,7 +797,8 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
   defp total_fallbacks(_), do: 0
 
-  defp convert_decision(req, d, chosen_val, store, vt) do
+  @doc false
+  def convert_decision(req, d, chosen_val, store, vt) do
     state = State.build(req.proj, [], store)
     source = get_in(req.proj, [:pending_prompt, :source, :object_id])
 
