@@ -105,6 +105,8 @@ defmodule PremeMl.NativeV2Test do
     st = State.build(v, [], CardStore.new([]))
     assert st.version == 2
     assert st.players.a.mana_supply.total_lands == 3
+    assert st.players.b.mana_supply.total_lands == 0
+    assert st.players.b.mana_supply.untapped_sources == 0
     assert st.players.a.mana_supply.untapped_lands == 2
     assert st.players.a.mana_supply.untapped_sources == 2
     assert st.players.a.mana_supply[:U] == 1
