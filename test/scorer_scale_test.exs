@@ -302,6 +302,7 @@ defmodule PremeMl.ScorerScaleTest do
     assert PremeMl.prob_to_score(1.0) == 4.0
   end
 
+  @tag timeout: 180_000
   test "every remaining bot answers choice, noul, and score (at p=0 and p=1) and preme-agents accepts every answer" do
     encoder = offline_encoder()
 

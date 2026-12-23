@@ -487,6 +487,7 @@ defmodule PremeMl.EntityBot do
     * `:include_val_in_train?` — also include `:entity_value_val` (e.g. self-play, default `false`)
   """
   def train_from_chunks(encoder, chunk_specs, val_path, opts \\ []) do
+    digest = Preme.CardStore.snapshot_digest(Keyword.fetch!(opts, :card_store))
     val_epochs = Keyword.get(opts, :value_epochs, 10)
     pol_epochs = Keyword.get(opts, :policy_epochs, 14)
     noul_epochs = Keyword.get(opts, :noul_epochs, 14)
@@ -524,7 +525,7 @@ defmodule PremeMl.EntityBot do
     end
 
     # Pass 1: load validation file + each chunk once to gather vocab, scalers, and noul examples
-    val_ds = PremeMl.Dataset.load!(val_path)
+    val_ds = PremeMl.Dataset.load!(val_path, digest)
 
     init_ent_set =
       (val_ds.entity_value_val ++ val_ds.entity_policy_val)
@@ -547,7 +548,7 @@ defmodule PremeMl.EntityBot do
          init_bundle && init_bundle.policy.state_scaler,
          init_bundle && init_bundle.policy.opt_scaler, []},
         fn spec, {es, os, vs, pss, pos, ntr} ->
-          ds = PremeMl.Dataset.load!(spec.path)
+          ds = PremeMl.Dataset.load!(spec.path, digest)
 
           v_list =
             if Map.get(spec, :include_val_in_train?, false),
@@ -640,13 +641,13 @@ defmodule PremeMl.EntityBot do
     # Pass 2: stream-pack Value chunks into flat f32 binaries (~450 MB total) and train on GPU
     IO.puts("[EntityBot] Pass 2: streaming & binary-packing Value chunks...")
 
-    val_ds_v = PremeMl.Dataset.load!(val_path)
+    val_ds_v = PremeMl.Dataset.load!(val_path, digest)
     packed_va_v = pack_value_examples(val_ds_v.entity_value_val, val_scaler, ent_vocab_map)
     :erlang.garbage_collect()
 
     v_parts =
       Enum.map(chunk_specs, fn spec ->
-        ds = PremeMl.Dataset.load!(spec.path)
+        ds = PremeMl.Dataset.load!(spec.path, digest)
         w = Map.get(spec, :value_weight, 1.0) * 1.0
 
         v_list =
@@ -692,7 +693,7 @@ defmodule PremeMl.EntityBot do
     # Pass 3: stream-pack Policy chunks into flat f32 binaries (~1.1 GB total) and train on GPU
     IO.puts("[EntityBot] Pass 3: streaming & binary-packing Policy chunks...")
 
-    val_ds_p = PremeMl.Dataset.load!(val_path)
+    val_ds_p = PremeMl.Dataset.load!(val_path, digest)
     va_ok_p = Enum.filter(val_ds_p.entity_policy_val, &(length(&1.opt_rows) <= @max_k))
 
     packed_va_p =
@@ -704,7 +705,7 @@ defmodule PremeMl.EntityBot do
       chunk_specs
       |> Enum.filter(&Map.get(&1, :include_policy?, true))
       |> Enum.map(fn spec ->
-        ds = PremeMl.Dataset.load!(spec.path)
+        ds = PremeMl.Dataset.load!(spec.path, digest)
         w_win = Map.get(spec, :policy_win_weight, 1.25) * 1.0
         w_loss = Map.get(spec, :policy_loss_weight, 0.85) * 1.0
 

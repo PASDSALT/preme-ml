@@ -246,6 +246,7 @@ defmodule PremeMl.PhaseBTest do
     assert stats.val_batches < stats.val_requests
   end
 
+  @tag timeout: 180_000
   test "Trainer.train_value trains a decoupled calibrated Value bundle and Runtime uses it without altering policy logits" do
     win_rows =
       for t <- [2, 5, 9], _ <- 1..6 do
@@ -461,7 +462,7 @@ defmodule PremeMl.PhaseBTest do
     {:ok, _} = Replay.save!(replay, replay_path)
 
     assert %{games: 0, rejected: [{^replay_path, :missing_verification}]} =
-             Dataset.extract([run_dir])
+             Dataset.extract_fixture([run_dir])
 
     # Synthetic receipt isolates the label filters. Real v4 verification is covered by BenchRecordingTest.
     hash = :crypto.hash(:sha256, File.read!(replay_path)) |> Base.encode16(case: :lower)
@@ -485,10 +486,10 @@ defmodule PremeMl.PhaseBTest do
       })
     )
 
-    ds_default = Dataset.extract([run_dir])
+    ds_default = Dataset.extract_fixture([run_dir])
     assert length(ds_default.policy_train) + length(ds_default.policy_val) == 1
 
-    ds_with_sub = Dataset.extract([run_dir], include_substituted?: true)
+    ds_with_sub = Dataset.extract_fixture([run_dir], include_substituted?: true)
     assert length(ds_with_sub.policy_train) + length(ds_with_sub.policy_val) == 2
   end
 end

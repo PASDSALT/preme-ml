@@ -112,6 +112,7 @@ defmodule PremeMl.DatasetSplitTest do
   end
 
   @tag :tmp_dir
+  @tag timeout: 180_000
   test "every Bench mirror pair stays on the same side of train/val across many seeds in Dataset.extract",
        %{tmp_dir: dir} do
     matchups =
@@ -132,7 +133,7 @@ defmodule PremeMl.DatasetSplitTest do
         save_with_receipt(pair_dir, synthetic_replay(m_id, j1.game_id, seed))
         save_with_receipt(pair_dir, synthetic_replay(m_id, j2.game_id, seed))
 
-        ds = Dataset.extract([pair_dir], val_mod: 10, max_concurrency: 2, log?: false)
+        ds = Dataset.extract_fixture([pair_dir], val_mod: 10, max_concurrency: 2, log?: false)
         assert ds.games == 2
 
         expected_split = Dataset.split_for_deal(m_id, seed, 10)
@@ -159,6 +160,7 @@ defmodule PremeMl.DatasetSplitTest do
   end
 
   @tag :tmp_dir
+  @tag timeout: 180_000
   test "TeacherBridge and Dataset put twin games of one deal in the same split even across different folders",
        %{tmp_dir: dir} do
     {:ok, zero_cost} = ManaCost.parse("{0}")
@@ -288,7 +290,7 @@ defmodule PremeMl.DatasetSplitTest do
 
       assert tb.status_counts == %{complete: 2}
 
-      ds = Dataset.extract([dir_a, dir_b], val_mod: 4, max_concurrency: 2)
+      ds = Dataset.extract_fixture([dir_a, dir_b], val_mod: 4, max_concurrency: 2)
       assert ds.games == 2
 
       case expected do

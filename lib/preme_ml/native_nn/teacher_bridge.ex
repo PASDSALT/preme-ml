@@ -78,28 +78,24 @@ defmodule PremeMl.NativeNN.TeacherBridge do
           games_complete: 0,
           train_rows: [],
           val_rows: [],
-          train_extra_value: [],
-          val_extra_value: [],
           status_counts: %{},
           stats: empty_bridge_stats()
         },
         fn
-          {:ok, {:ok, split, status, rows, extra_v, game_stats}}, acc ->
+          {:ok, {:ok, split, status, rows, game_stats}}, acc ->
             {source, game_stats} = Map.pop(game_stats, :source)
 
             acc =
               if status == :complete,
-                do: Map.update!(acc, :sources, &Enum.uniq([source | &1])),
+                do: Map.update!(acc, :sources, &[source | &1]),
                 else: acc
 
             rk = if split == :val, do: :val_rows, else: :train_rows
-            vk = if split == :val, do: :val_extra_value, else: :train_extra_value
 
             acc
             |> Map.update!(:games_total, &(&1 + 1))
             |> Map.update!(:games_complete, &(&1 + if(status == :complete, do: 1, else: 0)))
             |> Map.update!(rk, &(rows ++ &1))
-            |> Map.update!(vk, &(extra_v ++ &1))
             |> Map.update!(:status_counts, &Map.update(&1, status, 1, fn c -> c + 1 end))
             |> Map.update!(:stats, &merge_bridge_stats(&1, game_stats))
 
@@ -112,6 +108,9 @@ defmodule PremeMl.NativeNN.TeacherBridge do
             )
         end
       )
+
+    if length(results.sources) != results.games_complete,
+      do: raise(ArgumentError, "bridge lost a replay source")
 
     results = Map.put(results, :skipped, results.stats.skipped)
 
@@ -377,7 +376,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
         total_decs = Enum.count(Map.get(r, :beats, []), &is_map(Map.get(&1, :decision)))
 
         if outcome not in [:win, "win"] or not is_binary(winner) do
-          {:ok, split, :non_decisive, [], [], rejected_bridge_stats(total_decs)}
+          {:ok, split, :non_decisive, [], rejected_bridge_stats(total_decs)}
         else
           matched =
             Enum.find(matches, fn {mid, _, _} -> mid == r.matchup_id end) ||
@@ -388,19 +387,24 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
           case matched do
             {_mid, d1, d2} ->
-              {:ok, ^split, status, rows, extra, stats} =
+              {:ok, ^split, status, rows, stats} =
                 replay_game(split, r, d1, d2, setup, winner, teachers, include_substituted?)
 
-              {:ok, split, status, rows, extra, Map.put(stats, :source, source)}
+              {:ok, split, status, rows, Map.put(stats, :source, source)}
 
             _ ->
-              {:ok, split, :unknown_matchup, [], [], rejected_bridge_stats(total_decs)}
+              {:ok, split, :unknown_matchup, [], rejected_bridge_stats(total_decs)}
           end
         end
 
       {:error, reason} ->
-        {:ok, :train, {:verification_failed, reason}, [], [], empty_bridge_stats()}
+        {:ok, :train, {:verification_failed, reason}, [], empty_bridge_stats()}
     end
+  end
+
+  defp replay_game(split, %{unrecorded_options: [{seat, option} | _]} = r, _, _, _, _, _, _) do
+    {:ok, split, {:unrecorded_option, seat, option}, [],
+     rejected_bridge_stats(Enum.count(r.beats, &is_map(&1.decision)))}
   end
 
   defp replay_game(split, r, d1, d2, setup, winner, teachers, include_substituted?) do
@@ -473,28 +477,41 @@ defmodule PremeMl.NativeNN.TeacherBridge do
     store = setup[:card_store]
 
     scorer = fn req ->
-      case Process.get(ref_mismatch) do
-        nil ->
-          case score_replay_step(
-                 req,
-                 ref_ds,
-                 ref_rows,
-                 ref_outcomes,
-                 store,
-                 winner,
-                 teachers,
-                 include_substituted?
-               ) do
-            {:ok, answers} ->
-              {:ok, answers}
+      try do
+        case Process.get(ref_mismatch) do
+          nil ->
+            case score_replay_step(
+                   req,
+                   ref_ds,
+                   ref_rows,
+                   ref_outcomes,
+                   store,
+                   winner,
+                   teachers,
+                   include_substituted?
+                 ) do
+              {:ok, answers} ->
+                {:ok, answers}
 
-            {:mismatch, reason} ->
+              {:mismatch, reason} ->
+                Process.put(ref_mismatch, reason)
+                {:error, {:replay_mismatch, reason}}
+            end
+
+          reason ->
+            {:error, {:replay_mismatch, reason}}
+        end
+      rescue
+        e in ArgumentError ->
+          case Exception.message(e) do
+            "unknown trigger event " <> event ->
+              reason = {:unknown_trigger, event}
               Process.put(ref_mismatch, reason)
               {:error, {:replay_mismatch, reason}}
-          end
 
-        reason ->
-          {:error, {:replay_mismatch, reason}}
+            _ ->
+              reraise e, __STACKTRACE__
+          end
       end
     end
 
@@ -527,7 +544,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
           [local_scorer: scorer] ++ Map.to_list(get_in(r, [:decision_options, "seat2"]) || %{})
       ] ++ setup
 
-    {status, rows, extra_v, step_outcomes} =
+    {status, rows, step_outcomes} =
       try do
         st =
           try do
@@ -555,7 +572,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
               {:exception, e.__struct__, Exception.message(e)}
           end
 
-        {st, Enum.reverse(Process.get(ref_rows, [])), [],
+        {st, Enum.reverse(Process.get(ref_rows, [])),
          unprompted_outcomes ++ Enum.reverse(Process.get(ref_outcomes, []))}
       after
         Process.delete(ref_ds)
@@ -566,9 +583,9 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
     if status == :complete do
       game_stats = summarize_game_step_outcomes(total_decs, step_outcomes, length(rows))
-      {:ok, split, status, rows, extra_v, game_stats}
+      {:ok, split, status, rows, game_stats}
     else
-      {:ok, split, status, [], [], rejected_bridge_stats(total_decs)}
+      {:ok, split, status, [], rejected_bridge_stats(total_decs)}
     end
   end
 
@@ -642,8 +659,9 @@ defmodule PremeMl.NativeNN.TeacherBridge do
              {:ok, pr} <- check_single_prompt(d),
              :ok <- check_questions_match(pr, req),
              :ok <- check_observation_match(pr, req),
-             :ok <- if(d[:debias_step?], do: {:mismatch, :debias}, else: :ok),
+             :ok <- if(d[:debias_step?], do: {:skip, :debias}, else: :ok),
              {:ok, k, q} <- check_single_question(req),
+             :ok <- check_offers(pr, req),
              :ok <- check_metric(q, d),
              {:ok, ans, chosen_key_or_bool} <- build_replay_answer(q, d) do
           substituted? =
@@ -670,7 +688,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
                 case convert_decision(req, d, chosen_key_or_bool, store, vt) do
                   {:ok, [_ | _] = new_rows} ->
-                    Process.put(ref_rows, new_rows ++ Process.get(ref_rows))
+                    Process.put(ref_rows, Enum.reverse(new_rows, Process.get(ref_rows)))
                     {:used, length(new_rows)}
 
                   {:skip, reason} ->
@@ -680,13 +698,9 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
           Process.put(ref_outcomes, [{dec_idx, step_outcome} | Process.get(ref_outcomes)])
 
-          if req.ctx.temperature > 0 or req.ctx.debias_margin > 0 do
-            {:ok, pr.answers}
-          else
-            {:ok, %{k => ans}}
-          end
+          replay_answers(req.ctx, pr, k, ans)
         else
-          {:mismatch, reason} when reason in [:shared, :other, :debias] ->
+          {:skip, reason} ->
             [pr] = d.prompt_requests
             answers = pr[:answers]
 
@@ -706,6 +720,15 @@ defmodule PremeMl.NativeNN.TeacherBridge do
           other ->
             other
         end
+    end
+  end
+
+  @doc false
+  def replay_answers(ctx, pr, k, ans) do
+    if ctx.temperature > 0 or ctx.debias_margin > 0 do
+      {:ok, pr.answers}
+    else
+      {:ok, %{k => ans}}
     end
   end
 
@@ -736,7 +759,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
   defp check_single_question(req) do
     case Map.to_list(req.questions) do
       [{k, q}] -> {:ok, k, q}
-      _ -> {:mismatch, :shared}
+      _ -> {:skip, :shared}
     end
   end
 
@@ -747,6 +770,13 @@ defmodule PremeMl.NativeNN.TeacherBridge do
   defp check_observation_match(pr, req) do
     if pr.observation == req.observation, do: :ok, else: {:mismatch, :observation}
   end
+
+  defp check_offers(%{offered_actions: recorded}, req) do
+    current = for {key, action, _, _} <- req.items || [], do: {key, action}
+    if recorded == current, do: :ok, else: {:mismatch, :offered_actions}
+  end
+
+  defp check_offers(_, _), do: :ok
 
   defp check_metric(%{"type" => "choice"}, %{metric: :probability}), do: :ok
   defp check_metric(%{"type" => "choice"}, _d), do: {:mismatch, :metric}
@@ -787,7 +817,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
     end
   end
 
-  defp build_replay_answer(_q, _d), do: {:mismatch, :other}
+  defp build_replay_answer(_q, _d), do: {:skip, :other}
 
   defp total_fallbacks(%{seat_stats: stats}) when is_map(stats) do
     Enum.reduce(Map.values(stats), 0, fn seat_stat, acc ->
@@ -800,6 +830,11 @@ defmodule PremeMl.NativeNN.TeacherBridge do
   @doc false
   def convert_decision(req, d, chosen_val, store, vt) do
     state = State.build(req.proj, [], store)
+    # Validate printed events while the scorer can still identify the failed game.
+    for {_, node} <- state.nodes, ab <- node.printed, ab[:event] do
+      PremeMl.Native.IR.extract_ability(ab)
+    end
+
     source = get_in(req.proj, [:pending_prompt, :source, :object_id])
 
     case req.kind do

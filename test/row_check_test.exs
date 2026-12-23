@@ -1,0 +1,203 @@
+defmodule PremeMl.FixedGames do
+  alias Preme.{CardStore, CardDefinition, TargetSpec}
+
+  def setup do
+    {a, b, setup} = PremeAgents.Demo.setup()
+    {:ok, zero} = Preme.ManaCost.parse("{0}")
+
+    cards =
+      for c <- Map.values(setup[:card_store].by_oracle_id) do
+        case c.types do
+          [:land] ->
+            %{
+              c
+              | abilities: [
+                  %{
+                    id: {:line, 1},
+                    line: 1,
+                    kind: :replacement,
+                    event: :enters_battlefield,
+                    applies_to: :self,
+                    replace_with: {:optional, {:pay_life, 2}, [], [:tapped]}
+                  }
+                ]
+            }
+
+          _ ->
+            i = String.to_integer(String.last(c.name))
+
+            if i <= 3 do
+              special =
+                if i == 1,
+                  do: [],
+                  else: [
+                    %{
+                      id: {:line, 1},
+                      line: 1,
+                      kind: if(i == 2, do: :kicker, else: :buyback),
+                      cost: [{:mana, %{generic: 1}}]
+                    }
+                  ]
+
+              spell = %{
+                id: {:line, 2},
+                line: 2,
+                kind: :spell,
+                targets: [%TargetSpec{id: :t1, filter: :player, count: 1}],
+                effect:
+                  {:seq,
+                   [{:deal_damage, {:slot, :t1}, 2}, {:may, :controller, {:mill, :controller, 1}}]}
+              }
+
+              %CardDefinition{
+                oracle_id: c.oracle_id,
+                name: c.name,
+                layout: "normal",
+                types: [:sorcery],
+                mana_value: 0,
+                mana_cost: zero,
+                abilities: special ++ [spell],
+                supported?: true
+              }
+            else
+              %{c | mana_value: 0, mana_cost: zero, power: 5, toughness: 2}
+            end
+        end
+      end
+
+    store = CardStore.new(cards)
+    {[{"fixed", a, b}], [card_store: store, pool: Preme.Deck.Pool.from_supported(store)]}
+  end
+
+  def score(req) do
+    {:ok,
+     Map.new(req.questions, fn {key, q} ->
+       value =
+         case q["type"] do
+           "choice" ->
+             weights =
+               for {k, a, _, _} <- req.items do
+                 w =
+                   case a do
+                     :pass_priority -> 0.1
+                     {:play_land, _} -> 5
+                     {:play_land, _, _} -> 5
+                     m when is_map(m) -> map_size(m) + 0.2
+                     _ -> 1
+                   end
+
+                 {k, w + :erlang.phash2(a, 1000) / 1000}
+               end
+
+             total = Enum.sum_by(weights, &elem(&1, 1))
+             %{"probabilities" => Map.new(weights, fn {k, w} -> {k, w / total} end)}
+
+           "noul" ->
+             first =
+               req.kind == :mulligan and Process.put({:mull, req.proj.viewer_id}, true) == nil
+
+             %{"noul" => if(first or req.kind == :choose_buyback, do: 0.21, else: 0.78)}
+
+           "score" ->
+             %{"score" => 2.0}
+         end
+
+       {key, value}
+     end)}
+  end
+
+  def game({[{"fixed", a, b}], setup}, seed) do
+    for seat <- ["seat1", "seat2"], do: Process.delete({:mull, seat})
+
+    opts = [
+      id: "fixed-#{seed}",
+      matchup_id: "fixed",
+      seed: seed,
+      max_turns: 20,
+      seat1_backend: :local,
+      seat2_backend: :local,
+      seat1_client_opts: [local_scorer: &score/1],
+      seat2_client_opts: [local_scorer: &score/1]
+    ]
+
+    PremeAgents.record_with_diagnostics(a, b, opts ++ setup)
+  end
+end
+
+defmodule PremeMl.RowCheckTest do
+  use ExUnit.Case
+  alias PremeMl.{Dataset, FixedGames, RecordingGate, RowCheck}
+  @tag :tmp_dir
+  test "every row kind is independently checked before dataset admission", %{tmp_dir: dir} do
+    suite = FixedGames.setup()
+
+    for seed <- [1, 2] do
+      {:ok, r, d} = FixedGames.game(suite, seed)
+      path = Path.join([dir, "replays", r.id <> ".json.gz"])
+      File.mkdir_p!(Path.dirname(path))
+      {:ok, _} = PremeAgents.Replay.save!(r, path)
+
+      Preme.Playtest.Reproducer.save_bundle(
+        Path.join([dir, "ledger", "repro", r.id]),
+        d.decks,
+        d,
+        %{
+          game_id: r.id,
+          matchup_id: r.matchup_id,
+          discovery_source: :game_first,
+          card_store_digest: d.card_store_digest,
+          replay_sha256: RecordingGate.fingerprint(File.read!(path)),
+          provenance: d.provenance
+        }
+      )
+    end
+
+    assert_raise ArgumentError, ~r/row check/, fn -> Dataset.extract([dir]) end
+    games = RowCheck.check_batch!(dir, suite)
+    kinds = MapSet.new(Enum.flat_map(games, &Map.keys(&1.kinds)))
+
+    assert kinds ==
+             MapSet.new(
+               ~w(priority choose_targets mulligan_decision mulligan_bottom declare_attackers declare_blockers confirm_may choose_kicker choose_buyback pay_optional_cost)a
+             )
+
+    assert map_size(RowCheck.require_batch!(dir)) == 2
+
+    result =
+      PremeMl.NativeNN.TeacherBridge.extract_replays(RowCheck.paths(dir), suite, log?: false)
+
+    assert length(result.sources) == 2
+    path = hd(RowCheck.paths(dir))
+    {:ok, replay} = PremeAgents.Replay.load(path)
+
+    [bundle_path] =
+      Path.wildcard(Path.join([dir, "ledger", "repro", replay.id, "findings", "*.etf"]))
+
+    bundle = :erlang.binary_to_term(File.read!(bundle_path))
+    one = PremeMl.NativeNN.TeacherBridge.extract_replays([path], suite, log?: false)
+    [row | rest] = one.train_rows ++ one.val_rows
+
+    for corrupt <- [
+          rest,
+          [row, row | rest],
+          [%{row | value_target: 1 - row.value_target} | rest],
+          [%{row | answer: :wrong} | rest],
+          [%{row | probabilities: Enum.reverse(row.probabilities)} | rest]
+        ] do
+      assert_raise RuntimeError, fn ->
+        RowCheck.check!(bundle, replay, elem(suite, 1)[:card_store], corrupt)
+      end
+    end
+
+    ds = Dataset.extract([dir], log?: false)
+    assert length(ds.sources) == 2
+    file = Path.join(dir, "fixture.etf")
+    digest = Preme.CardStore.snapshot_digest(elem(suite, 1)[:card_store])
+    Dataset.save!(ds, file)
+    assert Dataset.load!(file, digest) == ds
+    Dataset.save!(%{ds | sources: tl(ds.sources)}, file)
+    assert_raise ArgumentError, fn -> Dataset.load!(file, digest) end
+    File.write!(hd(RowCheck.paths(dir)), "changed")
+    assert_raise ArgumentError, ~r/stale/, fn -> Dataset.extract([dir]) end
+  end
+end

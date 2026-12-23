@@ -185,6 +185,18 @@ defmodule PremeMl.TeacherBridgeTest do
     end
   end
 
+  test "temperature replay preserves the entire recorded distribution" do
+    raw = %{"action" => %{"probabilities" => %{"a" => 0.17, "b" => 0.83}}}
+
+    assert {:ok, ^raw} =
+             TeacherBridge.replay_answers(
+               %{temperature: 0.25, debias_margin: 0.0},
+               %{answers: raw},
+               "action",
+               %{"probabilities" => %{"a" => 1.0, "b" => 0.0}}
+             )
+  end
+
   defp update_decision_at(replay, predicate, fun) do
     {beats_rev, updated?} =
       Enum.reduce(replay.beats, {[], false}, fn beat, {acc, done?} ->
@@ -216,6 +228,37 @@ defmodule PremeMl.TeacherBridgeTest do
   test "accepts matching replay and rejects every mismatch kind with zero rows and visible reason",
        %{tmp_dir: dir} do
     {clean_path, replay, suite, digest} = record_clean_game(dir)
+
+    bad = Map.put(replay, :unrecorded_options, [{"seat2", :deck_strategy}])
+    p = write_verified_replay(dir, "seat-option", bad, digest)
+
+    assert TeacherBridge.extract_replays([p], suite, log?: false).status_counts == %{
+             {:unrecorded_option, "seat2", :deck_strategy} => 1
+           }
+
+    {matches, setup} = suite
+    store = setup[:card_store]
+    bad_event = %{kind: :triggered, event: :unrecognized_test_event, id: {:line, 99}, line: 99}
+
+    cards =
+      Map.new(store.by_name, fn {name, c} ->
+        {name, %{c | abilities: [bad_event | c.abilities]}}
+      end)
+
+    bad_store = %{store | by_name: cards}
+
+    changed_path =
+      write_verified_replay(dir, "trigger", replay, CardStore.snapshot_digest(bad_store))
+
+    bad_out =
+      TeacherBridge.extract_replays(
+        [changed_path],
+        {matches, Keyword.put(setup, :card_store, bad_store)},
+        log?: false
+      )
+
+    assert bad_out.status_counts == %{{:unknown_trigger, ":unrecognized_test_event"} => 1}
+    assert bad_out.train_rows ++ bad_out.val_rows == []
 
     # Sanity: clean certified replay extracts rows, reports :complete, and counts every decision/step
     clean_out = TeacherBridge.extract_replays([clean_path], suite, max_concurrency: 1)
@@ -483,6 +526,37 @@ defmodule PremeMl.TeacherBridgeTest do
 
     assert scry_out.status_counts == %{complete: 1}
     assert Map.fetch!(scry_out.skipped, :shared) >= 1
+
+    for reason <- [:questions, :observation] do
+      changed =
+        update_decision_at(scry_replay, &(&1.kind == :scry), fn d ->
+          [pr] = d.prompt_requests
+
+          bad =
+            case reason do
+              :questions ->
+                Map.update!(pr, :questions, fn qs ->
+                  key = hd(Map.keys(qs))
+                  put_in(qs, [key, "instructions"], "drift")
+                end)
+
+              :observation ->
+                Map.update!(pr, :observation, &(&1 <> " drift"))
+            end
+
+          %{d | prompt_requests: [bad]}
+        end)
+
+      path = write_verified_replay(dir, "skipped_#{reason}", changed, digest)
+
+      out =
+        TeacherBridge.extract_replays([path], {[{"scry-match", scry_deck, bear_deck}], setup},
+          log?: false
+        )
+
+      assert out.status_counts == %{reason => 1}
+      assert out.train_rows ++ out.val_rows == []
+    end
 
     # --- :fallback during replay (modal2 triggers DecisionClient fallback_with_trace) ---
     modal_deck =

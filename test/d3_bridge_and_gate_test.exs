@@ -9,6 +9,13 @@ defmodule PremeMl.D3BridgeAndGateTest do
   alias PremeMl.{Dataset, RecordingGate}
   alias PremeMl.NativeNN.TeacherBridge
 
+  test "production revision allowlists are exact and distinct" do
+    assert RecordingGate.production_revisions() == %{
+             preme: ["ae2bb8c65ff78894a3e1146acd915b005f6c56ba"],
+             preme_agents: ["4ce1b44b1fbbd0d6d6b7b2ae3f4a068336260e0f"]
+           }
+  end
+
   test "yes and keep probabilities follow native action order for each viewer" do
     {:ok, state, _} =
       Preme.Engine.from_setup(%{turn_order: [:a, :b], players: %{a: %{}, b: %{}}, seed: 5})
@@ -789,7 +796,11 @@ defmodule PremeMl.D3BridgeAndGateTest do
     assert replay != nil
     {path, bundle_path} = certify_game!(dir, replay, diag, store)
 
-    # 1. Valid receipt carries version 3 and exact provenance stamp
+    stripped = Path.join(dir, "unstamped.json.gz")
+    {:ok, _} = Replay.save!(Map.delete(replay, :provenance), stripped)
+    assert {:error, :missing_provenance} = RecordingGate.certify(stripped, bundle_path, store)
+
+    # 1. Valid receipt carries version 4 and exact provenance stamp
     receipt = Jason.decode!(File.read!(path <> ".verification.json"))
     assert receipt["version"] == 4
     assert receipt["status"] == "verified"
@@ -921,13 +932,20 @@ defmodule PremeMl.D3BridgeAndGateTest do
       Dataset.save!(
         %{
           gate_version: RecordingGate.receipt_version(),
-          sources: [%{provenance: receipt["provenance"], store_digest: receipt["store_digest"]}],
+          checked_replays: [receipt["sha256"]],
+          sources: [
+            %{
+              provenance: receipt["provenance"],
+              replay_sha256: receipt["sha256"],
+              store_digest: receipt["store_digest"]
+            }
+          ],
           policy_train: []
         },
         valid_ds_path
       )
 
-    assert %{gate_version: 4} = ds = Dataset.load!(valid_ds_path)
+    assert %{gate_version: 4} = ds = Dataset.load!(valid_ds_path, receipt["store_digest"])
     assert_raise ArgumentError, fn -> Dataset.load!(valid_ds_path, "wrong") end
     [src] = ds.sources
 
@@ -936,7 +954,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
       valid_ds_path
     )
 
-    assert_raise ArgumentError, fn -> Dataset.load!(valid_ds_path) end
+    assert_raise ArgumentError, fn -> Dataset.load!(valid_ds_path, receipt["store_digest"]) end
   end
 
   defp update_first_decision(replay, pred, fun) do

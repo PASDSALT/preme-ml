@@ -402,6 +402,7 @@ defmodule PremeMl.EntityLinkBot do
   Structurally-Linked Policy, and Noul networks cleanly on CUDA GPU or CPU.
   """
   def train_from_chunks(encoder, chunk_specs, val_path, opts \\ []) when is_list(chunk_specs) do
+    digest = Preme.CardStore.snapshot_digest(Keyword.fetch!(opts, :card_store))
     val_epochs = Keyword.get(opts, :value_epochs, 10)
     pol_epochs = Keyword.get(opts, :policy_epochs, 14)
     noul_epochs = Keyword.get(opts, :noul_epochs, 16)
@@ -430,14 +431,14 @@ defmodule PremeMl.EntityLinkBot do
       "\n[EntityLinkBot Rung 7 d=#{d_model} h=#{num_heads} L=#{num_layers}+#{xattn_layers}] Pass 1: scanning vocab & scalers across #{length(chunk_specs)} chunks..."
     )
 
-    val_ds = PremeMl.Dataset.load!(val_path)
+    val_ds = PremeMl.Dataset.load!(val_path, digest)
 
     {ent_set, opt_set, s_sample, o_sample, n_tr_all} =
       Enum.reduce(
         chunk_specs,
         {MapSet.new(), MapSet.new(), [], [], []},
         fn spec, {es, os, ss, ors, ns} ->
-          ds = PremeMl.Dataset.load!(spec.path)
+          ds = PremeMl.Dataset.load!(spec.path, digest)
           vs = chunk_value_rows(ds, spec)
           ps = chunk_policy_rows(ds, spec)
 
@@ -511,7 +512,7 @@ defmodule PremeMl.EntityLinkBot do
 
         v_parts =
           Enum.flat_map(chunk_specs, fn spec ->
-            ds = PremeMl.Dataset.load!(spec.path)
+            ds = PremeMl.Dataset.load!(spec.path, digest)
             rows = chunk_value_rows(ds, spec)
             p = if rows == [], do: [], else: [pack_value_examples(rows, s_scaler, ent_vocab)]
             :erlang.garbage_collect()
@@ -549,7 +550,7 @@ defmodule PremeMl.EntityLinkBot do
         p_parts =
           Enum.flat_map(chunk_specs, fn spec ->
             if Map.get(spec, :include_policy?, true) do
-              ds = PremeMl.Dataset.load!(spec.path)
+              ds = PremeMl.Dataset.load!(spec.path, digest)
               rows = chunk_policy_rows(ds, spec)
 
               p =

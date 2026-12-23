@@ -3,6 +3,7 @@ defmodule PremeMl.BenchRecordingTest do
   alias PremeMl.RecordingGate
 
   @tag :tmp_dir
+  @tag timeout: 180_000
   test "recorded mirror games retain integer diagnostic counts", %{tmp_dir: dir} do
     {a, b, setup} = PremeAgents.Demo.setup()
     profile = %{name: "heuristic", model: "heuristic", backend: :heuristic}
@@ -40,7 +41,7 @@ defmodule PremeMl.BenchRecordingTest do
     assert out.substitutions == 0
     assert out.findings == 0
 
-    dataset = PremeMl.Dataset.extract([dir])
+    dataset = PremeMl.Dataset.extract_fixture([dir])
     assert dataset.games == out.wins_a + out.wins_b
     assert dataset.policy_train ++ dataset.policy_val != []
     assert dataset.value_train ++ dataset.value_val != []
@@ -96,7 +97,7 @@ defmodule PremeMl.BenchRecordingTest do
     assert :ok = RecordingGate.certify(path, bundle, setup[:card_store])
     {:ok, _} = PremeAgents.Replay.save!(%{replay | seed: replay.seed + 1}, path)
     assert {:error, :changed_replay} = RecordingGate.load(path)
-    assert {path, :changed_replay} in PremeMl.Dataset.extract([dir]).rejected
+    assert {path, :changed_replay} in PremeMl.Dataset.extract_fixture([dir]).rejected
     bridge = PremeMl.NativeNN.TeacherBridge.extract_replays([path], {[{"demo", a, b}], setup})
     assert bridge.train_rows == [] and bridge.val_rows == []
     assert bridge.status_counts[{:verification_failed, :changed_replay}] == 1

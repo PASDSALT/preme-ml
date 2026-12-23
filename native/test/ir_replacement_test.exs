@@ -30,6 +30,15 @@ defmodule PremeMl.Native.IRReplacementTest do
       IR.extract_ability(%{kind: :triggered, event: :unknown})
     end
 
+    for pair <- [{:combat, :creature}, {:either, :self}, {:noncombat, :opponent}] do
+      assert IR.extract_ability(%{kind: :triggered, event: {:damage, pair}}).trigger_events ==
+               MapSet.new([:other_trigger])
+    end
+
+    assert_raise ArgumentError, ~r/unknown trigger/, fn ->
+      IR.extract_ability(%{kind: :triggered, event: {:damage, {:unknown, :pair}}})
+    end
+
     op = {:register_effect, :replacement, %{modification: {:redirect, :exile}}}
     assert :replacement_exile in IR.extract_ability(%{kind: :spell, effect: op}).effects
   end

@@ -127,12 +127,13 @@ To train on your own recorded `.json.gz` replays from PREME Agents (for example,
 
 ```elixir
 # 1. Extract pre-decision v2 datasets (32 entities + opp GY + structural option-to-entity links)
+PremeMl.RowCheck.check_batch!("path/to/run_dir", {matches, setup})
 ds = PremeMl.Dataset.extract(["path/to/run_dir"], collect_entities?: true, entity_version: :v2)
 PremeMl.Dataset.save!(ds, "tmp/v2_chunk.etf")
 
 # 2. Train a Rung 7 EntityLinkBot Transformer via low-RAM streaming
 encoder = PremeMl.BumblebeeBot.load_encoder(offline: false)
-bundle = PremeMl.EntityLinkBot.train_from_chunks(encoder, [%{path: "tmp/v2_chunk.etf"}], "tmp/v2_chunk.etf")
+bundle = PremeMl.EntityLinkBot.train_from_chunks(encoder, [%{path: "tmp/v2_chunk.etf"}], "tmp/v2_chunk.etf", card_store: setup[:card_store])
 runtime = PremeMl.EntityLinkBot.compile_runtime(bundle, encoder)
 scorer = PremeMl.EntityLinkBot.scorer(runtime)
 

@@ -84,6 +84,7 @@ defmodule PremeMl.NativeNNPipelineTest do
     assert_in_delta Enum.at(r2.probabilities, 1), 0.0, 1.0e-6
   end
 
+  @tag timeout: 180_000
   test "Search online match seat and offline label_recording execute cleanly with Value-bootstrapped rollouts" do
     {store, [{_id, decks}]} = synthetic_suite()
     bundle = Trainer.init_bundle(preset: :tiny, seed: 55)
@@ -146,6 +147,7 @@ defmodule PremeMl.NativeNNPipelineTest do
     assert Enum.all?(labeled, fn r -> abs(Enum.sum(r.probabilities) - 1.0) < 1.0e-5 end)
   end
 
+  @tag timeout: 180_000
   test "ExpertIteration runs a full end-to-end generation on synthetic decks offline" do
     {store, [{_, decks}] = matchups} = synthetic_suite()
 

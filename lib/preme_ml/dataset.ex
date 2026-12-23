@@ -16,7 +16,7 @@ defmodule PremeMl.Dataset do
   alias PremeMl.Features
 
   @doc """
-  Extracts verified recordings. Files without matching verification receipts appear in `:rejected`.
+  Extracts batches admitted by `PremeMl.RowCheck.check_batch!/2`. Any missing source rejects the batch.
 
   Options:
     * `:max_replays` — optional cap (default `:all`)
@@ -26,6 +26,20 @@ defmodule PremeMl.Dataset do
     * `:val_mod` — hash modulo for validation split (default `10`, i.e. 10% val)
   """
   def extract(run_dirs, opts \\ []) when is_list(run_dirs) do
+    checked =
+      Enum.reduce(run_dirs, %{}, fn dir, acc ->
+        Map.merge(acc, PremeMl.RowCheck.require_batch!(dir))
+      end)
+
+    extract_checked(run_dirs, opts, checked)
+  end
+
+  if Mix.env() == :test do
+    @doc false
+    def extract_fixture(run_dirs, opts \\ []), do: extract_checked(run_dirs, opts, nil)
+  end
+
+  defp extract_checked(run_dirs, opts, checked) do
     max_replays = Keyword.get(opts, :max_replays, :all)
     collect_text? = Keyword.get(opts, :collect_text?, false)
     collect_entities? = Keyword.get(opts, :collect_entities?, false)
@@ -130,6 +144,19 @@ defmodule PremeMl.Dataset do
       per_game
       |> Map.put(:skipped, per_game.stats.skipped)
       |> Map.put(:gate_version, RecordingGate.receipt_version())
+
+    result =
+      if checked do
+        expected = Enum.map(paths, &Map.fetch!(checked, &1)) |> Enum.sort()
+
+        unless result.rejected == [] and
+                 Enum.sort(Enum.map(result.sources, & &1.replay_sha256)) == expected,
+               do: raise(ArgumentError, "dataset lost a checked source")
+
+        Map.put(result, :checked_replays, expected)
+      else
+        result
+      end
 
     if log? do
       IO.puts(format_stats(result))
@@ -262,14 +289,17 @@ defmodule PremeMl.Dataset do
         valid =
           case ds[:sources] do
             [_ | _] = sources ->
-              Enum.all?(sources, fn
-                %{provenance: prov, store_digest: hash} when is_binary(hash) and hash != "" ->
-                  RecordingGate.check_receipt_provenance(prov) == :ok and
-                    (digest == nil or digest == hash)
+              is_binary(digest) and digest != "" and
+                Enum.sort(Enum.map(sources, & &1[:replay_sha256])) == ds[:checked_replays] and
+                Enum.all?(sources, fn
+                  %{provenance: prov, store_digest: hash, replay_sha256: sha}
+                  when is_binary(sha) and byte_size(sha) == 64 and is_binary(hash) and hash != "" ->
+                    RecordingGate.check_receipt_provenance(prov) == :ok and
+                      digest == hash
 
-                _ ->
-                  false
-              end)
+                  _ ->
+                    false
+                end)
 
             _ ->
               false

@@ -237,7 +237,7 @@ defmodule PremeMl.DatasetCountsTest do
 
     output =
       capture_io(fn ->
-        ds = Dataset.extract([dir], policy_backends: [:gemini], max_concurrency: 1)
+        ds = Dataset.extract_fixture([dir], policy_backends: [:gemini], max_concurrency: 1)
         send(self(), {:dataset_result, ds})
       end)
 
@@ -350,7 +350,7 @@ defmodule PremeMl.DatasetCountsTest do
 
     output =
       capture_io(fn ->
-        ds = Dataset.extract([dir], policy_backends: [:gemini], max_concurrency: 1)
+        ds = Dataset.extract_fixture([dir], policy_backends: [:gemini], max_concurrency: 1)
         send(self(), {:ds_rej, ds})
       end)
 

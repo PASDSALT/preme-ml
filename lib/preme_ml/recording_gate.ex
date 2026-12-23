@@ -14,6 +14,7 @@ defmodule PremeMl.RecordingGate do
   alias PremeAgents.Replay
 
   @receipt_version 4
+  @test_env Mix.env() == :test
 
   # Single source of truth for revisions admitted to training datasets.
   @approved_preme_revs [
@@ -29,10 +30,18 @@ defmodule PremeMl.RecordingGate do
 
   @spec approved_revisions() :: %{preme: [String.t()], preme_agents: [String.t()]}
   def approved_revisions do
-    Application.get_env(:preme_ml, :recording_test_revisions, %{
+    if @test_env do
+      Application.get_env(:preme_ml, :recording_test_revisions, production_revisions())
+    else
+      production_revisions()
+    end
+  end
+
+  def production_revisions do
+    %{
       preme: @approved_preme_revs,
       preme_agents: @approved_preme_agents_revs
-    })
+    }
   end
 
   def certify(path, bundle_path, store, expected \\ nil) do
@@ -47,6 +56,7 @@ defmodule PremeMl.RecordingGate do
             version: @receipt_version,
             sha256: digest,
             status: "verified",
+            build_check: prov[:build_check],
             store_digest: store_digest,
             provenance: serialize_provenance(prov)
           }
@@ -79,11 +89,14 @@ defmodule PremeMl.RecordingGate do
          }
          when is_binary(hash) and is_binary(store) <- receipt,
          :ok <- check_receipt_provenance(Map.get(receipt, "provenance")),
+         :ok <- require_match(@test_env or receipt["build_check"] == "verified", :unchecked_build),
          :ok <- require_match(is_nil(store_digest) or store_digest == store, :store_mismatch),
          {:ok, bytes} <- File.read(path),
          :ok <- require_match(hash == fingerprint(bytes), :changed_replay) do
       with {:ok, replay} <- Replay.decode(bytes),
-           do: {:ok, replay, %{provenance: receipt["provenance"], store_digest: store}}
+           do:
+             {:ok, replay,
+              %{provenance: receipt["provenance"], store_digest: store, replay_sha256: hash}}
     else
       {:error, :enoent} -> {:error, :missing_verification}
       {:error, _} = err -> err
@@ -197,6 +210,7 @@ defmodule PremeMl.RecordingGate do
            require_match(b.version == 4 and is_binary(b.meta.card_store_digest), :unversioned),
          :ok <- check_provenance(prov, Map.get(r, :provenance)),
          :ok <- require_match(r[:provenance] == prov, :missing_provenance),
+         :ok <- require_match(@test_env or prov[:build_check] == :verified, :unchecked_build),
          :ok <-
            require_match(
              r.id == b.meta.game_id and r.matchup_id == b.meta.matchup_id and r.seed == b.seed,
