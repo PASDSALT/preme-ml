@@ -68,10 +68,50 @@ defmodule PremeMl.VisibleFailuresTest do
     assert out.win_pct == nil
     assert out.rejected_count == 2
     assert length(out.rejected_recordings) == 2
-    assert Enum.all?(out.rejected_recordings, &(&1.reason == :non_decisive))
+    assert Enum.all?(out.rejected_recordings, &(&1.reason == ":non_decisive"))
     assert output =~ "TOTAL: 0-0-2 (n/a)"
     assert output =~ "rejected=2"
     assert output =~ "REJECTED_RECORDING demo-g01: :non_decisive"
+
+    # Resuming via ledger preserves rejected_count and certification_error
+    resumed_ledger =
+      Bench.run_series([{"demo", a, b}], setup, profile, profile,
+        record_dir: dir,
+        pairs_per_matchup: 1,
+        max_turns: 1,
+        max_concurrency: 1,
+        resume?: true
+      )
+
+    assert resumed_ledger.games == 2
+    assert resumed_ledger.rejected_count == 2
+    assert Enum.all?(resumed_ledger.rejected_recordings, &(&1.reason == ":non_decisive"))
+
+    # Resuming via replay files (without attempts.jsonl) checks RecordingGate.load and encodes tuple reasons to JSON cleanly
+    File.rm_rf!(Path.join(dir, "ledger/attempts.jsonl"))
+
+    resumed_file =
+      Bench.run_series([{"demo", a, b}], setup, profile, profile,
+        record_dir: dir,
+        pairs_per_matchup: 1,
+        max_turns: 1,
+        max_concurrency: 1,
+        resume?: true
+      )
+
+    assert resumed_file.games == 2
+    assert resumed_file.rejected_count == 2
+    assert Enum.all?(resumed_file.rejected_recordings, &(&1.reason =~ ":rejected"))
+
+    # results.jsonl must be valid JSONL with serialized certification_error strings
+    lines =
+      Path.join(dir, "results.jsonl")
+      |> File.read!()
+      |> String.split("\n", trim: true)
+      |> Enum.map(&Jason.decode!/1)
+
+    assert length(lines) == 2
+    assert Enum.all?(lines, &is_binary(&1["certification_error"]))
   end
 
   test "DeckLab reports nil/n/a on 0 games, skips swaps without completed pairs, and never verifies them" do
@@ -113,6 +153,7 @@ defmodule PremeMl.VisibleFailuresTest do
     formatted = DeckLab.format_comparison(tuned.screen)
     assert formatted =~ "Base: 0-0-0 (n/a) | mull=n/a | screw=n/a | avg_t=n/a | failed=4"
     assert formatted =~ ", n/a)"
+    assert formatted =~ "0 pairs"
     refute formatted =~ "+50.0 pp"
   end
 

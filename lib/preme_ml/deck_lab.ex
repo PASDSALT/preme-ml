@@ -476,7 +476,7 @@ defmodule PremeMl.DeckLab do
 
         "  #{String.pad_trailing(v.label, 34)} | #{v.result.wins}-#{v.result.losses}-#{v.result.draws} " <>
           "(#{format_pct(v.result.win_pct)}, #{format_delta_pp(v.delta_pp)}) | " <>
-          "flips +#{v.paired.flips_won}/-#{v.paired.flips_lost} (p=#{p_str}) | " <>
+          "flips +#{v.paired.flips_won}/-#{v.paired.flips_lost} (#{v.paired.paired_games} pairs, p=#{p_str}) | " <>
           "mull=#{format_pct(v.result.mull_rate)} | screw=#{format_pct(v.result.screw_rate)} | failed=#{v_failed}"
       end)
 

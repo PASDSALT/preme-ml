@@ -125,8 +125,14 @@ defmodule PremeMl.Native.Playout do
 
       {:ok, gs, session, acc}
     else
-      {:error, :cancelled} -> {:error, :cancelled}
-      _ -> {:error, :rejected}
+      {:error, :cancelled} ->
+        {:error, :cancelled}
+
+      {:crash, ex, _} ->
+        {:error, {:crashed, {:crash, inspect(ex.__struct__), Exception.message(ex)}}}
+
+      _ ->
+        {:error, :rejected}
     end
   end
 

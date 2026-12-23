@@ -110,11 +110,20 @@ defmodule PremeMl.NativeNN.TeacherBridge do
   @doc "Formats TeacherBridge extraction counts and skip reasons."
   def format_bridge_stats(results) do
     st = results.stats
+    rej_games = results.games_total - results.games_complete
+    known_rej = Map.get(st, :rejected_games_with_decision_count, 0)
 
     rej_part =
-      if Map.get(st, :rejected_decisions, 0) > 0,
-        do: " | rejected_decisions=#{st.rejected_decisions}",
-        else: ""
+      cond do
+        rej_games == 0 or known_rej == 0 ->
+          ""
+
+        known_rej == rej_games ->
+          " | rejected_decisions=#{st.rejected_decisions}"
+
+        true ->
+          " | rejected_decisions>=#{st.rejected_decisions} (#{known_rej}/#{rej_games} games)"
+      end
 
     "[TeacherBridge] games=#{results.games_total} complete=#{results.games_complete} | " <>
       "train_rows=#{length(results.train_rows)} val_rows=#{length(results.val_rows)} | " <>
@@ -132,7 +141,8 @@ defmodule PremeMl.NativeNN.TeacherBridge do
       used_steps: 0,
       skipped_steps: %{},
       rows_emitted: 0,
-      rejected_decisions: 0
+      rejected_decisions: 0,
+      rejected_games_with_decision_count: 0
     }
   end
 
@@ -145,7 +155,10 @@ defmodule PremeMl.NativeNN.TeacherBridge do
       used_steps: a.used_steps + b.used_steps,
       skipped_steps: Map.merge(a.skipped_steps, b.skipped_steps, fn _k, v1, v2 -> v1 + v2 end),
       rows_emitted: a.rows_emitted + b.rows_emitted,
-      rejected_decisions: a.rejected_decisions + b.rejected_decisions
+      rejected_decisions: a.rejected_decisions + b.rejected_decisions,
+      rejected_games_with_decision_count:
+        Map.get(a, :rejected_games_with_decision_count, 0) +
+          Map.get(b, :rejected_games_with_decision_count, 0)
     }
   end
 
@@ -349,8 +362,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
         total_decs = Enum.count(Map.get(r, :beats, []), &is_map(Map.get(&1, :decision)))
 
         if outcome not in [:win, "win"] or not is_binary(winner) do
-          {:ok, split, :non_decisive, [], [],
-           Map.put(empty_bridge_stats(), :rejected_decisions, total_decs)}
+          {:ok, split, :non_decisive, [], [], rejected_bridge_stats(total_decs)}
         else
           matched =
             Enum.find(matches, fn {mid, _, _} -> mid == r.matchup_id end) ||
@@ -364,8 +376,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
               replay_game(split, r, d1, d2, setup, winner, teachers, include_substituted?)
 
             _ ->
-              {:ok, split, :unknown_matchup, [], [],
-               Map.put(empty_bridge_stats(), :rejected_decisions, total_decs)}
+              {:ok, split, :unknown_matchup, [], [], rejected_bridge_stats(total_decs)}
           end
         end
 
@@ -513,9 +524,16 @@ defmodule PremeMl.NativeNN.TeacherBridge do
       game_stats = summarize_game_step_outcomes(total_decs, step_outcomes, length(rows))
       {:ok, split, status, rows, extra_v, game_stats}
     else
-      game_stats = Map.put(empty_bridge_stats(), :rejected_decisions, total_decs)
-      {:ok, split, status, [], [], game_stats}
+      {:ok, split, status, [], [], rejected_bridge_stats(total_decs)}
     end
+  end
+
+  defp rejected_bridge_stats(total_decs) do
+    %{
+      empty_bridge_stats()
+      | rejected_decisions: total_decs,
+        rejected_games_with_decision_count: 1
+    }
   end
 
   defp summarize_game_step_outcomes(total_decs, step_outcomes, rows_emitted) do

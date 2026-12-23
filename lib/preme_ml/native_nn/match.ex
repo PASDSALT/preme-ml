@@ -92,63 +92,40 @@ defmodule PremeMl.NativeNN.Match do
           g = play(store, ds, seats, [seed: seed] ++ game_opts)
           maybe_save_reproducer(ledger_dir, ds, g, gid, id, store_digest, git_rev)
           findings_count = length(Map.get(g, :findings, []))
+          ss = Map.get(g, :search_stats) || %{}
+
+          base_row = %{
+            id: id,
+            seed: seed,
+            side: side,
+            turns: g.turns,
+            findings_count: findings_count,
+            worlds_failed: Map.get(ss, :worlds_failed, 0),
+            unsearched: Map.get(ss, :decisions_unsearched, 0),
+            rollout_errors: Map.get(ss, :rollout_errors, 0)
+          }
 
           case {g.status, g.outcome} do
             {:finished, {:win, ^side}} ->
               {:ok,
-               %{
-                 id: id,
-                 seed: seed,
-                 side: side,
-                 pts: 1.0,
-                 status: :finished,
-                 outcome: :win,
-                 reason: nil,
-                 turns: g.turns,
-                 findings_count: findings_count
-               }}
+               Map.merge(base_row, %{pts: 1.0, status: :finished, outcome: :win, reason: nil})}
 
             {:finished, {:win, _}} ->
               {:ok,
-               %{
-                 id: id,
-                 seed: seed,
-                 side: side,
-                 pts: 0.0,
-                 status: :finished,
-                 outcome: :loss,
-                 reason: nil,
-                 turns: g.turns,
-                 findings_count: findings_count
-               }}
+               Map.merge(base_row, %{pts: 0.0, status: :finished, outcome: :loss, reason: nil})}
 
             {:finished, :draw} ->
               {:ok,
-               %{
-                 id: id,
-                 seed: seed,
-                 side: side,
-                 pts: 0.5,
-                 status: :finished,
-                 outcome: :draw,
-                 reason: nil,
-                 turns: g.turns,
-                 findings_count: findings_count
-               }}
+               Map.merge(base_row, %{pts: 0.5, status: :finished, outcome: :draw, reason: nil})}
 
             {cutoff_status, _} when cutoff_status in [:turn_limit, :step_limit] ->
               {:ok,
-               %{
-                 id: id,
-                 seed: seed,
-                 side: side,
+               Map.merge(base_row, %{
                  pts: nil,
                  status: cutoff_status,
                  outcome: nil,
-                 reason: Atom.to_string(cutoff_status),
-                 turns: g.turns,
-                 findings_count: findings_count
-               }}
+                 reason: Atom.to_string(cutoff_status)
+               })}
 
             {bad_status, reason} ->
               {:error, {bad_status, format_game_failure(g, reason)}}
@@ -852,7 +829,10 @@ defmodule PremeMl.NativeNN.Match do
       outcome: outcome,
       reason: reason,
       turns: m["turns"],
-      findings_count: m["findings_count"] || 0
+      findings_count: m["findings_count"] || 0,
+      worlds_failed: m["worlds_failed"] || 0,
+      unsearched: m["unsearched"] || 0,
+      rollout_errors: m["rollout_errors"] || 0
     }
   end
 
@@ -1033,6 +1013,9 @@ defmodule PremeMl.NativeNN.Match do
       by_matchup: by_matchup,
       cutoff_games: cutoff_games,
       failures: all_failures,
+      worlds_failed: Enum.sum_by(results, &Map.get(&1, :worlds_failed, 0)),
+      unsearched: Enum.sum_by(results, &Map.get(&1, :unsearched, 0)),
+      rollout_errors: Enum.sum_by(results, &Map.get(&1, :rollout_errors, 0)),
       ledger: ledger_summary
     }
   end

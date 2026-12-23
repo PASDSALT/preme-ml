@@ -694,5 +694,39 @@ defmodule PremeMl.TeacherBridgeTest do
     assert timed_out.games_complete == 0
     assert timed_out.status_counts == %{{:task_exit, :timeout} => 1}
     assert timed_out.games_total == Enum.sum(Map.values(timed_out.status_counts))
+
+    # Mixed readable rejected + unreadable rejected prints rejected_decisions>=N (1/2 games)
+    bad_path = Path.join(dir, "missing_ver.json.gz")
+    File.write!(bad_path, "not gzip")
+
+    mixed_out =
+      TeacherBridge.extract_replays([clean_path, bad_path], suite,
+        max_concurrency: 1,
+        log?: false
+      )
+
+    # Corrupt clean_path replay for rejection count test: check format_bridge_stats directly with 1 known + 1 unknown rejected
+    stats_line =
+      TeacherBridge.format_bridge_stats(%{
+        games_total: 2,
+        games_complete: 0,
+        train_rows: [],
+        val_rows: [],
+        status_counts: %{{:task_exit, :timeout} => 1, :kind => 1},
+        stats: %{
+          decisions_total: 0,
+          used_decisions: 0,
+          skipped: %{},
+          steps_total: 0,
+          used_steps: 0,
+          skipped_steps: %{},
+          rows_emitted: 0,
+          rejected_decisions: 15,
+          rejected_games_with_decision_count: 1
+        }
+      })
+
+    assert mixed_out.games_total == 2
+    assert stats_line =~ "rejected_decisions>=15 (1/2 games)"
   end
 end

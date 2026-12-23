@@ -139,8 +139,21 @@ defmodule PremeMl.Bench do
           if File.exists?(path) do
             case Replay.load(path) do
               {:ok, cached} ->
+                cert_err =
+                  case PremeMl.RecordingGate.load(path) do
+                    {:ok, _} -> nil
+                    {:error, reason} -> inspect(reason)
+                  end
+
                 {s1, s2} = if job.swap?, do: {prof_b, prof_a}, else: {prof_a, prof_b}
-                {:ok, build_result_row(job, s1, s2, cached.result, 0, cached.result)}
+
+                diag_summary = %{
+                  substitutions: Map.get(cached.result, :substitutions, 0),
+                  findings_count: Map.get(cached.result, :findings_count, 0),
+                  certification_error: cert_err
+                }
+
+                {:ok, build_result_row(job, s1, s2, cached.result, 0, diag_summary)}
 
               {:error, reason} ->
                 IO.puts(
@@ -161,7 +174,7 @@ defmodule PremeMl.Bench do
       RunLedger.run_pool(
         jobs,
         fn job, _attempt_id ->
-          run_one(job, setup, prof_a, prof_b, record_dir, ledger_dir, resume?, max_turns)
+          run_one(job, setup, prof_a, prof_b, record_dir, ledger_dir, max_turns)
         end,
         ledger_dir: ledger_dir,
         resume?: resume?,
@@ -273,11 +286,12 @@ defmodule PremeMl.Bench do
       s1_fallbacks: map["s1_fallbacks"] || 0,
       s2_fallbacks: map["s2_fallbacks"] || 0,
       substitutions: map["substitutions"] || 0,
-      findings_count: map["findings_count"] || 0
+      findings_count: map["findings_count"] || 0,
+      certification_error: map["certification_error"]
     }
   end
 
-  defp run_one(job, setup, prof_a, prof_b, record_dir, ledger_dir, resume?, max_turns) do
+  defp run_one(job, setup, prof_a, prof_b, record_dir, ledger_dir, max_turns) do
     {s1, s2} = if job.swap?, do: {prof_b, prof_a}, else: {prof_a, prof_b}
     gid = job.game_id
 
@@ -305,58 +319,26 @@ defmodule PremeMl.Bench do
         record_dir != nil ->
           path = Path.join([record_dir, "replays", "#{gid}.json.gz"])
 
-          cached_replay =
-            if resume? and File.exists?(path) do
-              case Replay.load(path) do
-                {:ok, cached} ->
-                  cached
+          {:ok, replay, diag} =
+            PremeAgents.record_with_diagnostics(job.deck1, job.deck2, play_opts)
 
-                {:error, reason} ->
-                  IO.puts(
-                    "    [WARN] Re-running #{gid}; cached replay unreadable: #{inspect(reason)}"
-                  )
+          bundle =
+            save_diag_reproducer(ledger_dir || Path.join(record_dir, "ledger"), job, diag)
 
-                  nil
-              end
-            else
-              nil
+          {:ok, _bytes} = Replay.save!(replay, path)
+
+          cert_err =
+            case PremeMl.RecordingGate.certify(path, bundle, setup[:card_store], replay) do
+              :ok -> nil
+              {:error, reason} -> inspect(reason)
             end
 
-          if cached_replay do
-            cert_err =
-              case PremeMl.RecordingGate.load(path) do
-                {:ok, _} -> nil
-                {:error, reason} -> reason
-              end
-
-            {cached_replay.result,
-             %{
-               substitutions: Map.get(cached_replay.result, :substitutions, 0),
-               findings_count: Map.get(cached_replay.result, :findings_count, 0),
-               certification_error: cert_err
-             }}
-          else
-            {:ok, replay, diag} =
-              PremeAgents.record_with_diagnostics(job.deck1, job.deck2, play_opts)
-
-            bundle =
-              save_diag_reproducer(ledger_dir || Path.join(record_dir, "ledger"), job, diag)
-
-            {:ok, _bytes} = Replay.save!(replay, path)
-
-            cert_err =
-              case PremeMl.RecordingGate.certify(path, bundle, setup[:card_store], replay) do
-                :ok -> nil
-                {:error, reason} -> reason
-              end
-
-            {replay.result,
-             %{
-               substitutions: diag.substitutions,
-               findings_count: length(diag.findings),
-               certification_error: cert_err
-             }}
-          end
+          {replay.result,
+           %{
+             substitutions: diag.substitutions,
+             findings_count: length(diag.findings),
+             certification_error: cert_err
+           }}
 
         ledger_dir != nil ->
           {:ok, replay, diag} =
@@ -521,7 +503,7 @@ defmodule PremeMl.Bench do
 
     if rejected_recordings != [] do
       Enum.each(rejected_recordings, fn rr ->
-        IO.puts("  REJECTED_RECORDING #{rr.id}: #{inspect(rr.reason)}")
+        IO.puts("  REJECTED_RECORDING #{rr.id}: #{rr.reason}")
       end)
     end
 

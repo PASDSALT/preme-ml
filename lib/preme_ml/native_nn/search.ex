@@ -89,21 +89,7 @@ defmodule PremeMl.NativeNN.Search do
     prior_probs = Ranker.softmax(prior_logits)
 
     if length(req.actions) < 2 do
-      %{
-        probabilities: prior_probs,
-        selected: 0,
-        value: Runtime.predict_value(rt, req.state, kind: req.kind),
-        q_values: %{},
-        searched?: false,
-        unsearched_reason: :single_action,
-        searched_count: 0,
-        worlds_requested: 0,
-        worlds_sampled: 0,
-        worlds_failed: 0,
-        world_failure_reasons: %{},
-        rollout_errors: 0,
-        rollout_error_reasons: %{}
-      }
+      unsearched_decision(rt, req, prior_probs, :single_action)
     else
       cand_indices = select_top_indices(req.actions, prior_probs, max_cands)
       viewer = req.state.viewer
@@ -123,21 +109,11 @@ defmodule PremeMl.NativeNN.Search do
       }
 
       if sampled_worlds == [] do
-        top_p = Enum.max(prior_probs)
-        sel = Enum.find_index(prior_probs, &(&1 == top_p))
-
-        Map.merge(
-          %{
-            probabilities: prior_probs,
-            selected: sel,
-            value: Runtime.predict_value(rt, req.state, kind: req.kind),
-            q_values: %{},
-            searched?: false,
-            unsearched_reason: {:all_worlds_failed, world_failure_reasons},
-            searched_count: 0,
-            rollout_errors: 0,
-            rollout_error_reasons: %{}
-          },
+        unsearched_decision(
+          rt,
+          req,
+          prior_probs,
+          {:all_worlds_failed, world_failure_reasons},
           world_meta
         )
       else
@@ -176,21 +152,23 @@ defmodule PremeMl.NativeNN.Search do
 
         leaf_vals = eval_leaf_jobs(rt, leaf_jobs)
 
-        # Aggregate smoothed Q_V(c) per candidate and count rollout errors
-        {by_cand, rollout_err_reasons} =
+        # Aggregate smoothed Q_V(c) per candidate and track per-candidate rollout errors
+        {by_cand, err_by_cand, rollout_err_reasons} =
           outcomes
           |> Enum.with_index()
-          |> Enum.reduce({%{}, %{}}, fn {{c_idx, _w_i, res}, out_idx}, {acc, err_acc} ->
+          |> Enum.reduce({%{}, %{}, %{}}, fn {{c_idx, _w_i, res}, out_idx},
+                                             {acc, c_errs, err_acc} ->
             case res do
               {:terminal, pts} ->
-                {Map.update(acc, c_idx, [pts], &[pts | &1]), err_acc}
+                {Map.update(acc, c_idx, [pts], &[pts | &1]), c_errs, err_acc}
 
               {:leaf, _} ->
                 val = Map.fetch!(leaf_vals, out_idx)
-                {Map.update(acc, c_idx, [val], &[val | &1]), err_acc}
+                {Map.update(acc, c_idx, [val], &[val | &1]), c_errs, err_acc}
 
               {:error, reason} ->
-                {acc, Map.update(err_acc, reason, 1, &(&1 + 1))}
+                {acc, Map.update(c_errs, c_idx, [reason], &[reason | &1]),
+                 Map.update(err_acc, reason, 1, &(&1 + 1))}
             end
           end)
 
@@ -200,37 +178,43 @@ defmodule PremeMl.NativeNN.Search do
             rollout_error_reasons: rollout_err_reasons
           })
 
+        {unplayable_cands, error_cands} =
+          classify_failed_candidates(cand_indices, by_cand, err_by_cand)
+
         cond do
           map_size(by_cand) == 0 ->
-            top_p = Enum.max(prior_probs)
-            sel = Enum.find_index(prior_probs, &(&1 == top_p))
+            unsearched_decision(
+              rt,
+              req,
+              prior_probs,
+              {:all_rollouts_failed, rollout_err_reasons},
+              rollout_meta
+            )
 
-            Map.merge(
-              %{
-                probabilities: prior_probs,
-                selected: sel,
-                value: Runtime.predict_value(rt, req.state, kind: req.kind),
-                q_values: %{},
-                searched?: false,
-                unsearched_reason: {:all_rollouts_failed, rollout_err_reasons},
-                searched_count: 0
-              },
+          error_cands != [] ->
+            err_reasons = non_unplayable_reasons(error_cands, err_by_cand)
+
+            unsearched_decision(
+              rt,
+              req,
+              prior_probs,
+              {:candidate_rollout_error, err_reasons},
               rollout_meta
             )
 
           map_size(by_cand) == 1 ->
-            # One surviving valid candidate (the other searched candidates cancelled/errored):
-            # zero out failed searched candidates and pick the valid survivor rather than a failed prior!
+            # One surviving valid candidate (all other searched candidates were unplayable:
+            # :cancelled or :rejected). Zero only those unplayable candidates.
             [{only_idx, vals}] = Map.to_list(by_cand)
             q = (Enum.sum(vals) + 0.5) / (length(vals) + 1.0)
-            failed_set = MapSet.new(cand_indices -- [only_idx])
+            unplayable_set = MapSet.new(unplayable_cands)
 
             cleaned =
               prior_probs
               |> Enum.with_index()
               |> Enum.map(fn {p0, idx} ->
                 cond do
-                  MapSet.member?(failed_set, idx) -> 0.0
+                  MapSet.member?(unplayable_set, idx) -> 0.0
                   idx == only_idx -> max(p0, 1.0e-3)
                   true -> p0
                 end
@@ -253,7 +237,14 @@ defmodule PremeMl.NativeNN.Search do
             )
 
           true ->
-            combine_posterior(prior_probs, cand_indices, by_cand, prior_w, value_w)
+            combine_posterior(
+              prior_probs,
+              cand_indices,
+              by_cand,
+              MapSet.new(unplayable_cands),
+              prior_w,
+              value_w
+            )
             |> Map.merge(%{searched?: true, unsearched_reason: nil})
             |> Map.merge(rollout_meta)
         end
@@ -290,17 +281,7 @@ defmodule PremeMl.NativeNN.Search do
 
     case candidates do
       [{only_plan, _log_p}] ->
-        %{
-          plan: only_plan,
-          searched?: false,
-          unsearched_reason: :single_plan,
-          worlds_requested: 0,
-          worlds_sampled: 0,
-          worlds_failed: 0,
-          world_failure_reasons: %{},
-          rollout_errors: 0,
-          rollout_error_reasons: %{}
-        }
+        unsearched_combat(only_plan, :single_plan)
 
       plans ->
         viewer = state.viewer
@@ -316,14 +297,9 @@ defmodule PremeMl.NativeNN.Search do
         }
 
         if sampled_worlds == [] do
-          Map.merge(
-            %{
-              plan: elem(hd(plans), 0),
-              searched?: false,
-              unsearched_reason: {:all_worlds_failed, world_failure_reasons},
-              rollout_errors: 0,
-              rollout_error_reasons: %{}
-            },
+          unsearched_combat(
+            elem(hd(plans), 0),
+            {:all_worlds_failed, world_failure_reasons},
             world_meta
           )
         else
@@ -357,20 +333,22 @@ defmodule PremeMl.NativeNN.Search do
 
           leaf_vals = eval_leaf_jobs(rt, leaf_jobs)
 
-          {by_plan, rollout_err_reasons} =
+          {by_plan, err_by_plan, rollout_err_reasons} =
             outcomes
             |> Enum.with_index()
-            |> Enum.reduce({%{}, %{}}, fn {{p_idx, _w_i, res}, out_idx}, {acc, err_acc} ->
+            |> Enum.reduce({%{}, %{}, %{}}, fn {{p_idx, _w_i, res}, out_idx},
+                                               {acc, p_errs, err_acc} ->
               case res do
                 {:terminal, pts} ->
-                  {Map.update(acc, p_idx, [pts], &[pts | &1]), err_acc}
+                  {Map.update(acc, p_idx, [pts], &[pts | &1]), p_errs, err_acc}
 
                 {:leaf, _} ->
                   val = Map.fetch!(leaf_vals, out_idx)
-                  {Map.update(acc, p_idx, [val], &[val | &1]), err_acc}
+                  {Map.update(acc, p_idx, [val], &[val | &1]), p_errs, err_acc}
 
                 {:error, reason} ->
-                  {acc, Map.update(err_acc, reason, 1, &(&1 + 1))}
+                  {acc, Map.update(p_errs, p_idx, [reason], &[reason | &1]),
+                   Map.update(err_acc, reason, 1, &(&1 + 1))}
               end
             end)
 
@@ -380,14 +358,25 @@ defmodule PremeMl.NativeNN.Search do
               rollout_error_reasons: rollout_err_reasons
             })
 
+          plan_indices = Enum.to_list(0..(length(plans) - 1))
+
+          {_unplayable_plans, error_plans} =
+            classify_failed_candidates(plan_indices, by_plan, err_by_plan)
+
           cond do
             map_size(by_plan) == 0 ->
-              Map.merge(
-                %{
-                  plan: elem(hd(plans), 0),
-                  searched?: false,
-                  unsearched_reason: {:all_rollouts_failed, rollout_err_reasons}
-                },
+              unsearched_combat(
+                elem(hd(plans), 0),
+                {:all_rollouts_failed, rollout_err_reasons},
+                rollout_meta
+              )
+
+            error_plans != [] ->
+              err_reasons = non_unplayable_reasons(error_plans, err_by_plan)
+
+              unsearched_combat(
+                elem(hd(plans), 0),
+                {:candidate_rollout_error, err_reasons},
                 rollout_meta
               )
 
@@ -605,9 +594,21 @@ defmodule PremeMl.NativeNN.Search do
                       end
                     end)
 
+                  rollout_error_reasons =
+                    Enum.reduce(res_vals, %{}, fn r, acc ->
+                      Map.merge(acc, Map.get(r, :rollout_error_reasons, %{}), fn _, a, b ->
+                        a + b
+                      end)
+                    end)
+
                   stats = %{
                     sampled: map_size(selected),
                     relabeled: Enum.count(res_vals, &(&1.searched_count >= 2)),
+                    single_survivor:
+                      Enum.count(
+                        res_vals,
+                        &(Map.get(&1, :searched?, false) and &1.searched_count == 1)
+                      ),
                     changed_top:
                       Enum.count(results, fn {idx, r} ->
                         r.searched_count >= 2 and r.selected != Enum.at(rows, idx).selected
@@ -616,7 +617,9 @@ defmodule PremeMl.NativeNN.Search do
                     worlds_failed: Enum.sum_by(res_vals, &Map.get(&1, :worlds_failed, 0)),
                     world_failure_reasons: world_failure_reasons,
                     unsearched: Enum.count(res_vals, &(not Map.get(&1, :searched?, false))),
-                    unsearched_reasons: unsearched_reasons
+                    unsearched_reasons: unsearched_reasons,
+                    rollout_errors: Enum.sum_by(res_vals, &Map.get(&1, :rollout_errors, 0)),
+                    rollout_error_reasons: rollout_error_reasons
                   }
 
                   {:ok, updated_rows, Enum.reverse(extra_val_rows), stats}
@@ -1145,9 +1148,65 @@ defmodule PremeMl.NativeNN.Search do
     end)
   end
 
-  defp combine_posterior(prior_probs, cand_indices, by_cand, prior_w, value_w) do
+  defp unsearched_decision(rt, req, prior_probs, reason, meta \\ %{}) do
+    top_p = Enum.max(prior_probs)
+    sel = Enum.find_index(prior_probs, &(&1 == top_p))
+
+    Map.merge(
+      %{
+        probabilities: prior_probs,
+        selected: sel,
+        value: Runtime.predict_value(rt, req.state, kind: req.kind),
+        q_values: %{},
+        searched?: false,
+        unsearched_reason: reason,
+        searched_count: 0,
+        worlds_requested: 0,
+        worlds_sampled: 0,
+        worlds_failed: 0,
+        world_failure_reasons: %{},
+        rollout_errors: 0,
+        rollout_error_reasons: %{}
+      },
+      meta
+    )
+  end
+
+  defp unsearched_combat(plan, reason, meta \\ %{}) do
+    Map.merge(
+      %{
+        plan: plan,
+        searched?: false,
+        unsearched_reason: reason,
+        worlds_requested: 0,
+        worlds_sampled: 0,
+        worlds_failed: 0,
+        world_failure_reasons: %{},
+        rollout_errors: 0,
+        rollout_error_reasons: %{}
+      },
+      meta
+    )
+  end
+
+  defp classify_failed_candidates(indices, by_cand, err_by_cand) do
+    indices
+    |> Enum.reject(&Map.has_key?(by_cand, &1))
+    |> Enum.split_with(fn idx ->
+      reasons = Map.get(err_by_cand, idx, [])
+      reasons != [] and Enum.all?(reasons, &(&1 in [:cancelled, :rejected]))
+    end)
+  end
+
+  defp non_unplayable_reasons(error_indices, err_by_cand) do
+    error_indices
+    |> Enum.flat_map(&Map.get(err_by_cand, &1, []))
+    |> Enum.reject(&(&1 in [:cancelled, :rejected]))
+    |> Enum.frequencies()
+  end
+
+  defp combine_posterior(prior_probs, cand_indices, by_cand, unplayable_set, prior_w, value_w) do
     evaluated = Enum.filter(cand_indices, &Map.has_key?(by_cand, &1))
-    failed_set = MapSet.new(cand_indices -- evaluated)
 
     q_map =
       Map.new(evaluated, fn idx ->
@@ -1159,7 +1218,7 @@ defmodule PremeMl.NativeNN.Search do
     mean_lq = Enum.sum(Map.values(logits_q)) / map_size(logits_q)
 
     # Preserve tail prior probability mass on unsearched candidates while explicitly
-    # zeroing any searched candidate that cancelled/errored!
+    # zeroing only searched candidates that were unplayable (:cancelled / :rejected).
     top_mass = Enum.sum_by(evaluated, &Enum.fetch!(prior_probs, &1))
 
     scores =
@@ -1177,7 +1236,7 @@ defmodule PremeMl.NativeNN.Search do
       |> Enum.with_index()
       |> Enum.map(fn {p0, idx} ->
         cond do
-          MapSet.member?(failed_set, idx) -> 0.0
+          MapSet.member?(unplayable_set, idx) -> 0.0
           Map.has_key?(top_prob_map, idx) -> top_prob_map[idx] * max(top_mass, 1.0e-3)
           true -> p0
         end

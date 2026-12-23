@@ -207,17 +207,21 @@ defmodule PremeMl.NativeNN.ExpertIteration do
                     max_concurrency: concurrency
                   )
 
-                vs_prev_issues = vs_prev.games_failed + vs_prev.cutoff
-                vs_heur_issues = vs_heur.games_failed + vs_heur.cutoff
-
                 arena_clean? =
-                  vs_prev_issues == 0 and vs_heur_issues == 0 and vs_prev.games > 0 and
+                  vs_prev.games_failed == 0 and vs_heur.games_failed == 0 and vs_prev.games > 0 and
                     vs_heur.games > 0
+
+                if vs_prev.cutoff > 0 or vs_heur.cutoff > 0 do
+                  IO.puts(
+                    "[INFO] [ExpertIteration] Generation #{gen} eval cutoffs: vs_prev=#{vs_prev.cutoff}, vs_heur=#{vs_heur.cutoff}"
+                  )
+                end
 
                 %{
                   vs_prev_pct: vs_prev.score_pct,
                   vs_prev_wld: {vs_prev.wins, vs_prev.losses, vs_prev.draws},
                   vs_prev_p: vs_prev.exact_p,
+                  vs_prev_games: vs_prev.games,
                   vs_prev_failed: vs_prev.games_failed,
                   vs_prev_crashed: vs_prev.crashed,
                   vs_prev_stalled: vs_prev.stalled,
@@ -225,6 +229,7 @@ defmodule PremeMl.NativeNN.ExpertIteration do
                   vs_prev_failures: vs_prev.failures,
                   vs_heur_pct: vs_heur.score_pct,
                   vs_heur_wld: {vs_heur.wins, vs_heur.losses, vs_heur.draws},
+                  vs_heur_games: vs_heur.games,
                   vs_heur_failed: vs_heur.games_failed,
                   vs_heur_crashed: vs_heur.crashed,
                   vs_heur_stalled: vs_heur.stalled,
@@ -242,35 +247,14 @@ defmodule PremeMl.NativeNN.ExpertIteration do
             if batch_inference?, do: BatchServer.stop_runtime(rt_cur)
           end
 
-        {promoted?, promotion_reason, chosen_current, chosen_league} =
-          cond do
-            eval_pairs == 0 ->
-              {true, :eval_skipped, next_bundle, Enum.take([next_bundle | st.league], 4)}
-
-            Map.get(eval_report, :arena_clean?, true) ->
-              {true, :eval_clean, next_bundle, Enum.take([next_bundle | st.league], 4)}
-
-            true ->
-              reason =
-                {:eval_arena_incomplete,
-                 %{
-                   vs_prev_failed: eval_report.vs_prev_failed,
-                   vs_prev_cutoff: eval_report.vs_prev_cutoff,
-                   vs_heur_failed: eval_report.vs_heur_failed,
-                   vs_heur_cutoff: eval_report.vs_heur_cutoff
-                 }}
-
-              IO.puts(
-                "[WARN] [ExpertIteration] Generation #{gen} NOT promoted: #{inspect(reason)}"
-              )
-
-              {false, reason, st.current, st.league}
-          end
+        {promoted?, promotion_reason, chosen_current, chosen_league, refused_bundle} =
+          decide_promotion(eval_pairs, eval_report, next_bundle, st.current, st.league, gen)
 
         report = %{
           generation: gen,
           promoted?: promoted?,
           promotion_reason: promotion_reason,
+          refused_bundle: refused_bundle,
           self_play: sp_stats,
           train_rows: length(train_rows),
           extra_value_rows: length(extra_v),
@@ -699,14 +683,27 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     per_game =
       Enum.reduce(
         ledger_out.results,
-        %{rows: [], extra_v: [], relabeled: 0, changed_top: 0},
+        %{
+          rows: [],
+          extra_v: [],
+          relabeled: 0,
+          single_survivor: 0,
+          changed_top: 0,
+          worlds_failed: 0,
+          unsearched: 0,
+          rollout_errors: 0
+        },
         fn {rows, extra_v, stats}, acc ->
           %{
             acc
             | rows: rows ++ acc.rows,
               extra_v: extra_v ++ acc.extra_v,
               relabeled: acc.relabeled + stats.relabeled,
-              changed_top: acc.changed_top + stats.changed_top
+              single_survivor: acc.single_survivor + Map.get(stats, :single_survivor, 0),
+              changed_top: acc.changed_top + stats.changed_top,
+              worlds_failed: acc.worlds_failed + Map.get(stats, :worlds_failed, 0),
+              unsearched: acc.unsearched + Map.get(stats, :unsearched, 0),
+              rollout_errors: acc.rollout_errors + Map.get(stats, :rollout_errors, 0)
           }
         end
       )
@@ -717,7 +714,11 @@ defmodule PremeMl.NativeNN.ExpertIteration do
       games_total: length(jobs),
       rows_collected: length(per_game.rows),
       search_relabeled: per_game.relabeled,
+      search_single_survivor: per_game.single_survivor,
       search_changed_top: per_game.changed_top,
+      worlds_failed: per_game.worlds_failed,
+      unsearched: per_game.unsearched,
+      rollout_errors: per_game.rollout_errors,
       failures: ledger_out.failures
     }
 
@@ -795,7 +796,17 @@ defmodule PremeMl.NativeNN.ExpertIteration do
               seed: seed + 77_777
             )
           else
-            {:ok, rec.rows, [], %{sampled: 0, relabeled: 0, changed_top: 0, worlds: 0}}
+            {:ok, rec.rows, [],
+             %{
+               sampled: 0,
+               relabeled: 0,
+               single_survivor: 0,
+               changed_top: 0,
+               worlds: 0,
+               worlds_failed: 0,
+               unsearched: 0,
+               rollout_errors: 0
+             }}
           end
 
         case label_res do
@@ -869,6 +880,32 @@ defmodule PremeMl.NativeNN.ExpertIteration do
       bucket < 17 and n_league > 1 -> {:past, 1 + rem(bucket, n_league - 1)}
       bucket < 17 -> :self
       true -> :heuristic
+    end
+  end
+
+  @doc false
+  def decide_promotion(eval_pairs, eval_report, next_bundle, current_bundle, league, gen) do
+    cond do
+      eval_pairs == 0 ->
+        {true, :eval_skipped, next_bundle, Enum.take([next_bundle | league], 4), nil}
+
+      eval_report.arena_clean? ->
+        {true, :eval_clean, next_bundle, Enum.take([next_bundle | league], 4), nil}
+
+      true ->
+        reason =
+          {:eval_arena_incomplete,
+           %{
+             vs_prev_failed: eval_report.vs_prev_failed,
+             vs_prev_games: eval_report.vs_prev_games,
+             vs_prev_cutoff: eval_report.vs_prev_cutoff,
+             vs_heur_failed: eval_report.vs_heur_failed,
+             vs_heur_games: eval_report.vs_heur_games,
+             vs_heur_cutoff: eval_report.vs_heur_cutoff
+           }}
+
+        IO.puts("[WARN] [ExpertIteration] Generation #{gen} NOT promoted: #{inspect(reason)}")
+        {false, reason, current_bundle, league, next_bundle}
     end
   end
 

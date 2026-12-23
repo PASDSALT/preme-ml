@@ -138,8 +138,10 @@ defmodule PremeMl.NativeNNPipelineTest do
 
     assert length(labeled) == length(rec.rows)
     assert stats.sampled > 0
+    assert stats.relabeled + stats.single_survivor + stats.unsearched == stats.sampled
     assert stats.worlds_failed == 0
     assert stats.unsearched == 0
+    assert stats.rollout_errors == 0
     assert is_list(extra_v)
     assert Enum.all?(labeled, fn r -> abs(Enum.sum(r.probabilities) - 1.0) < 1.0e-5 end)
   end
@@ -182,6 +184,11 @@ defmodule PremeMl.NativeNNPipelineTest do
     assert report.self_play.games_ok >= 1
     assert report.self_play.games_incomplete == 0
     assert report.self_play.failures == []
+    assert is_integer(report.self_play.worlds_failed)
+    assert is_integer(report.self_play.unsearched)
+    assert is_integer(report.self_play.rollout_errors)
+    assert is_integer(report.self_play.search_single_survivor)
+    assert report.refused_bundle == nil
     assert report.train_rows > 0
     assert Map.has_key?(report.eval, :vs_prev_pct)
     assert Map.has_key?(report.eval, :vs_heur_pct)
@@ -451,7 +458,10 @@ defmodule PremeMl.NativeNNPipelineTest do
           "pts" => 1.0,
           "status" => "finished",
           "turns" => 8,
-          "findings_count" => 0
+          "findings_count" => 0,
+          "worlds_failed" => 3,
+          "unsearched" => 2,
+          "rollout_errors" => 4
         }
       })
     ]
@@ -473,13 +483,16 @@ defmodule PremeMl.NativeNNPipelineTest do
     assert resumed.score_pct == 100.0
     assert resumed.crashed == 1
     assert resumed.games_failed == 1
+    assert resumed.worlds_failed == 3
+    assert resumed.unsearched == 2
+    assert resumed.rollout_errors == 4
     assert resumed.pairs_ahead == 0
     assert resumed.pairs_behind == 0
     assert resumed.pairs_tied == 0
     assert resumed.pairs_incomplete == 1
     assert [%{game_status: :crashed, game_id: "synthetic-mirror-p1-a"}] = resumed.failures
 
-    # ExpertIteration must NOT promote on an incomplete/failing eval arena
+    # ExpertIteration must NOT promote when eval arena has 0 finished games, and keeps refused_bundle
     bundle0 = Trainer.init_bundle(preset: :tiny, seed: 73)
 
     warn_out =
@@ -506,12 +519,67 @@ defmodule PremeMl.NativeNNPipelineTest do
     assert [rep] = exit_res.reports
     assert rep.promoted? == false
     assert {:eval_arena_incomplete, details} = rep.promotion_reason
+    assert details.vs_prev_games == 0
     assert details.vs_prev_cutoff == 2
     assert details.vs_heur_cutoff == 2
     assert rep.eval.arena_clean? == false
     assert rep.eval.vs_prev_pct == nil
+    assert rep.refused_bundle != nil
     assert exit_res.bundle == bundle0
     assert warn_out =~ "[WARN] [ExpertIteration] Generation 1 NOT promoted"
+
+    # Promotion rule: cut-offs with finished games do NOT block; failures DO block and preserve refused_bundle
+    next_b = Trainer.init_bundle(preset: :tiny, seed: 74)
+
+    {prom_cut, reason_cut, cur_cut, _lg_cut, ref_cut} =
+      ExpertIteration.decide_promotion(
+        1,
+        %{
+          arena_clean?: true,
+          vs_prev_failed: 0,
+          vs_prev_games: 55,
+          vs_prev_cutoff: 1,
+          vs_heur_failed: 0,
+          vs_heur_games: 55,
+          vs_heur_cutoff: 1
+        },
+        next_b,
+        bundle0,
+        [bundle0],
+        1
+      )
+
+    assert prom_cut == true
+    assert reason_cut == :eval_clean
+    assert cur_cut == next_b
+    assert ref_cut == nil
+
+    {prom_fail, {:eval_arena_incomplete, _}, cur_fail, _lg_fail, ref_fail} =
+      ExpertIteration.decide_promotion(
+        1,
+        %{
+          arena_clean?: false,
+          vs_prev_failed: 1,
+          vs_prev_games: 55,
+          vs_prev_cutoff: 0,
+          vs_heur_failed: 0,
+          vs_heur_games: 56,
+          vs_heur_cutoff: 0
+        },
+        next_b,
+        bundle0,
+        [bundle0],
+        1
+      )
+
+    assert prom_fail == false
+    assert cur_fail == bundle0
+    assert ref_fail == next_b
+
+    # Missing :arena_clean? key raises instead of silently defaulting to promotion
+    assert_raise KeyError, fn ->
+      ExpertIteration.decide_promotion(1, %{}, next_b, bundle0, [bundle0], 1)
+    end
   end
 
   test "Search.label_recording and ExpertIteration.sample_true_opp_value_rows reject whole game on replay divergence" do
@@ -720,5 +788,128 @@ defmodule PremeMl.NativeNNPipelineTest do
     assert combat_res.worlds_sampled == 0
     assert combat_res.worlds_failed == 3
     assert combat_res.world_failure_reasons == %{no_hidden_pool: 3}
+  end
+
+  test "Search marks decision unsearched and preserves prior when a candidate rollout crashes instead of zeroing it" do
+    land = %CardDefinition{
+      oracle_id: "sc-l",
+      name: "Island",
+      layout: "normal",
+      supported?: true,
+      types: [:land],
+      supertypes: [:basic],
+      subtypes: ["Island"]
+    }
+
+    bad = %CardDefinition{
+      oracle_id: "sc-bad",
+      name: "Broken Relic",
+      layout: "normal",
+      supported?: true,
+      types: [:creature],
+      power: 2,
+      toughness: 2,
+      mana_value: 1,
+      mana_cost: %{generic: 1},
+      abilities: [%{id: {:line, 1}, line: 1, kind: :static, text: "x", effect: :bad}]
+    }
+
+    store = CardStore.new([land, bad])
+    deck = List.duplicate(land, 30) ++ List.duplicate(bad, 30)
+
+    {:awaiting_input, pid, pr, g0, _} =
+      Preme.Engine.new_game(%{turn_order: [:a, :b], decks: %{a: deck, b: deck}, seed: 7})
+
+    {:ok, g1} = PremeMl.Native.Playout.step(g0, pid, {:respond, pr.id, :a}, store)
+
+    # Advance to Turn 3 :a main phase with 1 untapped Island on board and another Island + Broken Relic in hand
+    {g_turn3, _} =
+      Enum.reduce_while(1..80, {g1, false}, fn _, {st, played?} ->
+        cond do
+          st.pending_prompt != nil ->
+            p = st.pending_prompt
+
+            ans =
+              case p.kind do
+                :opening_hand ->
+                  []
+
+                :mulligan ->
+                  :keep
+
+                _ ->
+                  elem(
+                    Preme.Playtest.Policy.Heuristic.answer_prompt(
+                      Preme.Projection.for_player(st, p.player_id),
+                      Preme.Projection.describe_prompt(st, p.player_id),
+                      [],
+                      %{card_store: store}
+                    ),
+                    0
+                  )
+              end
+
+            {:ok, next} =
+              PremeMl.Native.Playout.step(st, p.player_id, {:respond, p.id, ans}, store)
+
+            {:cont, {next, played?}}
+
+          st.phase == :precombat_main and st.priority_player_id == :a and
+            st.active_player_id == :a and not played? ->
+            lo = Enum.find(st.zones[{:hand, :a}], &(st.objects[&1].definition_id == "sc-l"))
+            {:ok, next} = PremeMl.Native.Playout.step(st, :a, {:play_land, lo}, store)
+            {:cont, {next, true}}
+
+          st.phase == :precombat_main and st.priority_player_id == :a and
+            st.active_player_id == :a and st.turn_number >= 3 ->
+            {:halt, {st, played?}}
+
+          true ->
+            {:ok, next} =
+              PremeMl.Native.Playout.step(st, st.priority_player_id, :pass_priority, store)
+
+            {:cont, {next, played?}}
+        end
+      end)
+
+    hand = g_turn3.zones[{:hand, :a}]
+    lo = Enum.find(hand, &(g_turn3.objects[&1].definition_id == "sc-l"))
+    bo = Enum.find(hand, &(g_turn3.objects[&1].definition_id == "sc-bad"))
+    assert is_integer(lo) and is_integer(bo)
+
+    rt = Trainer.init_bundle(preset: :tiny, seed: 82) |> Runtime.compile()
+    st = PremeMl.Native.State.build(Preme.Projection.for_player(g_turn3, :a), [], store)
+
+    req = %{
+      state: st,
+      kind: :priority,
+      source: nil,
+      assigned: %{},
+      actions: [{:play_land, lo}, :pass_priority, {:cast_spell, bo, %{using: :normal}}]
+    }
+
+    prior_probs = PremeMl.Native.Ranker.softmax(Runtime.predict_logits(rt, req))
+    assert Enum.at(prior_probs, 2) > 0.0
+
+    for q? <- [true, false] do
+      res =
+        Search.search_decision(
+          rt,
+          fn w -> PremeMl.Native.World.sample_safe(g_turn3, :a, w) end,
+          req,
+          fn a, _ -> a end,
+          store,
+          worlds: 4,
+          horizon: 8,
+          quiescent?: q?
+        )
+
+      assert res.searched? == false
+      assert {:candidate_rollout_error, err_map} = res.unsearched_reason
+      assert Enum.sum(Map.values(err_map)) == 4
+      assert res.rollout_errors == 4
+      assert res.probabilities == prior_probs
+      assert Enum.at(res.probabilities, 2) > 0.0
+    end
   end
 end

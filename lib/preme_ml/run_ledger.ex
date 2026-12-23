@@ -15,6 +15,8 @@ defmodule PremeMl.RunLedger do
     * Supports idempotent `resume?: true`: skips already-succeeded `game_id`s,
       assigns fresh monotonically increasing `attempt_id`s to retries, and
       never double-counts completed games.
+    * Single-writer contract: a `ledger_dir` expects one active `run_pool/3`
+      writer at a time (do not run concurrent pools against the same directory).
   """
 
   @schema_version 1
