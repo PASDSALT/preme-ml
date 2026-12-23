@@ -11,8 +11,8 @@ defmodule PremeMl.D3BridgeAndGateTest do
 
   test "production revision allowlists are exact and distinct" do
     assert RecordingGate.production_revisions() == %{
-             preme: ["ae2bb8c65ff78894a3e1146acd915b005f6c56ba"],
-             preme_agents: ["4ce1b44b1fbbd0d6d6b7b2ae3f4a068336260e0f"]
+             preme: ["eeb190d1bee8bdebff73411fef1e9b5924b63c2d"],
+             preme_agents: ["b8f65b11b1dfcb6010b20ca6b4b89c7e0328f396"]
            }
   end
 
