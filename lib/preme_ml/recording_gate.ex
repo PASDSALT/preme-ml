@@ -17,11 +17,11 @@ defmodule PremeMl.RecordingGate do
 
   # Single source of truth for revisions admitted to training datasets.
   @approved_preme_revs [
-    "62ccc6f53d511c285cc3b13335c304ce1cdeea04"
+    "ae2bb8c65ff78894a3e1146acd915b005f6c56ba"
   ]
 
   @approved_preme_agents_revs [
-    "dcb452881902a9986a0f3783ea5e5d70dce37342"
+    "e7fb1f1078dd32d0e0d6b8401632f4dbad62d22a"
   ]
 
   @spec receipt_version() :: pos_integer()
