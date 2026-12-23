@@ -76,18 +76,12 @@ defmodule PremeMl.RowCheck do
 
         {:ok, replay, source} = source(mode, path, digest)
 
-        result =
-          PremeMl.NativeNN.TeacherBridge.build_for_check([path], suite,
-            log?: false,
-            fixture?: mode == :fixture
-          )
-
-        unless result.status_counts == %{complete: 1} and result.sources == [source],
-          do: raise("bridge refused #{id}: #{inspect(result.status_counts)}")
-
         bundle = bp |> File.read!() |> :erlang.binary_to_term()
+
+        result =
+          PremeMl.NativeNN.TeacherBridge.checked_game!(path, suite, mode, bundle, replay, source)
+
         rows = result.train_rows ++ result.val_rows
-        check!(bundle, replay, store, rows)
 
         game = %{
           file: Path.basename(path),
