@@ -102,7 +102,7 @@ defmodule PremeMl.Bench do
     `%{name: "Teacher", model: "local", backend: :local | :heuristic | :jev, client_opts: [...]}`
 
   Options:
-    * `:pairs_per_matchup` — mirror pairs per matchup (2 games per pair, default 2 -> 4 games/matchup)
+    * `:pairs_per_matchup` — mirror pairs per matchup (one game per deal for identical profiles, two otherwise)
     * `:seed_base` — deterministic seed base (default `1_600_000`, matching Sprint 2 Heuristic anchor!)
     * `:max_concurrency` — parallel BEAM workers (default `8`)
     * `:record_dir` — if set, saves `.json.gz` replays, `results.jsonl` and private v4 bundles for every game with a ledger
@@ -126,7 +126,8 @@ defmodule PremeMl.Bench do
       File.mkdir_p!(Path.join(record_dir, "replays"))
     end
 
-    jobs = build_jobs(loaded_ms, pairs, seed_base)
+    jobs =
+      build_jobs(loaded_ms, pairs, seed_base) |> Enum.reject(&(&1.swap? and prof_a == prof_b))
 
     t0 = System.monotonic_time(:millisecond)
     done_counter = :counters.new(1, [:atomics])

@@ -25,11 +25,11 @@ defmodule PremeMl.VisibleFailuresTest do
       end)
 
     assert_receive {:bench_out, out}
-    assert out.scheduled == 2
+    assert out.scheduled == 1
     assert out.games == 0
-    assert out.failed == 2
+    assert out.failed == 1
     assert out.win_pct == nil
-    assert length(out.failures) == 2
+    assert length(out.failures) == 1
 
     for f <- out.failures do
       assert f.status == :error
@@ -39,7 +39,7 @@ defmodule PremeMl.VisibleFailuresTest do
 
     assert output =~ "TOTAL: 0-0-0 (n/a)"
     refute output =~ "TOTAL: 0-0-0 (0.0%)"
-    assert output =~ "failed=2/2"
+    assert output =~ "failed=1/1"
     assert output =~ "FAILED demo-g01"
     assert output =~ "KeyError"
   end
@@ -64,14 +64,14 @@ defmodule PremeMl.VisibleFailuresTest do
       end)
 
     assert_receive {:bench_rej, out}
-    assert out.games == 2
+    assert out.games == 1
     assert out.failed == 0
     assert out.win_pct == nil
-    assert out.rejected_count == 2
-    assert length(out.rejected_recordings) == 2
+    assert out.rejected_count == 1
+    assert length(out.rejected_recordings) == 1
     assert Enum.all?(out.rejected_recordings, &(&1.reason == ":non_decisive"))
-    assert output =~ "TOTAL: 0-0-2 (n/a)"
-    assert output =~ "rejected=2"
+    assert output =~ "TOTAL: 0-0-1 (n/a)"
+    assert output =~ "rejected=1"
     assert output =~ "REJECTED_RECORDING demo-g01: :non_decisive"
 
     # Resuming via ledger preserves rejected_count and certification_error
@@ -85,8 +85,8 @@ defmodule PremeMl.VisibleFailuresTest do
         resume?: true
       )
 
-    assert resumed_ledger.games == 2
-    assert resumed_ledger.rejected_count == 2
+    assert resumed_ledger.games == 1
+    assert resumed_ledger.rejected_count == 1
     assert Enum.all?(resumed_ledger.rejected_recordings, &(&1.reason == ":non_decisive"))
 
     # Resuming via replay files (without attempts.jsonl) checks RecordingGate.load and encodes tuple reasons to JSON cleanly
@@ -102,8 +102,8 @@ defmodule PremeMl.VisibleFailuresTest do
         resume?: true
       )
 
-    assert resumed_file.games == 2
-    assert resumed_file.rejected_count == 2
+    assert resumed_file.games == 1
+    assert resumed_file.rejected_count == 1
     assert Enum.all?(resumed_file.rejected_recordings, &(&1.reason =~ ":rejected"))
 
     # results.jsonl must be valid JSONL with serialized certification_error strings
@@ -113,7 +113,7 @@ defmodule PremeMl.VisibleFailuresTest do
       |> String.split("\n", trim: true)
       |> Enum.map(&Jason.decode!/1)
 
-    assert length(lines) == 2
+    assert length(lines) == 1
     assert Enum.all?(lines, &is_binary(&1["certification_error"]))
   end
 

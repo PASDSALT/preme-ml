@@ -97,8 +97,14 @@ defmodule PremeMl.RowCheck do
           verification: verification(path)
         }
 
-        {game, result.train_rows, result.val_rows}
+        key =
+          {replay.matchup_id, replay.seed, Enum.map(bundle.attempts, &{&1.player_id, &1.action})}
+
+        {game, result.train_rows, result.val_rows, key}
       end
+
+    if length(Enum.uniq_by(batches, &elem(&1, 3))) != length(batches),
+      do: raise(ArgumentError, "duplicate game in batch")
 
     games = Enum.map(batches, &elem(&1, 0))
     if Enum.sum_by(games, & &1.rows) == 0, do: raise("no checked teacher rows")

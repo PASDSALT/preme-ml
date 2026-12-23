@@ -207,7 +207,15 @@ defmodule PremeMl.RowCheckTest do
     extra = Path.join(dir, "replays/extra.json.gz")
     File.cp!(hd(RowCheck.paths(dir)), extra)
     assert_raise ArgumentError, fn -> RowCheck.load_fixture!(dir, store) end
+    copy = Path.join(dir, "ledger/repro/extra")
+    File.cp_r!(Path.join(dir, "ledger/repro/fixed-1"), copy)
+
+    assert_raise ArgumentError, ~r/duplicate game/, fn ->
+      RowCheck.check_fixture_batch!(dir, suite)
+    end
+
     File.rm!(extra)
+    RowCheck.check_fixture_batch!(dir, suite)
     path = hd(RowCheck.paths(dir))
     {:ok, replay} = PremeAgents.Replay.load(path)
 
