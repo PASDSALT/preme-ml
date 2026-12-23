@@ -22,7 +22,7 @@ defmodule PremeMl.RecordingGate do
   ]
 
   @approved_preme_agents_revs [
-    "b8f65b11b1dfcb6010b20ca6b4b89c7e0328f396"
+    "b91cdf81fa6736da7c6252cec8b8a0cc43638542"
   ]
 
   @spec receipt_version() :: pos_integer()
