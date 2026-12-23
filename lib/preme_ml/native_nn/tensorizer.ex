@@ -17,7 +17,7 @@ defmodule PremeMl.NativeNN.Tensorizer do
 
   alias PremeMl.Native.{IR, Roles}
 
-  @node_dim 159
+  @node_dim 172
   @global_dim 64
   @act_dim 68
   @edge_dim 14
@@ -91,7 +91,20 @@ defmodule PremeMl.NativeNN.Tensorizer do
     :attacks,
     :combat_damage,
     :cast_spell,
-    :upkeep_end,
+    :leaves_battlefield,
+    :blocks,
+    :upkeep,
+    :end_step,
+    :beginning_of_combat,
+    {:upkeep, :controller},
+    {:upkeep, :opponent},
+    {:upkeep, :any},
+    {:end_step, :controller},
+    {:end_step, :opponent},
+    {:end_step, :any},
+    {:beginning_of_combat, :controller},
+    {:beginning_of_combat, :opponent},
+    {:beginning_of_combat, :any},
     :other_trigger
   ]
   @non_mana_costs [
@@ -640,7 +653,7 @@ defmodule PremeMl.NativeNN.Tensorizer do
     end
   end
 
-  # --- Node Vectors (exact length = @node_dim = 159) ---
+  # --- Node Vectors (exact length = @node_dim = 172) ---
 
   defp global_node_vec do
     [1.0, 0.0, 0.0, 0.0] ++ List.duplicate(0.0, @node_dim - 4)

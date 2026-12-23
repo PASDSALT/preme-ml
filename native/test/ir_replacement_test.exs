@@ -9,7 +9,7 @@ defmodule PremeMl.Native.IRReplacementTest do
     end
 
     for step <- [:upkeep, :end_step, :beginning_of_combat] do
-      assert features.({:step_begins, step}) == MapSet.new([:upkeep_end])
+      assert features.({:step_begins, step}) == MapSet.new([step])
     end
 
     assert features.({:step_begins, :draw}) == MapSet.new([:other_trigger])
@@ -190,5 +190,47 @@ defmodule PremeMl.Native.IRReplacementTest do
         )
       end
     end
+  end
+
+  test "real printed abilities distinguish triggers from entry replacements" do
+    expected = %{
+      "Fountain of Renewal" => [:upkeep, {:upkeep, :controller}],
+      "Ebony Owl Netsuke" => [:upkeep, {:upkeep, :opponent}],
+      "Copper Tablet" => [:upkeep, {:upkeep, :any}],
+      "Shadowheart, Cleric of Graves" => [:end_step, {:end_step, :controller}],
+      "Conduit Goblin" => [:etb, :beginning_of_combat, {:beginning_of_combat, :controller}],
+      "Shu Defender" => [:blocks],
+      "Silumgar, the Drifting Death" => [:attacks],
+      "Servant of Volrath" => [:leaves_battlefield],
+      "Doomed Dissenter" => [:dies],
+      "Akki Rockspeaker" => [:etb],
+      "Vanguard Suppressor" => [:combat_damage],
+      "Storyteller Pixie" => [:cast_spell],
+      "Cliffhaven Vampire" => [:other_trigger],
+      "Needle Spires" => []
+    }
+
+    root = Mix.Project.deps_paths()[:preme]
+    lib = Preme.Templates.load!(Path.join(root, "templates"))
+    [path] = Path.wildcard(Path.join(root, "data/scryfall/oracle-cards-*.jsonl.gz"))
+
+    tags =
+      for line <- File.stream!(path, :line, [:compressed]),
+          raw = :json.decode(line),
+          Map.has_key?(expected, raw["name"]),
+          into: %{} do
+        c = Preme.CardLoader.parse_card(raw, lib)
+        assert c.supported?
+
+        events =
+          for a <- Preme.IR.mechanical_abilities(c.abilities),
+              is_map(a),
+              e <- IR.extract_ability(a).trigger_events,
+              do: e
+
+        {c.name, MapSet.new(events)}
+      end
+
+    assert tags == Map.new(expected, fn {n, x} -> {n, MapSet.new(x)} end)
   end
 end

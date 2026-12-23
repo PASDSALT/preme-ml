@@ -608,7 +608,7 @@ defmodule PremeMl.Native.IR do
 
     acc =
       if ab[:event],
-        do: add_event(ab[:event], acc),
+        do: add_event(ab[:event], acc, kind, ab[:filter]),
         else: acc
 
     acc =
@@ -697,24 +697,35 @@ defmodule PremeMl.Native.IR do
   defp merge_cost(acc, {:tap_objects, _, _}), do: put_in_set(acc, :costs, :tap)
   defp merge_cost(acc, _), do: acc
 
-  defp add_event({:any_of, events}, acc), do: Enum.reduce(events, acc, &add_event/2)
-  defp add_event(event, acc), do: put_in_set(acc, :trigger_events, classify_event(event))
+  defp add_event({:any_of, events}, acc, kind, who),
+    do: Enum.reduce(events, acc, &add_event(&1, &2, kind, who))
+
+  defp add_event(:enters_battlefield, acc, kind, _) when kind != :triggered, do: acc
+
+  defp add_event(event, acc, _, who) do
+    tag = classify_event(event)
+    acc = put_in_set(acc, :trigger_events, tag)
+
+    if tag in [:upkeep, :end_step, :beginning_of_combat] and who in [:controller, :opponent, :any],
+      do: put_in_set(acc, :trigger_events, {tag, who}),
+      else: acc
+  end
 
   defp classify_event({:step_begins, step})
-       when step in [:upkeep, :end_step, :beginning_of_combat], do: :upkeep_end
+       when step in [:upkeep, :end_step, :beginning_of_combat], do: step
 
   defp classify_event(:enters_battlefield), do: :etb
   defp classify_event(:dies), do: :dies
-  defp classify_event(:leaves_battlefield), do: :dies
+  defp classify_event(:leaves_battlefield), do: :leaves_battlefield
   defp classify_event(:attacks), do: :attacks
-  defp classify_event(:blocks), do: :attacks
+  defp classify_event(:blocks), do: :blocks
   defp classify_event(:deals_combat_damage_to_player), do: :combat_damage
   defp classify_event(:deals_combat_damage), do: :combat_damage
   defp classify_event(:deals_damage), do: :combat_damage
   defp classify_event(:cast_spell), do: :cast_spell
-  defp classify_event(:beginning_of_upkeep), do: :upkeep_end
-  defp classify_event(:beginning_of_end_step), do: :upkeep_end
-  defp classify_event(:beginning_of_combat), do: :upkeep_end
+  defp classify_event(:beginning_of_upkeep), do: :upkeep
+  defp classify_event(:beginning_of_end_step), do: :end_step
+  defp classify_event(:beginning_of_combat), do: :beginning_of_combat
 
   defp classify_event({:damage, pair})
        when pair in [{:either, :any}, {:combat, :any}, {:combat, :player}], do: :combat_damage
