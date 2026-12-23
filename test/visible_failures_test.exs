@@ -211,7 +211,8 @@ defmodule PremeMl.VisibleFailuresTest do
        %{
          tmp_dir: dir
        } do
-    %{preme: [preme_rev | _], preme_agents: [agents_rev | _]} = RecordingGate.approved_revisions()
+    %{preme: [preme_rev | _], preme_agents: [agents_rev | _]} =
+      RecordingGate.production_revisions()
 
     prov = %{
       "preme_rev" => preme_rev,

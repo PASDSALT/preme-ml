@@ -20,7 +20,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
     * Decomposes joint combat distributions (`:attackers`, `:blockers`) into `Native`
       sequential per-creature steps via exact chain-rule conditionals
       `P(a_i | assigned_{<i})`.
-    * Splits strictly by deal `(matchup_id, seed)` via `PremeMl.NativeNN.TeacherBridge.split_for_deal/3`,
+    * Splits strictly by deal `(matchup_id, seed)` via `PremeMl.NativeNN.TeacherBridge.split_for_deal/2`,
       so mirrored games of the same deal (even across different folders) always land
       on the same side of `:train` vs `:val`.
   """
@@ -33,9 +33,8 @@ defmodule PremeMl.NativeNN.TeacherBridge do
   `(matchup_id, seed)` so both mirrored games of a deal (and any duplicate runs
   of the same deal across folders) always land on the same side.
   """
-  def split_for_deal(matchup_id, seed, val_mod \\ 10)
-      when is_integer(val_mod) and val_mod > 0 do
-    if :erlang.phash2({matchup_id, seed}, val_mod) == 0, do: :val, else: :train
+  def split_for_deal(matchup_id, seed) do
+    if :erlang.phash2({matchup_id, seed}, 10) == 0, do: :val, else: :train
   end
 
   @doc """
@@ -63,159 +62,41 @@ defmodule PremeMl.NativeNN.TeacherBridge do
   def choice_probabilities(_, _), do: :ambiguous
 
   @doc false
-  def build_fixture(paths, suite, opts \\ []),
-    do: build_for_check(paths, suite, Keyword.put(opts, :fixture?, true))
+  def build_fixture(path, {_, setup} = suite) do
+    digest = Preme.CardStore.snapshot_digest(Keyword.fetch!(setup, :card_store))
 
-  @doc false
-  def build_game!(path, suite, mode, replay, source) do
-    result = build_for_check([path], suite, log?: false, fixture?: mode == :fixture)
+    case RecordingGate.load_fixture_source(path, digest) do
+      {:ok, replay, _} -> build_game(replay, suite)
+      {:error, reason} -> rejected({:verification_failed, reason})
+    end
+  end
 
-    unless result.status_counts == %{complete: 1} and result.sources == [source],
-      do: raise("bridge refused #{replay.id}: #{inspect(result.status_counts)}")
+  def build_game!(replay, suite) do
+    result = build_game(replay, suite)
+
+    unless result.status == :complete,
+      do: raise("bridge refused #{replay.id}: #{inspect(result.status)}")
 
     Map.take(result, [:train_rows, :val_rows])
   end
 
-  defp build_for_check(paths, {matches, setup}, opts) do
-    concurrency = Keyword.get(opts, :max_concurrency, 6)
-    val_mod = Keyword.get(opts, :val_mod, 10)
-    log? = Keyword.get(opts, :log?, true)
-    timeout_ms = Keyword.get(opts, :timeout_ms, 180_000)
+  defp rejected(reason), do: %{status: reason, train_rows: [], val_rows: [], stats: %{}}
 
-    digest = Preme.CardStore.snapshot_digest(setup[:card_store])
+  defp build_game(r, {matches, setup}) do
+    split = split_for_deal(r.matchup_id, r.seed)
+    winner = r.result.winner_player_id
 
-    load =
-      if opts[:fixture?],
-        do: &RecordingGate.load_fixture_source/2,
-        else: &RecordingGate.load_source/2
+    cond do
+      r.result.outcome not in [:win, "win"] or not is_binary(winner) ->
+        rejected(:non_decisive)
 
-    selected_paths = Enum.sort(paths)
+      match = List.keyfind(matches, r.matchup_id, 0) ->
+        {_, d1, d2} = match
+        replay_game(split, r, d1, d2, setup, winner)
 
-    results =
-      selected_paths
-      |> Task.async_stream(
-        fn path ->
-          extract_one(path, matches, setup, digest, val_mod, load)
-        end,
-        max_concurrency: concurrency,
-        timeout: timeout_ms,
-        on_timeout: :kill_task
-      )
-      |> Enum.reduce(
-        %{
-          gate_version: RecordingGate.receipt_version(),
-          sources: [],
-          games_total: 0,
-          games_complete: 0,
-          train_rows: [],
-          val_rows: [],
-          status_counts: %{},
-          stats: empty_bridge_stats()
-        },
-        fn
-          {:ok, {:ok, split, status, rows, game_stats}}, acc ->
-            {source, game_stats} = Map.pop(game_stats, :source)
-
-            acc =
-              if status == :complete,
-                do: Map.update!(acc, :sources, &[source | &1]),
-                else: acc
-
-            rk = if split == :val, do: :val_rows, else: :train_rows
-
-            acc
-            |> Map.update!(:games_total, &(&1 + 1))
-            |> Map.update!(:games_complete, &(&1 + if(status == :complete, do: 1, else: 0)))
-            |> Map.update!(rk, &(rows ++ &1))
-            |> Map.update!(:status_counts, &Map.update(&1, status, 1, fn c -> c + 1 end))
-            |> Map.update!(:stats, &merge_bridge_stats(&1, game_stats))
-
-          {:exit, reason}, acc ->
-            acc
-            |> Map.update!(:games_total, &(&1 + 1))
-            |> Map.update!(
-              :status_counts,
-              &Map.update(&1, {:task_exit, reason}, 1, fn c -> c + 1 end)
-            )
-        end
-      )
-
-    if length(results.sources) != results.games_complete,
-      do: raise(ArgumentError, "bridge lost a replay source")
-
-    results = Map.put(results, :skipped, results.stats.skipped)
-
-    if log? do
-      IO.puts(format_bridge_stats(results))
+      true ->
+        rejected(:unknown_matchup)
     end
-
-    results
-  end
-
-  @doc "Formats TeacherBridge extraction counts and skip reasons."
-  def format_bridge_stats(results) do
-    st = results.stats
-    rej_games = results.games_total - results.games_complete
-    known_rej = Map.get(st, :rejected_games_with_decision_count, 0)
-
-    rej_part =
-      cond do
-        rej_games == 0 or known_rej == 0 ->
-          ""
-
-        known_rej == rej_games ->
-          " | rejected_decisions=#{st.rejected_decisions}"
-
-        true ->
-          " | rejected_decisions>=#{st.rejected_decisions} (#{known_rej}/#{rej_games} games)"
-      end
-
-    "[TeacherBridge] games=#{results.games_total} complete=#{results.games_complete} | " <>
-      "train_rows=#{length(results.train_rows)} val_rows=#{length(results.val_rows)} | " <>
-      "decisions=#{st.decisions_total} (used=#{st.used_decisions}, rows=#{st.rows_emitted}) | " <>
-      "skipped={#{format_reason_counts(st.skipped)}}#{rej_part} | " <>
-      "status=#{inspect(results.status_counts)}"
-  end
-
-  defp empty_bridge_stats do
-    %{
-      decisions_total: 0,
-      used_decisions: 0,
-      skipped: %{},
-      steps_total: 0,
-      used_steps: 0,
-      skipped_steps: %{},
-      rows_emitted: 0,
-      rejected_decisions: 0,
-      rejected_games_with_decision_count: 0
-    }
-  end
-
-  defp merge_bridge_stats(a, b) do
-    %{
-      decisions_total: a.decisions_total + b.decisions_total,
-      used_decisions: a.used_decisions + b.used_decisions,
-      skipped: Map.merge(a.skipped, b.skipped, fn _k, v1, v2 -> v1 + v2 end),
-      steps_total: a.steps_total + b.steps_total,
-      used_steps: a.used_steps + b.used_steps,
-      skipped_steps: Map.merge(a.skipped_steps, b.skipped_steps, fn _k, v1, v2 -> v1 + v2 end),
-      rows_emitted: a.rows_emitted + b.rows_emitted,
-      rejected_decisions: a.rejected_decisions + b.rejected_decisions,
-      rejected_games_with_decision_count:
-        Map.get(a, :rejected_games_with_decision_count, 0) +
-          Map.get(b, :rejected_games_with_decision_count, 0)
-    }
-  end
-
-  defp format_reason_counts(counts) when map_size(counts) == 0, do: "none"
-
-  defp format_reason_counts(counts) do
-    counts
-    |> Enum.sort_by(fn {k, _v} -> inspect(k) end)
-    |> Enum.map_join(", ", fn {k, v} ->
-      label = if is_atom(k), do: Atom.to_string(k), else: inspect(k)
-      "#{label}: #{v}"
-    end)
   end
 
   @doc """
@@ -333,40 +214,8 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
   # --- Single Replay Recovery ---
 
-  defp extract_one(path, matches, setup, digest, val_mod, load) do
-    case load.(path, digest) do
-      {:ok, r, source} ->
-        split = split_for_deal(r.matchup_id, r.seed, val_mod)
-        winner = get_in(r, [:result, :winner_player_id])
-        outcome = get_in(r, [:result, :outcome])
-        total_decs = Enum.count(Map.get(r, :beats, []), &is_map(Map.get(&1, :decision)))
-
-        if outcome not in [:win, "win"] or not is_binary(winner) do
-          {:ok, split, :non_decisive, [], rejected_bridge_stats(total_decs)}
-        else
-          matched =
-            Enum.find(matches, fn {mid, _, _} -> mid == r.matchup_id end)
-
-          case matched do
-            {_mid, d1, d2} ->
-              {:ok, ^split, status, rows, stats} =
-                replay_game(split, r, d1, d2, setup, winner)
-
-              {:ok, split, status, rows, Map.put(stats, :source, source)}
-
-            _ ->
-              {:ok, split, :unknown_matchup, [], rejected_bridge_stats(total_decs)}
-          end
-        end
-
-      {:error, reason} ->
-        {:ok, :train, {:verification_failed, reason}, [], empty_bridge_stats()}
-    end
-  end
-
-  defp replay_game(split, %{unrecorded_options: [{seat, option} | _]} = r, _, _, _, _) do
-    {:ok, split, {:unrecorded_option, seat, option}, [],
-     rejected_bridge_stats(Enum.count(r.beats, &is_map(&1.decision)))}
+  defp replay_game(_, %{unrecorded_options: [{seat, option} | _]}, _, _, _, _) do
+    rejected({:unrecorded_option, seat, option})
   end
 
   defp replay_game(split, r, d1, d2, setup, winner) do
@@ -543,18 +392,16 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
     if status == :complete do
       game_stats = summarize_game_step_outcomes(total_decs, step_outcomes, length(rows))
-      {:ok, split, status, rows, game_stats}
-    else
-      {:ok, split, status, [], rejected_bridge_stats(total_decs)}
-    end
-  end
 
-  defp rejected_bridge_stats(total_decs) do
-    %{
-      empty_bridge_stats()
-      | rejected_decisions: total_decs,
-        rejected_games_with_decision_count: 1
-    }
+      %{
+        status: status,
+        train_rows: if(split == :train, do: rows, else: []),
+        val_rows: if(split == :val, do: rows, else: []),
+        stats: game_stats
+      }
+    else
+      rejected(status)
+    end
   end
 
   defp summarize_game_step_outcomes(total_decs, step_outcomes, rows_emitted) do
@@ -592,8 +439,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
       steps_total: length(step_outcomes),
       used_steps: used_steps,
       skipped_steps: skipped_steps,
-      rows_emitted: rows_emitted,
-      rejected_decisions: 0
+      rows_emitted: rows_emitted
     }
   end
 
@@ -1031,8 +877,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
 
   defp normalize_probs(ps) do
     z = Enum.sum(ps)
-    if z > 0, do: Enum.map(ps, &(&1 / z)), else: uniform(length(ps))
+    unless z > 0, do: raise("zero probability mass")
+    Enum.map(ps, &(&1 / z))
   end
-
-  defp uniform(n), do: List.duplicate(1.0 / max(1, n), n)
 end

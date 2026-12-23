@@ -14,7 +14,8 @@ defmodule PremeMl.TeacherSplitTest do
     {:ok, _} = Replay.save!(replay, path)
     sha = :crypto.hash(:sha256, File.read!(path)) |> Base.encode16(case: :lower)
 
-    %{preme: [preme_rev | _], preme_agents: [agents_rev | _]} = RecordingGate.approved_revisions()
+    %{preme: [preme_rev | _], preme_agents: [agents_rev | _]} =
+      RecordingGate.production_revisions()
 
     File.write!(
       path <> ".verification.json",
@@ -132,7 +133,7 @@ defmodule PremeMl.TeacherSplitTest do
 
     find_clean_game = fn target_split ->
       Enum.find_value(1..100, fn seed ->
-        if TeacherBridge.split_for_deal("bears", seed, 4) == target_split do
+        if TeacherBridge.split_for_deal("bears", seed) == target_split do
           {:ok, r} =
             PremeAgents.record(
               deck,
@@ -175,20 +176,17 @@ defmodule PremeMl.TeacherSplitTest do
       p1 = save_with_receipt(dir_a, r1, digest)
       p2 = save_with_receipt(dir_b, r2, digest)
 
-      tb =
-        TeacherBridge.build_fixture([p1, p2], {[{"bears", deck, deck}], setup},
-          val_mod: 4,
-          max_concurrency: 2
-        )
+      for path <- [p1, p2] do
+        tb = TeacherBridge.build_fixture(path, {[{"bears", deck, deck}], setup})
+        assert tb.status == :complete
 
-      assert tb.status_counts == %{complete: 2}
+        case expected do
+          :train ->
+            assert tb.train_rows != [] and tb.val_rows == []
 
-      case expected do
-        :train ->
-          assert tb.train_rows != [] and tb.val_rows == []
-
-        :val ->
-          assert tb.train_rows == [] and tb.val_rows != []
+          :val ->
+            assert tb.train_rows == [] and tb.val_rows != []
+        end
       end
     end
   end

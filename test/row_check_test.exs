@@ -180,7 +180,7 @@ defmodule PremeMl.RowCheckTest do
 
     results =
       for p <- RowCheck.paths(dir),
-          do: PremeMl.NativeNN.TeacherBridge.build_fixture([p], suite, log?: false)
+          do: PremeMl.NativeNN.TeacherBridge.build_fixture(p, suite)
 
     loaded = RowCheck.load_fixture!(dir, store)
 
@@ -196,7 +196,7 @@ defmodule PremeMl.RowCheckTest do
     }
 
     assert Map.new(expected, fn {k, v} -> {k, Enum.sort(v)} end) ==
-             Map.new(RowCheck.compared_fields(), fn {k, v} -> {k, Enum.sort(v)} end)
+             Map.new(PremeMl.RowVerifier.compared_fields(), fn {k, v} -> {k, Enum.sort(v)} end)
 
     for r <- loaded.train_rows ++ loaded.val_rows do
       st = r.request.state
@@ -269,7 +269,7 @@ defmodule PremeMl.RowCheckTest do
       Path.wildcard(Path.join([dir, "ledger", "repro", replay.id, "findings", "*.etf"]))
 
     bundle = :erlang.binary_to_term(File.read!(bundle_path))
-    one = PremeMl.NativeNN.TeacherBridge.build_fixture([path], suite, log?: false)
+    one = PremeMl.NativeNN.TeacherBridge.build_fixture(path, suite)
     [row | rest] = one.train_rows ++ one.val_rows
     bytes = File.read!(path)
     [{seat, config} | _] = Map.to_list(replay.seats)
@@ -439,12 +439,12 @@ defmodule PremeMl.RowCheckTest do
     }
 
     state = %{zones: %{stack: [257]}, objects: %{257 => ability}}
-    assert RowCheck.stack_links(state, [257, 246]) == [{257, :targets, {:object, 246}}]
+    assert PremeMl.RowVerifier.stack_links(state, [257, 246]) == [{257, :targets, {:object, 246}}]
 
-    assert RowCheck.stack_links(state, [257, 246, 286]) ==
+    assert PremeMl.RowVerifier.stack_links(state, [257, 246, 286]) ==
              [{257, :source, {:object, 286}}, {257, :targets, {:object, 246}}]
 
-    assert RowCheck.stack_links(state, [257]) == [{257, :targets, {:object, nil}}]
+    assert PremeMl.RowVerifier.stack_links(state, [257]) == [{257, :targets, {:object, nil}}]
   end
 
   test "seven interchangeable attackers use exact sampling without replacement" do

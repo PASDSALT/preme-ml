@@ -4,9 +4,10 @@ The native model scores decisions and predicts game outcomes with Nx, EXLA and A
 The standalone `native/` project encodes visible state, card abilities and legal actions.
 `PremeMl.NativeNN` contains the trainer, runtime, search and expert iteration.
 
-Run `mix deps.get` and `mix test` here and separately in `native/`.
-For local development set PREME_PATH and PREME_AGENTS_PATH to the matching clean
-checkouts. Run `mix preme_ml.playtest --demo --pairs 4` for heuristic deck testing.
+First set `PREME_PATH` and `PREME_AGENTS_PATH` to clean checkouts of preme
+at `eeb190d` and preme-agents at `3e880ab`. The published dependency defaults
+cannot certify recordings. Run `mix deps.get` and `mix test` here and separately
+in `native/`. Run `mix preme_ml.playtest --demo --pairs 4` for heuristic deck testing.
 See [recording verification](docs/RECORDING_VERIFICATION.md) before using recordings.
 
 The former dataset, five bots, lessons and exercises last shipped together at

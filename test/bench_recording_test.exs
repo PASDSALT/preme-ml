@@ -88,8 +88,8 @@ defmodule PremeMl.BenchRecordingTest do
     assert :ok = RecordingGate.certify_fixture(path, bundle, setup[:card_store])
     {:ok, _} = PremeAgents.Replay.save!(%{replay | seed: replay.seed + 1}, path)
     assert {:error, :changed_replay} = RecordingGate.load_fixture(path)
-    bridge = PremeMl.NativeNN.TeacherBridge.build_fixture([path], {[{"demo", a, b}], setup})
+    bridge = PremeMl.NativeNN.TeacherBridge.build_fixture(path, {[{"demo", a, b}], setup})
     assert bridge.train_rows == [] and bridge.val_rows == []
-    assert bridge.status_counts[{:verification_failed, :changed_replay}] == 1
+    assert bridge.status == {:verification_failed, :changed_replay}
   end
 end

@@ -27,13 +27,13 @@ bundles, rows and receipts as trusted local files. Never decode external ETF.
   loaded code. Extra modules outside that reference go unnoticed.
 * Certification binds the compressed replay to its v4 attempt bundle,
   checks provenance and store, rejects scripts and findings, verifies
-  a decisive outcome, and replays attempts including cancellation.
+  the outcome, and replays attempts including cancellation. Games without a winner are listed in the receipt and supply no rows.
   Test recordings have a separate fixture route and cannot qualify.
 * Each game must have a known matchup and complete replay. Unknown seat
   options, mismatched questions, actions or observations stop extraction.
   Substitutions, rollbacks, heuristic actions and unsupported decisions
   supply no labels. Duplicate matchup, seed and action histories fail.
-* For supported local decisions RowCheck independently replays engine
+* For supported local decisions RowVerifier independently replays engine
   attempts. It compares player life, counters, mana pool and supply, hand and library
   sizes, turn and priority, visible object IDs and characteristics, attachments,
   stack sources, targets, attacks and blocks, question source, earlier assignments, step count,
@@ -43,13 +43,13 @@ bundles, rows and receipts as trusted local files. Never decode external ETF.
   row-check.json receipt binds the file hash, writer revision and cleanliness,
   store digest, replay list, replay hashes and certification receipts. A
   failed recheck invalidates the prior output. Loading verifies these bindings,
-  rejects a dirty writer and rechecks each recording's eligibility.
+  rejects a dirty writer or a different writer commit and rechecks each recording's eligibility.
 
 ## Limits
 
-The checker does not rederive projection prompt metadata, printed rules,
-or every derived ability
-flag. Unsupported visibility patterns can cause refusal. Hashes assume a
+The verifier compares prompt limits, zone positions, printed rules, live mana
+abilities, keywords, stack details and sickness against the engine and card store.
+Event history is excluded from both training and play because their event streams differ. Unsupported visibility patterns can cause refusal. Hashes assume a
 trusted writer and local filesystem. They cannot authenticate a rewritten
 receipt. The ML checkout stamp records Git status and does not compare
 loaded ML modules with a clean build. Trainer.train accepts in-memory rows

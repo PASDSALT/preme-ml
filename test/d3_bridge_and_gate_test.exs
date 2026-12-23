@@ -78,7 +78,9 @@ defmodule PremeMl.D3BridgeAndGateTest do
     File.mkdir_p!(Path.dirname(path))
     {:ok, _} = Replay.save!(replay, path)
     sha = :crypto.hash(:sha256, File.read!(path)) |> Base.encode16(case: :lower)
-    %{preme: [preme_rev | _], preme_agents: [agents_rev | _]} = RecordingGate.approved_revisions()
+
+    %{preme: [preme_rev | _], preme_agents: [agents_rev | _]} =
+      RecordingGate.production_revisions()
 
     base = %{
       "version" => RecordingGate.receipt_version(),
@@ -198,16 +200,13 @@ defmodule PremeMl.D3BridgeAndGateTest do
     {path, _bundle} = certify_game!(dir, replay, diag, store)
 
     out =
-      TeacherBridge.build_fixture([path], {[{"hbears", deck, deck}], setup},
-        max_concurrency: 1,
-        log?: false
-      )
+      TeacherBridge.build_fixture(path, {[{"hbears", deck, deck}], setup})
 
-    assert out.status_counts == %{complete: 1}
+    assert out.status == :complete
     rows = out.train_rows ++ out.val_rows
     assert rows != []
     assert Enum.all?(rows, &(&1.teacher == :local))
-    assert out.skipped[:heuristic_backend] > 0
+    assert out.stats.skipped[:heuristic_backend] > 0
 
     assert out.stats.used_decisions + Enum.sum(Map.values(out.stats.skipped)) ==
              out.stats.decisions_total
@@ -441,12 +440,9 @@ defmodule PremeMl.D3BridgeAndGateTest do
     {path, _bundle} = certify_game!(dir, replay, diag, store)
 
     out =
-      TeacherBridge.build_fixture([path], {[{"dup-match", deck, deck}], setup},
-        max_concurrency: 1,
-        log?: false
-      )
+      TeacherBridge.build_fixture(path, {[{"dup-match", deck, deck}], setup})
 
-    assert out.status_counts == %{complete: 1}
+    assert out.status == :complete
     rows = out.train_rows ++ out.val_rows
 
     assert Enum.sort(Enum.uniq_by(Enum.map(rows, & &1.request.state.viewer), & &1)) == [
@@ -474,7 +470,7 @@ defmodule PremeMl.D3BridgeAndGateTest do
     assert target_rows != [],
            "duplicate-label target choices must emit training rows, not alignment_mismatch"
 
-    assert out.skipped[:alignment_mismatch] == nil
+    assert out.stats.skipped[:alignment_mismatch] == nil
 
     # Verify every target row actually targeted the opponent (not self)
     for row <- target_rows do
@@ -501,12 +497,9 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     bad_q_out =
-      TeacherBridge.build_fixture([bad_q_path], {[{"dup-match", deck, deck}], setup},
-        max_concurrency: 1,
-        log?: false
-      )
+      TeacherBridge.build_fixture(bad_q_path, {[{"dup-match", deck, deck}], setup})
 
-    assert bad_q_out.status_counts == %{questions: 1}
+    assert bad_q_out.status == :questions
     assert bad_q_out.train_rows == [] and bad_q_out.val_rows == []
 
     # 2. Changed observation -> :observation
@@ -525,12 +518,9 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     bad_obs_out =
-      TeacherBridge.build_fixture([bad_obs_path], {[{"dup-match", deck, deck}], setup},
-        max_concurrency: 1,
-        log?: false
-      )
+      TeacherBridge.build_fixture(bad_obs_path, {[{"dup-match", deck, deck}], setup})
 
-    assert bad_obs_out.status_counts == %{observation: 1}
+    assert bad_obs_out.status == :observation
     assert bad_obs_out.train_rows == [] and bad_obs_out.val_rows == []
 
     # 3. Missing chosen_key -> :missing_chosen_key (never falls back to labels)
@@ -547,12 +537,9 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     missing_key_out =
-      TeacherBridge.build_fixture([missing_key_path], {[{"dup-match", deck, deck}], setup},
-        max_concurrency: 1,
-        log?: false
-      )
+      TeacherBridge.build_fixture(missing_key_path, {[{"dup-match", deck, deck}], setup})
 
-    assert missing_key_out.status_counts == %{missing_chosen_key: 1}
+    assert missing_key_out.status == :missing_chosen_key
 
     # 4. Unknown chosen_key -> :unknown_chosen_key
     unknown_key =
@@ -568,12 +555,9 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     unknown_key_out =
-      TeacherBridge.build_fixture([unknown_key_path], {[{"dup-match", deck, deck}], setup},
-        max_concurrency: 1,
-        log?: false
-      )
+      TeacherBridge.build_fixture(unknown_key_path, {[{"dup-match", deck, deck}], setup})
 
-    assert unknown_key_out.status_counts == %{unknown_chosen_key: 1}
+    assert unknown_key_out.status == :unknown_chosen_key
 
     # 5. Missing yes_answer -> :missing_yes_answer (never falls back to first word of label)
     missing_yes =
@@ -591,12 +575,9 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     missing_yes_out =
-      TeacherBridge.build_fixture([missing_yes_path], {[{"dup-match", deck, deck}], setup},
-        max_concurrency: 1,
-        log?: false
-      )
+      TeacherBridge.build_fixture(missing_yes_path, {[{"dup-match", deck, deck}], setup})
 
-    assert missing_yes_out.status_counts == %{missing_yes_answer: 1}
+    assert missing_yes_out.status == :missing_yes_answer
 
     # 6. Changing a recorded chosen_key to a DIFFERENT valid key rejects the game via divergence!
     mutated_answer =
@@ -617,14 +598,10 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     bad_ans_out =
-      TeacherBridge.build_fixture([bad_ans_path], {[{"dup-match", deck, deck}], setup},
-        max_concurrency: 1,
-        log?: false
-      )
+      TeacherBridge.build_fixture(bad_ans_path, {[{"dup-match", deck, deck}], setup})
 
-    assert bad_ans_out.games_complete == 0
+    assert bad_ans_out.status != :complete
     assert bad_ans_out.train_rows == [] and bad_ans_out.val_rows == []
-    assert Map.keys(bad_ans_out.status_counts) != [:complete]
 
     # 7. Flipping a recorded yes_answer on mulligan rejects the game via divergence!
     mutated_noul =
@@ -644,12 +621,9 @@ defmodule PremeMl.D3BridgeAndGateTest do
       )
 
     bad_noul_out =
-      TeacherBridge.build_fixture([bad_noul_path], {[{"dup-match", deck, deck}], setup},
-        max_concurrency: 1,
-        log?: false
-      )
+      TeacherBridge.build_fixture(bad_noul_path, {[{"dup-match", deck, deck}], setup})
 
-    assert bad_noul_out.games_complete == 0
+    assert bad_noul_out.status != :complete
     assert bad_noul_out.train_rows == [] and bad_noul_out.val_rows == []
   end
 
@@ -767,13 +741,10 @@ defmodule PremeMl.D3BridgeAndGateTest do
     {path, _bundle} = certify_game!(dir, replay, diag, store)
 
     out =
-      TeacherBridge.build_fixture([path], {[{"seq-combat", deck, deck}], setup},
-        max_concurrency: 1,
-        log?: false
-      )
+      TeacherBridge.build_fixture(path, {[{"seq-combat", deck, deck}], setup})
 
-    assert out.status_counts == %{complete: 1}
-    assert out.skipped[:multi_step] > 0
+    assert out.status == :complete
+    assert out.stats.skipped[:multi_step] > 0
   end
 
   @tag :tmp_dir

@@ -28,8 +28,6 @@ defmodule PremeMl.RecordingGate do
   @spec receipt_version() :: pos_integer()
   def receipt_version, do: @receipt_version
 
-  @spec approved_revisions() :: %{preme: [String.t()], preme_agents: [String.t()]}
-  def approved_revisions, do: production_revisions()
   def approved_store, do: @approved_store
 
   def production_revisions do
@@ -150,10 +148,10 @@ defmodule PremeMl.RecordingGate do
       agents_dirty? ->
         {:error, :dirty_preme_agents}
 
-      preme_rev not in approved_revisions().preme ->
+      preme_rev not in production_revisions().preme ->
         {:error, {:unapproved_preme_revision, preme_rev}}
 
-      agents_rev not in approved_revisions().preme_agents ->
+      agents_rev not in production_revisions().preme_agents ->
         {:error, {:unapproved_preme_agents_revision, agents_rev}}
 
       true ->
