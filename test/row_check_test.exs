@@ -155,8 +155,17 @@ defmodule PremeMl.RowCheckTest do
     }
 
     {bundle, replay, store, rows} = target_game(FixedGames.setup([trigger]))
-    assert Enum.any?(rows, &(&1.request.kind == :choose_targets and is_nil(&1.request.source)))
+    i = Enum.find_index(rows, &(&1.request.kind == :choose_targets and is_nil(&1.request.source)))
+    assert is_integer(i)
     assert :ok = RowCheck.check!(bundle, replay, store, rows)
+
+    # Inventing an invisible/departed source ID on a dies trigger must be refused.
+    invented_id = hd(Map.keys(Enum.at(rows, i).request.state.nodes))
+    invented = List.update_at(rows, i, &put_in(&1.request.source, invented_id))
+
+    assert_raise RuntimeError, ~r/wrong source/, fn ->
+      RowCheck.check!(bundle, replay, store, invented)
+    end
   end
 
   test "a visible target prompt source cannot be omitted" do
@@ -238,7 +247,8 @@ defmodule PremeMl.RowCheckTest do
         ~w(version viewer turn step active phase priority passed combat blocked prompt players nodes edges)a,
       object:
         ~w(zone owner_id controller_id tapped? damage_marked counters kind face_down? power toughness loyalty defense mana_value types supertypes subtypes colors mana_cost printed abilities keywords keyword_spec repeatable_mana_colors summoning_sick? renowned? token? position stack)a,
-      prompt: ~w(min max count min_targets max_targets optional? has_x? face_down_count)a,
+      prompt:
+        ~w(min max count min_targets max_targets optional? has_x? face_down_count earlier_choices)a,
       request: ~w(kind source assigned actions)a,
       row: ~w(value_target selected answer probabilities step_subcount teacher)a
     }

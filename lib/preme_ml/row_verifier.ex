@@ -100,7 +100,7 @@ defmodule PremeMl.RowVerifier do
   @player_fields ~w(life mana_pool mana_supply hand_size library_size counters)a
   @object_fields ~w(zone owner_id controller_id tapped? damage_marked counters kind face_down? power toughness loyalty defense mana_value types supertypes subtypes colors mana_cost)a
   @facts ~w(printed abilities keywords keyword_spec repeatable_mana_colors summoning_sick? renowned? token? position stack)a
-  @prompt_fields ~w(min max count min_targets max_targets optional? has_x? face_down_count)a
+  @prompt_fields ~w(min max count min_targets max_targets optional? has_x? face_down_count earlier_choices)a
   @state_fields ~w(version viewer turn step active phase priority passed combat blocked prompt players nodes edges)a
   @doc false
   def compared_fields,
@@ -112,6 +112,26 @@ defmodule PremeMl.RowVerifier do
       row: ~w(value_target selected answer probabilities step_subcount teacher)a,
       request: ~w(kind source assigned actions)a
     }
+
+  @doc false
+  def verify_state!(state, st, pid, store) do
+    _visible = board!(state, st, pid, store)
+    :ok
+  end
+
+  @doc false
+  def expected_source(kind, st, pid) do
+    %{rules: rules} = Preme.Characteristics.snapshot(st)
+    entering = MapSet.new(entering_battlefield_oids(st))
+
+    case question_source(kind, st) do
+      oid when is_integer(oid) ->
+        if object_visible?(st, rules, entering, pid, oid), do: oid, else: nil
+
+      _ ->
+        nil
+    end
+  end
 
   defp equal!(field, got, want) do
     unless got == want,
@@ -175,7 +195,7 @@ defmodule PremeMl.RowVerifier do
     activation_condition trigger_condition max_per_turn sacrificer mana amount
     choice count action cycling? equip? affinity? unearth? encore? ninjutsu?
     echo? cumulative_upkeep? megamorph? station?)a
-  defp object_facts(o, c, st, store, chars) do
+  defp object_facts(o, c, st, store, chars, visible_ids, pid, redacted_exile?) do
     sd = o.stack_data || %{}
 
     stack =
@@ -194,19 +214,24 @@ defmodule PremeMl.RowVerifier do
         %{}
       end
 
-    # Stack abilities use their source card, including last-known information.
+    # Stack abilities use their source card, including last-known information,
+    # unless the ability's hidden-zone source stays unrevealed to `pid`.
     face_name =
       if o.kind == :ability do
-        case chars[sd[:source_object_id]] do
-          nil -> sd[:source_name]
-          source -> source.name
+        if stack_ability_source_hidden?(o, sd, st, visible_ids, pid) do
+          nil
+        else
+          case chars[sd[:source_object_id]] do
+            nil -> sd[:source_name]
+            source -> source.name
+          end
         end
       else
         c.name
       end
 
     printed =
-      with false <- o.face_down? or o.kind == :token,
+      with false <- redacted_exile? or o.face_down? or o.kind == :token,
            name when is_binary(name) <- face_name,
            {:ok, abs} <- Preme.CardStore.fetch_face_abilities(store, name) do
         for a <- Preme.IR.mechanical_abilities(abs), is_map(a), do: Map.take(a, @printed_fields)
@@ -219,8 +244,16 @@ defmodule PremeMl.RowVerifier do
       renowned?: Map.get(o.meta, :renowned?, false),
       printed: printed,
       stack: stack,
-      keywords: c.keywords |> Enum.map(&keyword/1) |> Enum.uniq() |> Enum.sort(),
-      abilities: for(a <- c.abilities, Preme.Characteristics.mana_ability?(a), do: %{kind: :mana})
+      keywords:
+        if(redacted_exile?,
+          do: [],
+          else: c.keywords |> Enum.map(&keyword/1) |> Enum.uniq() |> Enum.sort()
+        ),
+      abilities:
+        if(redacted_exile?,
+          do: [],
+          else: for(a <- c.abilities, Preme.Characteristics.mana_ability?(a), do: %{kind: :mana})
+        )
     }
 
     case Preme.Zones.zone_kind(o.zone) do
@@ -244,6 +277,26 @@ defmodule PremeMl.RowVerifier do
 
       _ ->
         facts
+    end
+  end
+
+  defp stack_ability_source_hidden?(o, sd, st, visible_ids, pid) do
+    src_oid = Map.get(sd, :source_object_id)
+
+    cond do
+      is_integer(src_oid) and src_oid == o.object_id ->
+        true
+
+      Map.get(sd, :kind) == :ability or Map.get(sd, :source_revealed?, false) == true ->
+        false
+
+      is_integer(src_oid) and Map.has_key?(st.objects, src_oid) ->
+        not MapSet.member?(visible_ids, src_oid)
+
+      true ->
+        lki = Preme.ObjectInfo.record(st, src_oid)
+        zone = (is_map(lki) and Map.get(lki, :zone)) || Map.get(sd, :source_zone)
+        not Preme.Zones.visible_to?(zone, pid)
     end
   end
 
@@ -284,6 +337,16 @@ defmodule PremeMl.RowVerifier do
 
     blocked = for {id, _, _} <- attacks, MapSet.member?(combat.blocked_attackers, id), do: id
 
+    passed =
+      if st.status == :finished do
+        []
+      else
+        Enum.filter(
+          st.turn_order,
+          &(MapSet.member?(st.passed_priority, &1) and Preme.Player.live?(st.players, &1))
+        )
+      end
+
     meta = %{
       version: 2,
       viewer: pid,
@@ -292,7 +355,7 @@ defmodule PremeMl.RowVerifier do
       active: st.active_player_id,
       phase: st.phase,
       priority: st.priority_player_id,
-      passed: Enum.filter(st.turn_order, &MapSet.member?(st.passed_priority, &1)),
+      passed: passed,
       combat: Map.take(combat, [:damage_step, :attackers_declared?, :blockers_declared?]),
       blocked: Enum.sort(blocked),
       prompt:
@@ -319,22 +382,54 @@ defmodule PremeMl.RowVerifier do
       for k <- @player_fields, do: equal!(k, Map.fetch!(s.players[id], k), Map.fetch!(want, k))
     end
 
-    zones =
-      [:battlefield, :stack, :command, :exile, :entering_battlefield, {:hand, pid}] ++
-        Enum.map(st.turn_order, &{:graveyard, &1})
+    entering = entering_battlefield_oids(st)
+    entering_set = MapSet.new(entering)
 
-    tops =
-      for owner <- st.turn_order,
-          top = Preme.Zones.top(st, {:library, owner}),
-          Map.get(st.frozen_library_tops, owner, top) == top,
-          MapSet.member?(Preme.RuleEffects.top_of_library_viewers(rules, owner), pid),
-          do: top
+    zone_entries =
+      for {z, oids} <-
+            [
+              {:battlefield, st.zones[:battlefield] || []},
+              {:stack, st.zones[:stack] || []},
+              {:exile, st.zones[:exile] || []},
+              {:command, st.zones[:command] || []},
+              {:entering_battlefield, entering}
+            ] ++
+              Enum.flat_map(st.turn_order, fn owner ->
+                top =
+                  case Preme.Zones.top(st, {:library, owner}) do
+                    t when not is_nil(t) ->
+                      if Map.get(st.frozen_library_tops, owner, t) == t and
+                           MapSet.member?(
+                             Preme.RuleEffects.top_of_library_viewers(rules, owner),
+                             pid
+                           ),
+                         do: [t],
+                         else: []
 
-    ids = tops ++ Enum.flat_map(zones, &(st.zones[&1] || []))
+                    _ ->
+                      []
+                  end
+
+                [{:graveyard, st.zones[{:graveyard, owner}] || []}, {:library_top, top}]
+              end) ++
+              [{:hand, st.zones[{:hand, pid}] || []}],
+          oid <- oids do
+        {oid, z}
+      end
+
+    zone_by_id = Map.new(zone_entries)
+    ids = Map.keys(zone_by_id)
+    visible_ids = MapSet.new(Enum.filter(ids, &object_visible?(st, rules, entering_set, pid, &1)))
     equal!(:nodes, Enum.sort(Map.keys(s.nodes)), Enum.sort(ids))
 
     for {id, n} <- s.nodes do
       o = st.objects[id]
+
+      foretold_owner? =
+        o.zone == :exile and o.face_down? and o.owner_id == pid and
+          Map.get(o.meta, :face_down_kind) == :foretold
+
+      redacted_exile? = o.zone == :exile and o.face_down? and not foretold_owner?
 
       want =
         Map.merge(
@@ -346,47 +441,184 @@ defmodule PremeMl.RowVerifier do
           )
         )
 
-      want =
-        Map.put(
-          want,
-          :zone,
-          if(id in tops, do: :library_top, else: Preme.Zones.zone_kind(o.zone))
-        )
+      want = Map.put(want, :zone, Map.fetch!(zone_by_id, id))
 
       want =
-        if o.zone == :exile and o.face_down? and o.owner_id == pid and
-             o.meta.face_down_kind == :foretold do
-          {face, _} = Preme.CardDefinition.effective_base(o.base, :exile, o.active_face || 1)
+        cond do
+          foretold_owner? ->
+            {face, _} = Preme.CardDefinition.effective_base(o.base, :exile, o.active_face || 1)
 
-          Map.merge(
-            want,
-            Map.take(
-              face,
-              ~w(mana_cost mana_value supertypes types subtypes colors power toughness defense loyalty)a
+            Map.merge(
+              want,
+              Map.take(
+                face,
+                ~w(mana_cost mana_value supertypes types subtypes colors power toughness defense loyalty)a
+              )
             )
-          )
-        else
-          want
+
+          redacted_exile? ->
+            Map.merge(want, %{
+              tapped?: false,
+              damage_marked: 0,
+              power: nil,
+              toughness: nil,
+              loyalty: nil,
+              defense: nil,
+              mana_cost: nil,
+              mana_value: 0,
+              supertypes: [],
+              types: [],
+              subtypes: [],
+              colors: []
+            })
+
+          true ->
+            want
         end
 
       for k <- @object_fields, do: equal!(k, Map.fetch!(n, k), Map.fetch!(want, k))
-      facts = object_facts(o, chars[id], st, store, chars)
+      facts = object_facts(o, chars[id], st, store, chars, visible_ids, pid, redacted_exile?)
       for k <- @facts, do: equal!(k, Map.fetch(n, k), Map.fetch(facts, k))
       equal!(:unknown_object_fields, Map.drop(n, @facts ++ @object_fields), %{})
     end
 
     attachments =
       for id <- ids,
-          t = st.objects[id].attached_to,
+          o = st.objects[id],
+          not (o.zone == :exile and o.face_down?),
+          t = o.attached_to,
           is_integer(t),
           do: {id, :attached_to, {:object, t}}
 
     equal!(
       :edges,
       Enum.sort(s.edges),
-      Enum.sort(attachments ++ attacks ++ blocks ++ stack_links(st, ids))
+      Enum.sort(attachments ++ attacks ++ blocks ++ stack_links(st, MapSet.to_list(visible_ids)))
     )
+
+    visible_ids
   end
+
+  defp entering_battlefield_oids(%Preme.GameState{
+         objects: objects,
+         pending_prompt: %Preme.Prompt{
+           continuation:
+             {Preme.EventPipeline, :handle_replacement_choice, %{plan: %{items: items} = plan}}
+         }
+       })
+       when is_map(items) do
+    ordered_keys =
+      case Map.get(plan, :order) do
+        order when is_list(order) -> order ++ Enum.sort(Map.keys(items) -- order)
+        _ -> items |> Map.keys() |> Enum.sort()
+      end
+
+    {oids_rev, _seen} =
+      Enum.reduce(ordered_keys, {[], MapSet.new()}, fn idx, acc ->
+        case Map.get(items, idx) do
+          %{} = item ->
+            acc1 =
+              item
+              |> Map.get(:subs, [])
+              |> List.wrap()
+              |> Enum.reduce(acc, fn
+                %{event: ev}, a -> add_entering_event_oid(ev, objects, a)
+                _, a -> a
+              end)
+
+            item
+            |> Map.get(:done, [])
+            |> List.wrap()
+            |> Enum.reduce(acc1, &add_entering_event_oid(&1, objects, &2))
+
+          _ ->
+            acc
+        end
+      end)
+
+    Enum.reverse(oids_rev)
+  end
+
+  defp entering_battlefield_oids(_), do: []
+
+  defp add_entering_event_oid(
+         %Preme.Events.MoveZone{object_id: oid, to: :battlefield} = ev,
+         objects,
+         {list, seen} = acc
+       )
+       when is_integer(oid) do
+    if Preme.Events.MoveZone.meta(ev, :face_down?, false) or
+         not Map.has_key?(objects, oid) or MapSet.member?(seen, oid),
+       do: acc,
+       else: {[oid | list], MapSet.put(seen, oid)}
+  end
+
+  defp add_entering_event_oid(
+         %Preme.Events.PlayLand{object_id: oid, move: nil},
+         objects,
+         {list, seen} = acc
+       )
+       when is_integer(oid) do
+    if not Map.has_key?(objects, oid) or MapSet.member?(seen, oid),
+      do: acc,
+      else: {[oid | list], MapSet.put(seen, oid)}
+  end
+
+  defp add_entering_event_oid(
+         %Preme.Events.PlayLand{object_id: oid, move: %Preme.Events.MoveZone{to: :battlefield}},
+         objects,
+         {list, seen} = acc
+       )
+       when is_integer(oid) do
+    if not Map.has_key?(objects, oid) or MapSet.member?(seen, oid),
+      do: acc,
+      else: {[oid | list], MapSet.put(seen, oid)}
+  end
+
+  defp add_entering_event_oid(_, _, acc), do: acc
+
+  defp object_visible?(st, rules, entering_set, pid, oid) when is_integer(oid) do
+    case Map.fetch(st.objects, oid) do
+      {:ok, %Preme.GameObject{kind: :ability, zone: :stack}} ->
+        true
+
+      {:ok,
+       %Preme.GameObject{
+         zone: :exile,
+         face_down?: true,
+         owner_id: owner,
+         meta: %{face_down_kind: :foretold}
+       }} ->
+        MapSet.member?(entering_set, oid) or owner == pid
+
+      {:ok, %Preme.GameObject{zone: :exile, face_down?: true}} ->
+        MapSet.member?(entering_set, oid)
+
+      {:ok, %Preme.GameObject{zone: zone}} ->
+        cond do
+          MapSet.member?(entering_set, oid) ->
+            true
+
+          match?({:hand, _}, zone) ->
+            elem(zone, 1) == pid
+
+          match?({:library, _}, zone) ->
+            owner = elem(zone, 1)
+            top = Preme.Zones.top(st, zone)
+
+            top == oid and Map.get(st.frozen_library_tops, owner, top) == top and
+              MapSet.member?(Preme.RuleEffects.top_of_library_viewers(rules, owner), pid)
+
+          true ->
+            Preme.Zones.public?(zone)
+        end
+
+      :error ->
+        false
+    end
+  end
+
+  defp object_visible?(_, _, _, _, _), do: false
 
   @doc false
   def stack_links(st, ids) do
@@ -417,18 +649,104 @@ defmodule PremeMl.RowVerifier do
   defp question_source(kind, _) when kind in [:priority, :mulligan_decision, :mulligan_bottom],
     do: nil
 
-  defp question_source(_, st) do
-    %{options: opts, continuation: {_, _, data}} = st.pending_prompt
-    ctx = Map.get(data, :ctx) || %{}
+  defp question_source(_, %{pending_prompt: nil}), do: nil
 
-    opts[:spell_id] || opts[:ability_stack_id] || data[:spell_id] ||
-      get_in(data, [:cast_ctx, :spell_id]) ||
-      data[:stack_oid] || get_in(data, [:act_ctx, :stack_oid]) ||
-      get_in(data, [:pay_ctx, :stack_oid]) ||
-      ctx[:stack_object_id] || ctx[:source_object_id] || opts[:source_object_id] ||
-      data[:source_oid] ||
-      Map.get(data[:trigger] || %{}, :source_object_id)
+  defp question_source(_, st) do
+    %{kind: pkind, options: opts, continuation: cont} = st.pending_prompt
+
+    case cont do
+      {Preme.Stack, _, data} when is_map(data) ->
+        stack_oid =
+          opts[:spell_id] || opts[:ability_stack_id] || data[:spell_id] ||
+            get_in(data, [:cast_ctx, :spell_id]) || data[:stack_oid] ||
+            get_in(data, [:act_ctx, :stack_oid]) || get_in(data, [:pay_ctx, :stack_oid])
+
+        if is_integer(stack_oid) do
+          stack_oid
+        else
+          opts[:source_object_id] || data[:source_oid] ||
+            get_in(data, [:mana_ctx, :source_oid]) || get_in(data, [:pay_ctx, :source_oid])
+        end
+
+      {Preme.Triggers, _, %{trigger: trig}} when is_map(trig) ->
+        Map.get(trig, :source_object_id)
+
+      {mod, _, data}
+      when mod in [Preme.Effects.VM, Preme.Effects.LibraryActions, Preme.Effects.EachPlayer] and
+             is_map(data) ->
+        ctx = Map.get(data, :ctx) || %{}
+
+        stack_oid =
+          Map.get(ctx, :stack_object_id) ||
+            case Map.get(data, :on_complete) do
+              {Preme.Stack, fun, %{stack_oid: oid}}
+              when fun in [:finish_resolve_spell, :finish_resolve_ability] and is_integer(oid) ->
+                oid
+
+              _ ->
+                nil
+            end
+
+        cond do
+          is_integer(stack_oid) and match?(%Preme.GameObject{zone: :stack}, st.objects[stack_oid]) ->
+            stack_oid
+
+          is_integer(Map.get(ctx, :source_object_id)) ->
+            ctx.source_object_id
+
+          true ->
+            nil
+        end
+
+      {Preme.EventPipeline, :handle_replacement_choice, data} when is_map(data) ->
+        case pkind do
+          :choose_prevention_split ->
+            get_in(opts, [:shield, :source_object_id])
+
+          :choose_replacement ->
+            pending_replacement_oid(data, true)
+
+          _ ->
+            opts[:object_id] || opts[:aura_object_id] || pending_replacement_oid(data, false)
+        end
+
+      _ ->
+        nil
+    end
   end
+
+  defp pending_replacement_oid(%{plan: %{items: items, pending: idx}}, bf_only?)
+       when is_map(items) do
+    case Map.get(items, idx) do
+      %{subs: [%{event: ev} | _]} -> replacement_event_oid(ev, bf_only?)
+      _ -> nil
+    end
+  end
+
+  defp pending_replacement_oid(_, _), do: nil
+
+  defp replacement_event_oid(%Preme.Events.MoveZone{object_id: oid, to: :battlefield}, true)
+       when is_integer(oid),
+       do: oid
+
+  defp replacement_event_oid(%Preme.Events.MoveZone{object_id: oid}, false) when is_integer(oid),
+    do: oid
+
+  defp replacement_event_oid(%Preme.Events.PlayLand{object_id: oid, move: nil}, true)
+       when is_integer(oid),
+       do: oid
+
+  defp replacement_event_oid(
+         %Preme.Events.PlayLand{object_id: oid, move: %Preme.Events.MoveZone{to: :battlefield}},
+         true
+       )
+       when is_integer(oid),
+       do: oid
+
+  defp replacement_event_oid(%Preme.Events.PlayLand{object_id: oid}, false) when is_integer(oid),
+    do: oid
+
+  defp replacement_event_oid(_, _), do: nil
 
   defp verify_row!(row, {kind, source, assigned, answer, choices}, st, a, winner, count, store) do
     rq = row.request
@@ -442,10 +760,14 @@ defmodule PremeMl.RowVerifier do
       equal!(:unknown_keys, Map.keys(map) -- allowed, [])
     end
 
-    board!(rq.state, st, a.player_id, store)
+    visible_ids = board!(rq.state, st, a.player_id, store)
     equal!(:step_subcount, row.step_subcount, count)
     equal!(:teacher, row.teacher, :local)
-    equal!(:source, rq.source, if(is_map_key(rq.state.nodes, source), do: source))
+
+    want_source =
+      if is_integer(source) and MapSet.member?(visible_ids, source), do: source, else: nil
+
+    equal!(:source, rq.source, want_source)
     equal!(:assigned, rq.assigned, assigned)
 
     tolerance =
@@ -511,7 +833,11 @@ defmodule PremeMl.RowVerifier do
           kind == :pay_optional_cost and Enum.any?(Map.keys(choices), &(not is_boolean(&1))) ->
             []
 
-          kind == :choose_targets and Enum.any?(Map.keys(choices), &(length(&1) != 1)) ->
+          kind == :choose_targets and
+              Enum.any?(Map.keys(choices), fn
+                [{t, _}] when t in [:object, :player] -> false
+                _ -> true
+              end) ->
             []
 
           kind == :mulligan_bottom ->

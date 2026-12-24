@@ -14,15 +14,15 @@ defmodule PremeMl.RecordingGate do
   alias PremeAgents.Replay
 
   @receipt_version 4
-  @approved_store "c0050e236585921cc405208cc4d5afcbc47f41bb54ee209b72c59ceb813400dd"
+  @approved_store "ef77a58e336043c0a82953f881eaa0c99259bc58cbaa39b76682483c3f279eff"
 
   # Single source of truth for revisions admitted to training datasets.
   @approved_preme_revs [
-    "eeb190d1bee8bdebff73411fef1e9b5924b63c2d"
+    "3278bf9082d850bebc86ecd7774ebfe9dd800f2e"
   ]
 
   @approved_preme_agents_revs [
-    "3e880ab0ef12300a9843373a8d6d522b225a80e3"
+    "6c6f3777160bae4eb7ed0798bef1f12e64463450"
   ]
 
   @spec receipt_version() :: pos_integer()

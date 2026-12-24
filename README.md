@@ -5,7 +5,7 @@ The standalone `native/` project encodes visible state, card abilities and legal
 `PremeMl.NativeNN` contains the trainer, runtime, search and expert iteration.
 
 First set `PREME_PATH` and `PREME_AGENTS_PATH` to clean checkouts of preme
-at `eeb190d` and preme-agents at `3e880ab`. The published dependency defaults
+at `3278bf9` and preme-agents at `6c6f377`. The published dependency defaults
 cannot certify recordings. Run `mix deps.get` and `mix test` here and separately
 in `native/`. Run `mix preme_ml.playtest --demo --pairs 4` for heuristic deck testing.
 See [recording verification](docs/RECORDING_VERIFICATION.md) before using recordings.

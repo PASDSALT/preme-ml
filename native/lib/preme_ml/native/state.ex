@@ -22,7 +22,7 @@ defmodule PremeMl.Native.State do
     echo? cumulative_upkeep? megamorph? station?)a
 
   @prompt_fields ~w(min max count min_targets max_targets optional? has_x?
-    face_down_count)a
+    face_down_count earlier_choices)a
 
   def build(view, _events, store) do
     me = view.viewer_id
@@ -217,6 +217,13 @@ defmodule PremeMl.Native.State do
 
     live = for %{kind: :mana} <- c[:abilities] || [], do: %{kind: :mana}
     stack = Map.take(c[:stack_info] || %{}, [:kind, :ability_id, :x_value, :hybrid_choice])
-    Map.merge(Map.take(c, @fields), %{abilities: live, printed: printed, stack: stack})
+
+    base =
+      case Map.take(c, @fields) do
+        %{keywords: kws} = m when is_list(kws) -> %{m | keywords: Enum.sort(kws)}
+        m -> m
+      end
+
+    Map.merge(base, %{abilities: live, printed: printed, stack: stack})
   end
 end

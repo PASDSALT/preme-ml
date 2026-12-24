@@ -441,24 +441,22 @@ defmodule PremeMl.NativeV2Test do
     {:ok, g} = Playout.step(g, :a, {:respond, g.pending_prompt.id, :keep}, store)
     {:ok, g} = Playout.step(g, :b, {:respond, g.pending_prompt.id, :keep}, store)
 
-    # World.sample preserves opponent hand cards pinned by a Duress-style :choose_objects prompt
+    # World.sample preserves opponent hand cards pinned by a real P6 EachPlayer.RevealHand prompt
     opp_hand = g.zones[{:hand, :b}]
-    [revealed_oid | _] = opp_hand
 
-    fake_prompt = %Preme.Prompt{
-      id: 999,
-      kind: :choose_objects,
-      player_id: :a,
-      message: "Choose a card",
-      continuation: {Preme.Effects.LibraryActions, :handle_reveal_discard_choice, %{}},
-      options: %{revealed_hand: [revealed_oid], candidates: [revealed_oid]}
-    }
+    {:awaiting_input, :a, reveal_prompt, g_prompt, _} =
+      Preme.Effects.VM.run(
+        g,
+        {:reveal_hand_and_choose_discard, :controller, :each_opponent, :card},
+        %{controller_id: :a}
+      )
 
-    g_prompt = %{g | pending_prompt: fake_prompt}
+    assert reveal_prompt.kind == :choose_objects
+    assert Enum.sort(reveal_prompt.options.revealed_hand) == Enum.sort(opp_hand)
 
     for s <- 1..5 do
       assert {:ok, sampled} = World.sample_safe(g_prompt, :a, s)
-      assert revealed_oid in sampled.zones[{:hand, :b}]
+      assert Enum.sort(sampled.zones[{:hand, :b}]) == Enum.sort(opp_hand)
     end
 
     # Sampling when the OTHER seat owns a non-combat prompt returns {:error, :other_player_choice}

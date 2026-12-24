@@ -274,17 +274,37 @@ defmodule PremeMl.NativeTest do
     assert_received :order_triggers
   end
 
-  test "suspended prompts prevent world sampling" do
-    {_store, ds} = decks()
+  test "batched private EachPlayer choices and unknown continuations prevent world sampling" do
+    {store, ds} = decks()
 
     {:awaiting_input, pid, prompt, g, _} =
       Preme.Engine.new_game(%{turn_order: [:a, :b], decks: ds, seed: 6})
 
-    suspended = %{g | suspended_prompts: [prompt]}
-    assert {:error, :suspended_prompts} = Native.World.sample_safe(suspended, pid, 123)
+    {:ok, g} = Native.Playout.step(g, pid, {:respond, prompt.id, :a}, store)
 
-    assert_raise ArgumentError, ~r/:suspended_prompts/, fn ->
-      Native.World.sample(suspended, pid, 123)
+    {:awaiting_input, :a, _disc_prompt, g_disc, _} =
+      Preme.Effects.VM.run(g, {:discard_cards, :each_player, 1}, %{controller_id: :a})
+
+    assert {:error, :batched_private_choices} = Native.World.sample_safe(g_disc, :a, 123)
+
+    assert_raise ArgumentError, ~r/:batched_private_choices/, fn ->
+      Native.World.sample(g_disc, :a, 123)
+    end
+
+    bad_prompt = %Preme.Prompt{
+      id: 999,
+      kind: :choose_objects,
+      player_id: :a,
+      message: "Unknown continuation",
+      continuation: {__MODULE__, :unknown_continuation, %{}},
+      options: %{candidates: []}
+    }
+
+    bad_state = %{g | pending_prompt: bad_prompt}
+    assert {:error, :incompatible_checkpoint} = Native.World.sample_safe(bad_state, :a, 123)
+
+    assert_raise ArgumentError, ~r/:incompatible_checkpoint/, fn ->
+      Native.World.sample(bad_state, :a, 123)
     end
   end
 
