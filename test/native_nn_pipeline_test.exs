@@ -177,7 +177,8 @@ defmodule PremeMl.NativeNNPipelineTest do
         search_horizon: 4,
         epochs: 2,
         batch_size: 8,
-        eval_pairs: 1,
+        eval_pairs_total: 5,
+        eval_max_turns: 10,
         max_concurrency: 2
       )
 
@@ -190,10 +191,10 @@ defmodule PremeMl.NativeNNPipelineTest do
     assert is_integer(report.self_play.unsearched)
     assert is_integer(report.self_play.rollout_errors)
     assert is_integer(report.self_play.search_single_survivor)
-    assert report.refused_bundle == nil
+    assert report.promoted? == is_nil(report.refused_bundle)
     assert report.train_rows > 0
-    assert Map.has_key?(report.eval, :vs_prev_pct)
-    assert Map.has_key?(report.eval, :vs_heur_pct)
+    assert report.eval.matches.head.games_scheduled == 10
+    assert report.eval.matches.candidate.games_scheduled == 10
   end
 
   test "TeacherBridge symmetrizes CoordinatedDecision-deduped identical creatures" do
@@ -342,8 +343,6 @@ defmodule PremeMl.NativeNNPipelineTest do
   @tag :tmp_dir
   test "Match.mirror_arena reports crashed/cut-off games separately, ignores legacy crashed 0.5 pts, and ExpertIteration refuses promotion",
        %{tmp_dir: dir} do
-    import ExUnit.CaptureIO
-
     land = %CardDefinition{
       oracle_id: "crash-l",
       name: "Island",
@@ -495,93 +494,107 @@ defmodule PremeMl.NativeNNPipelineTest do
     assert [%{game_status: :crashed, game_id: "synthetic-mirror-p1-a"}] = resumed.failures
 
     # ExpertIteration must NOT promote when eval arena has 0 finished games, and keeps refused_bundle
-    bundle0 = Trainer.init_bundle(preset: :tiny, seed: 73)
+    bundle0 = Trainer.init_bundle(preset: :tiny, seed: 91)
 
-    warn_out =
-      capture_io(fn ->
-        res =
-          ExpertIteration.run(ok_store, ok_matchups,
-            init_bundle: bundle0,
-            generations: 1,
-            games_per_matchup: 1,
-            search_positions: 2,
-            search_worlds: 2,
-            search_horizon: 3,
-            epochs: 1,
-            batch_size: 8,
-            eval_pairs: 1,
-            eval_max_turns: 1,
-            max_concurrency: 1
-          )
-
-        send(self(), {:exit_res, res})
-      end)
-
-    assert_receive {:exit_res, exit_res}
-    assert [rep] = exit_res.reports
-    assert rep.promoted? == false
-    assert {:eval_arena_incomplete, details} = rep.promotion_reason
-    assert details.vs_prev_games == 0
-    assert details.vs_prev_cutoff == 2
-    assert details.vs_heur_cutoff == 2
-    assert rep.eval.arena_clean? == false
-    assert rep.eval.vs_prev_pct == nil
-    assert rep.refused_bundle != nil
-    assert exit_res.bundle == bundle0
-    assert warn_out =~ "[WARN] [ExpertIteration] Generation 1 NOT promoted"
-
-    # Promotion rule: cut-offs with finished games do NOT block; failures DO block and preserve refused_bundle
-    next_b = Trainer.init_bundle(preset: :tiny, seed: 74)
-
-    {prom_cut, reason_cut, cur_cut, _lg_cut, ref_cut} =
-      ExpertIteration.decide_promotion(
-        1,
-        %{
-          arena_clean?: true,
-          vs_prev_failed: 0,
-          vs_prev_games: 55,
-          vs_prev_cutoff: 1,
-          vs_heur_failed: 0,
-          vs_heur_games: 55,
-          vs_heur_cutoff: 1
-        },
-        next_b,
-        bundle0,
-        [bundle0],
-        1
+    res =
+      ExpertIteration.run(ok_store, ok_matchups,
+        init_bundle: bundle0,
+        generations: 1,
+        games_per_matchup: 1,
+        search_positions: 0,
+        search_worlds: 2,
+        search_horizon: 3,
+        epochs: 1,
+        batch_size: 8,
+        eval_pairs_total: 5,
+        eval_max_turns: 1,
+        max_concurrency: 1
       )
 
-    assert prom_cut == true
-    assert reason_cut == :eval_clean
-    assert cur_cut == next_b
-    assert ref_cut == nil
+    assert [rep] = res.reports
+    refute rep.promoted?
+    assert rep.promotion_reason == :incomplete_pairs
 
-    {prom_fail, {:eval_arena_incomplete, _}, cur_fail, _lg_fail, ref_fail} =
-      ExpertIteration.decide_promotion(
-        1,
-        %{
-          arena_clean?: false,
-          vs_prev_failed: 1,
-          vs_prev_games: 55,
-          vs_prev_cutoff: 0,
-          vs_heur_failed: 0,
-          vs_heur_games: 56,
-          vs_heur_cutoff: 0
-        },
-        next_b,
-        bundle0,
-        [bundle0],
-        1
-      )
-
-    assert prom_fail == false
-    assert cur_fail == bundle0
-    assert ref_fail == next_b
-
-    # Missing :arena_clean? key raises instead of silently defaulting to promotion
-    assert_raise KeyError, fn ->
-      ExpertIteration.decide_promotion(1, %{}, next_b, bundle0, [bundle0], 1)
+    for {_, match} <- rep.eval.matches do
+      assert match.games == 0
+      assert match.cutoff == 10
     end
+
+    assert rep.refused_bundle != nil
+    assert res.bundle == bundle0
+  end
+
+  @tag timeout: 180_000
+  test "only promoted bundles play as current in the next generation and enter the league" do
+    {store, matchups} = synthetic_suite()
+    initial = Trainer.init_bundle(preset: :tiny, seed: 91)
+
+    opts = [
+      init_bundle: initial,
+      generations: 2,
+      games_per_matchup: 1,
+      search_positions: 0,
+      search_worlds: 2,
+      search_horizon: 3,
+      epochs: 1,
+      batch_size: 8,
+      eval_pairs_total: 5,
+      max_concurrency: 1
+    ]
+
+    for win <- [false, true] do
+      arena = fn ^store, ^matchups, left, right, options ->
+        assert options[:pairs] == 5
+
+        if right == :teacher do
+          send(self(), {:teacher, left.bundle, options})
+        else
+          send(self(), {:head, left.bundle, right.bundle})
+        end
+
+        scores =
+          for i <- 1..5,
+              do: %{
+                id: "synthetic-mirror",
+                seed: options[:base_seed] + i,
+                points: if(win, do: 2, else: 0)
+              }
+
+        %{
+          games_failed: 0,
+          pair_scores: scores,
+          pairs_ahead: if(win, do: 5, else: 0),
+          pairs_behind: if(win, do: 0, else: 5)
+        }
+      end
+
+      result = ExpertIteration.run(store, matchups, opts, arena)
+
+      expected =
+        Enum.reduce(result.reports, [initial], fn report, [current | _] = league ->
+          assert_receive {:head, next, ^current}
+          refute next == current
+          assert_receive {:teacher, ^next, options}
+          assert_receive {:teacher, ^current, ^options}
+          assert report.promoted? == win
+          assert report.refused_bundle == if(win, do: nil, else: next)
+          if win, do: [next | league], else: league
+        end)
+
+      assert result.league == expected
+      assert result.bundle == hd(expected)
+    end
+
+    no_eval = fn _, _, _, _, _ -> flunk("evaluated without training") end
+    empty_opts = [max_buffer_gens: 0, generations: 1] ++ Keyword.delete(opts, :eval_pairs_total)
+    empty = ExpertIteration.run(store, matchups, empty_opts, no_eval)
+    assert [%{promotion_reason: :nothing_trained, promoted?: false} = report] = empty.reports
+
+    assert %{scheduled: 140, min_completion: 0.9, promotion_alpha: 0.05, max_heuristic_drop: 5} =
+             report.eval.limits
+
+    assert empty.league == [initial]
+    assert empty.bundle == initial
   end
 
   test "Search.label_recording and ExpertIteration.sample_true_opp_value_rows reject whole game on replay divergence" do

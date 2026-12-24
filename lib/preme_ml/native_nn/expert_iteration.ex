@@ -18,6 +18,9 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     5. Updates `(π_{g+1}, V_{g+1})` jointly on a rolling replay buffer (with
        optional clean teacher anchor rows to prevent drift) and evaluates against
        the previous generation and `Heuristic` on disjoint mirror-paired seeds.
+       Promote only with zero failures, 90% complete pairs in each match and
+       shared heuristic deals, a one-sided paired sign win over the incumbent
+       (p ≤ 0.05), and at most a 5 percentage point loss on those shared deals.
   """
 
   alias Preme.{CardStore, Engine, Projection}
@@ -41,7 +44,10 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     * `:explore_eps` — early-turn Gumbel exploration noise during self-play (default `0.25`)
     * `:anchor_rows` — checked batch directory for teacher rows mixed into each generation's training set
     * `:val_rows` — checked batch directory for held-out validation rows for epoch selection & logging
-    * `:eval_pairs` — mirror-paired eval deals per matchup vs prev gen & Heuristic (default `1`, `0` to skip)
+    * `:eval_pairs_total` — pairs per comparison (default 140, minimum 5), rounded up evenly across matchups
+    * `:min_completion` — minimum fraction of complete pairs (default 0.90)
+    * `:promotion_alpha` — one-sided significance level (default 0.05)
+    * `:max_heuristic_drop` — allowed score loss in percentage points (default 5)
     * `:train_base_seed` — disjoint seed base for self-play (default `82_000_000`)
     * `:eval_base_seed` — disjoint seed base for evaluation gates (default `88_000_000`)
     * `:max_buffer_gens` — rolling buffer window in generations (default `3`)
@@ -50,6 +56,12 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     * `:log_fn` — callback receiving per-generation report map
   """
   def run(store, matchups, opts \\ []) when is_list(matchups) and matchups != [] do
+    run(store, matchups, opts, &play_match/5)
+  end
+
+  @doc false
+  def run(store, matchups, opts, arena) do
+    limits = promotion_limits(opts, length(matchups))
     bundle0 = Keyword.get_lazy(opts, :init_bundle, fn -> Trainer.init_bundle(opts) end)
     generations = Keyword.get(opts, :generations, 2)
     games_per_m = Keyword.get(opts, :games_per_matchup, 2)
@@ -73,7 +85,6 @@ defmodule PremeMl.NativeNN.ExpertIteration do
         _ -> raise ArgumentError, "expected checked batch directory for val_rows"
       end
 
-    eval_pairs = Keyword.get(opts, :eval_pairs, 1)
     train_seed_base = Keyword.get(opts, :train_base_seed, 82_000_000)
     eval_seed_base = Keyword.get(opts, :eval_base_seed, 88_000_000)
     max_buf = Keyword.get(opts, :max_buffer_gens, 3)
@@ -181,7 +192,7 @@ defmodule PremeMl.NativeNN.ExpertIteration do
         # 4. Disjoint evaluation gate vs previous gen & Heuristic
         eval_report =
           try do
-            if eval_pairs > 0 do
+            if train_rows != [] do
               raw_next =
                 Runtime.compile(next_bundle, compiler: compiler, value_bundle: value_bundle)
 
@@ -196,78 +207,39 @@ defmodule PremeMl.NativeNN.ExpertIteration do
               try do
                 seed_g = eval_seed_base + gen * 50_000
 
-                vs_prev =
-                  Match.mirror_arena(
-                    store,
-                    matchups,
-                    Runtime.seat(rt_next),
-                    Runtime.seat(rt_cur),
-                    pairs: eval_pairs,
-                    base_seed: seed_g,
-                    max_turns: eval_max_turns,
-                    max_concurrency: concurrency
-                  )
+                common = [
+                  pairs: limits.per_matchup,
+                  max_turns: eval_max_turns,
+                  max_concurrency: concurrency
+                ]
 
-                vs_heur =
-                  Match.mirror_arena(
-                    store,
-                    matchups,
-                    Runtime.seat(rt_next),
-                    Native.seat(:teacher),
-                    pairs: eval_pairs,
-                    base_seed: seed_g + 25_000,
-                    max_turns: eval_max_turns,
-                    max_concurrency: concurrency
-                  )
+                heuristic = [base_seed: seed_g + 25_000] ++ common
 
-                arena_clean? =
-                  vs_prev.games_failed == 0 and vs_heur.games_failed == 0 and vs_prev.games > 0 and
-                    vs_heur.games > 0
-
-                if vs_prev.cutoff > 0 or vs_heur.cutoff > 0 do
-                  IO.puts(
-                    "[INFO] [ExpertIteration] Generation #{gen} eval cutoffs: vs_prev=#{vs_prev.cutoff}, vs_heur=#{vs_heur.cutoff}"
-                  )
-                end
-
-                %{
-                  vs_prev_pct: vs_prev.score_pct,
-                  vs_prev_wld: {vs_prev.wins, vs_prev.losses, vs_prev.draws},
-                  vs_prev_p: vs_prev.exact_p,
-                  vs_prev_games: vs_prev.games,
-                  vs_prev_failed: vs_prev.games_failed,
-                  vs_prev_crashed: vs_prev.crashed,
-                  vs_prev_stalled: vs_prev.stalled,
-                  vs_prev_cutoff: vs_prev.cutoff,
-                  vs_prev_failures: vs_prev.failures,
-                  vs_heur_pct: vs_heur.score_pct,
-                  vs_heur_wld: {vs_heur.wins, vs_heur.losses, vs_heur.draws},
-                  vs_heur_games: vs_heur.games,
-                  vs_heur_failed: vs_heur.games_failed,
-                  vs_heur_crashed: vs_heur.crashed,
-                  vs_heur_stalled: vs_heur.stalled,
-                  vs_heur_cutoff: vs_heur.cutoff,
-                  vs_heur_failures: vs_heur.failures,
-                  arena_clean?: arena_clean?
+                matches = %{
+                  head: arena.(store, matchups, rt_next, rt_cur, [base_seed: seed_g] ++ common),
+                  candidate: arena.(store, matchups, rt_next, :teacher, heuristic),
+                  incumbent: arena.(store, matchups, rt_cur, :teacher, heuristic)
                 }
+
+                decide_promotion(matches, limits)
               after
                 if batch_inference?, do: BatchServer.stop_runtime(rt_next)
               end
             else
-              %{}
+              %{promoted?: false, reason: :nothing_trained, limits: limits}
             end
           after
             if batch_inference?, do: BatchServer.stop_runtime(rt_cur)
           end
 
-        {promoted?, promotion_reason, chosen_current, chosen_league, refused_bundle} =
-          decide_promotion(eval_pairs, eval_report, next_bundle, st.current, st.league, gen)
+        promoted? = eval_report.promoted?
+        chosen_league = if promoted?, do: Enum.take([next_bundle | st.league], 4), else: st.league
 
         report = %{
           generation: gen,
           promoted?: promoted?,
-          promotion_reason: promotion_reason,
-          refused_bundle: refused_bundle,
+          promotion_reason: eval_report.reason,
+          refused_bundle: if(not promoted? and train_rows != [], do: next_bundle),
           self_play: sp_stats,
           train_rows: length(train_rows),
           extra_value_rows: length(extra_v),
@@ -278,7 +250,7 @@ defmodule PremeMl.NativeNN.ExpertIteration do
         log_fn.(report)
 
         %{
-          current: chosen_current,
+          current: hd(chosen_league),
           league: chosen_league,
           buffer_rows: next_buf_rows,
           buffer_extra_v: next_buf_ev,
@@ -896,30 +868,98 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     end
   end
 
+  defp play_match(store, matchups, left, right, opts) do
+    opponent = if right == :teacher, do: Native.seat(:teacher), else: Runtime.seat(right)
+    Match.mirror_arena(store, matchups, Runtime.seat(left), opponent, opts)
+  end
+
+  defp promotion_limits(opts, count) do
+    if Keyword.has_key?(opts, :eval_pairs), do: raise(ArgumentError, "use eval_pairs_total")
+    total = Keyword.get(opts, :eval_pairs_total, 140)
+    completion = Keyword.get(opts, :min_completion, 0.90)
+    alpha = Keyword.get(opts, :promotion_alpha, 0.05)
+    drop = Keyword.get(opts, :max_heuristic_drop, 5)
+
+    unless is_integer(total) and total >= 5,
+      do: raise(ArgumentError, "eval_pairs_total must be an integer >= 5")
+
+    unless is_number(completion) and completion > 0 and completion <= 1,
+      do: raise(ArgumentError, "min_completion must be in (0,1]")
+
+    unless is_number(alpha) and alpha > 0 and alpha < 1,
+      do: raise(ArgumentError, "promotion_alpha must be in (0,1)")
+
+    unless is_number(drop) and drop >= 0 and drop <= 100,
+      do: raise(ArgumentError, "max_heuristic_drop must be in [0,100]")
+
+    per = div(total + count - 1, count)
+
+    if :math.pow(0.5, per * count) > alpha,
+      do: raise(ArgumentError, "too few pairs for promotion_alpha")
+
+    %{
+      eval_pairs_total: total,
+      per_matchup: per,
+      scheduled: per * count,
+      min_completion: completion,
+      promotion_alpha: alpha,
+      max_heuristic_drop: drop
+    }
+  end
+
   @doc false
-  def decide_promotion(eval_pairs, eval_report, next_bundle, current_bundle, league, gen) do
-    cond do
-      eval_pairs == 0 ->
-        {true, :eval_skipped, next_bundle, Enum.take([next_bundle | league], 4), nil}
+  def decide_promotion(
+        %{head: head, candidate: candidate, incumbent: incumbent} = matches,
+        limits
+      ) do
+    baseline = Map.new(incumbent.pair_scores, &{{&1.id, &1.seed}, &1.points})
 
-      eval_report.arena_clean? ->
-        {true, :eval_clean, next_bundle, Enum.take([next_bundle | league], 4), nil}
+    shared =
+      for row <- candidate.pair_scores,
+          {:ok, points} <- [Map.fetch(baseline, {row.id, row.seed})],
+          do: {row.points, points}
 
-      true ->
-        reason =
-          {:eval_arena_incomplete,
-           %{
-             vs_prev_failed: eval_report.vs_prev_failed,
-             vs_prev_games: eval_report.vs_prev_games,
-             vs_prev_cutoff: eval_report.vs_prev_cutoff,
-             vs_heur_failed: eval_report.vs_heur_failed,
-             vs_heur_games: eval_report.vs_heur_games,
-             vs_heur_cutoff: eval_report.vs_heur_cutoff
-           }}
+    n = length(shared)
+    candidate_points = Enum.sum_by(shared, &elem(&1, 0))
+    incumbent_points = Enum.sum_by(shared, &elem(&1, 1))
+    pct = fn points -> if n > 0, do: points * 50 / n end
+    drop = pct.(incumbent_points - candidate_points)
+    p = Match.one_sided_sign_p(head.pairs_ahead, head.pairs_behind)
+    completed = Map.new(matches, fn {key, match} -> {key, length(match.pair_scores)} end)
 
-        IO.puts("[WARN] [ExpertIteration] Generation #{gen} NOT promoted: #{inspect(reason)}")
-        {false, reason, current_bundle, league, next_bundle}
-    end
+    reason =
+      cond do
+        Enum.any?(matches, fn {_, m} -> m.games_failed > 0 end) ->
+          :failed_games
+
+        Enum.any?(completed, fn {_, count} -> count / limits.scheduled < limits.min_completion end) ->
+          :incomplete_pairs
+
+        n / limits.scheduled < limits.min_completion ->
+          :insufficient_shared_pairs
+
+        head.pairs_ahead <= head.pairs_behind or p > limits.promotion_alpha ->
+          :no_significant_win
+
+        drop > limits.max_heuristic_drop ->
+          :heuristic_regression
+
+        true ->
+          :promoted
+      end
+
+    %{
+      promoted?: reason == :promoted,
+      reason: reason,
+      limits: limits,
+      matches: Map.new(matches, fn {k, m} -> {k, Map.delete(m, :pair_scores)} end),
+      completed: completed,
+      shared_pairs: n,
+      candidate_pct: pct.(candidate_points),
+      incumbent_pct: pct.(incumbent_points),
+      drop: drop,
+      one_sided_p: p
+    }
   end
 
   defp clamp(v, lo, hi), do: v |> max(lo) |> min(hi)

@@ -152,15 +152,20 @@ defmodule PremeMl.NativeNN.Match do
 
   @doc "Exact two-sided binomial sign test p-value for `ahead` vs `behind` decisive pairs."
   def exact_sign_p(ahead, behind) do
-    n = ahead + behind
+    min(1.0, 2 * one_sided_sign_p(max(ahead, behind), min(ahead, behind)))
+  end
 
-    if n == 0 do
-      1.0
-    else
-      k = min(ahead, behind)
-      tail = Enum.sum(for i <- 0..k, do: comb(n, i)) / :math.pow(2, n)
-      min(1.0, 2.0 * tail)
-    end
+  @doc "Probability of at least this many ahead pairs under a fair coin, excluding ties."
+  def one_sided_sign_p(ahead, behind) do
+    n = ahead + behind
+    # Sum C(n, 0)..C(n, behind) with integer arithmetic.
+    {_, tail} =
+      Enum.reduce(1..behind//1, {1, 1}, fn i, {term, sum} ->
+        next = div(term * (n - i + 1), i)
+        {next, sum + next}
+      end)
+
+    tail / Integer.pow(2, n)
   end
 
   # --- Search-Capable Session + Auto Driver ---
@@ -926,22 +931,14 @@ defmodule PremeMl.NativeNN.Match do
     finished_by_pair = Enum.group_by(finished, &{&1.id, &1.seed})
     scheduled_pairs = jobs |> Enum.map(&{&1.matchup_id, &1.seed}) |> Enum.uniq()
 
-    {ahead, behind, tied, incomplete_pairs} =
-      Enum.reduce(scheduled_pairs, {0, 0, 0, 0}, fn pair_key, {a, b, t, inc} ->
-        case Map.get(finished_by_pair, pair_key, []) do
-          [r1, r2] ->
-            s = r1.pts + r2.pts
+    pair_scores =
+      for {{id, seed}, [a, b]} <- finished_by_pair,
+          do: %{id: id, seed: seed, points: a.pts + b.pts}
 
-            cond do
-              s > 1.0 -> {a + 1, b, t, inc}
-              s < 1.0 -> {a, b + 1, t, inc}
-              true -> {a, b, t + 1, inc}
-            end
-
-          _ ->
-            {a, b, t, inc + 1}
-        end
-      end)
+    ahead = Enum.count(pair_scores, &(&1.points > 1))
+    behind = Enum.count(pair_scores, &(&1.points < 1))
+    tied = length(pair_scores) - ahead - behind
+    incomplete_pairs = length(scheduled_pairs) - length(pair_scores)
 
     finished_by_m = Enum.group_by(finished, & &1.id)
     cutoff_by_m = Enum.group_by(cutoff_rows, & &1.id)
@@ -1005,6 +1002,7 @@ defmodule PremeMl.NativeNN.Match do
       cutoff: cutoff,
       games_failed: games_failed,
       score_pct: if(total > 0, do: Float.round(pts * 100 / total, 2), else: nil),
+      pair_scores: pair_scores,
       pairs_ahead: ahead,
       pairs_behind: behind,
       pairs_tied: tied,
@@ -1018,14 +1016,5 @@ defmodule PremeMl.NativeNN.Match do
       rollout_errors: Enum.sum_by(results, &Map.get(&1, :rollout_errors, 0)),
       ledger: ledger_summary
     }
-  end
-
-  defp comb(n, k) when k < 0 or k > n, do: 0
-  defp comb(_n, 0), do: 1
-  defp comb(n, n), do: 1
-
-  defp comb(n, k) do
-    k = min(k, n - k)
-    Enum.reduce(1..k, 1, fn i, acc -> div(acc * (n - i + 1), i) end)
   end
 end
