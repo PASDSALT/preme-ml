@@ -59,7 +59,7 @@ defmodule PremeMl.RowVerifier do
               end
 
             expected =
-              labels(@kinds[d.kind], hd(d.prompt_requests), answer, st, a.player_id)
+              labels(@kinds[d.kind], hd(d.prompt_requests), answer, st, a.player_id, store)
 
             Enum.reduce(expected, left, fn label, rest ->
               case rest do
@@ -799,7 +799,7 @@ defmodule PremeMl.RowVerifier do
         )
   end
 
-  defp labels(kind, pr, answer, st, player) do
+  defp labels(kind, pr, answer, st, player, store) do
     case Map.values(pr.answers) do
       [%{"noul" => p}] ->
         choices =
@@ -828,7 +828,7 @@ defmodule PremeMl.RowVerifier do
 
         cond do
           kind in [:declare_attackers, :declare_blockers] ->
-            combat(kind, st, answer, pairs)
+            combat(kind, st, answer, pairs, store)
 
           kind == :pay_optional_cost and Enum.any?(Map.keys(choices), &(not is_boolean(&1))) ->
             []
@@ -849,32 +849,100 @@ defmodule PremeMl.RowVerifier do
     end
   end
 
-  defp combat(kind, st, chosen, pairs) do
+  @grant_provenance_fields ~w(id line text from_object_id from_entity_id from_line from_keyword? granted_timestamp granted? source_object_id source_entity_id)a
+
+  @doc false
+  def combat_groups(st, ids, store) do
+    chars = Preme.Layers.evaluate_all(st)
+    combat_groups_with_chars(st, ids, chars, store)
+  end
+
+  @doc false
+  def combat_labels(kind, st, chosen, pairs, store) do
+    combat(kind, st, chosen, pairs, store)
+  end
+
+  defp combat_groups_with_chars(st, ids, chars, store) do
+    ids
+    |> Enum.group_by(fn id ->
+      attachments =
+        for i <- st.zones[:battlefield],
+            st.objects[i].attached_to == id,
+            do: combat_key(i, st, chars, store)
+
+      {combat_key(id, st, chars, store), Enum.sort(attachments)}
+    end)
+    |> Map.values()
+  end
+
+  defp combat_key(id, st, chars, store) do
+    o = st.objects[id]
+    c = chars[id]
+
+    base =
+      Map.merge(
+        o |> Map.from_struct() |> Map.take(@object_fields),
+        Map.take(
+          c,
+          @object_fields --
+            [:kind, :zone, :owner_id, :tapped?, :counters, :damage_marked, :face_down?]
+        )
+      )
+
+    printed =
+      with false <- o.face_down? or o.kind == :token,
+           name when is_binary(name) <- c.name,
+           {:ok, abs} <- Preme.CardStore.fetch_face_abilities(store, name) do
+        for a <- Preme.IR.mechanical_abilities(abs), is_map(a), do: Map.take(a, @printed_fields)
+      else
+        _ -> []
+      end
+
+    mana =
+      for %{cost: [:tap], effect: effect} = a <- c.abilities,
+          Preme.Characteristics.mana_ability?(a),
+          Preme.Characteristics.functions_in_zone?(a, :battlefield),
+          color <- colors(effect),
+          uniq: true,
+          do: color
+
+    live_abilities =
+      c.abilities
+      |> Enum.reject(&match?(%{kind: :keyword}, &1))
+      |> Enum.map(&normalize_combat_ability/1)
+      |> Enum.sort()
+
+    %{
+      base: base,
+      token?: o.kind == :token,
+      renowned?: Map.get(o.meta, :renowned?, false),
+      printed: printed,
+      keywords: c.keywords |> Enum.map(&keyword/1) |> Enum.uniq() |> Enum.sort(),
+      keyword_spec: Enum.flat_map(c.keywords, &spec/1) |> Enum.sort(),
+      repeatable_mana_colors: Enum.sort(mana),
+      summoning_sick?: Preme.Characteristics.summoning_sick_for?(o, c),
+      live_abilities: live_abilities
+    }
+  end
+
+  defp normalize_combat_ability(ab) when is_map(ab) do
+    cleaned = Map.drop(ab, @grant_provenance_fields)
+
+    case Map.get(cleaned, :statics) do
+      subs when is_list(subs) ->
+        %{cleaned | statics: subs |> Enum.map(&normalize_combat_ability/1) |> Enum.sort()}
+
+      _ ->
+        cleaned
+    end
+  end
+
+  defp normalize_combat_ability(other), do: other
+
+  defp combat(kind, st, chosen, pairs, store) do
     ids = st.pending_prompt.options.candidates
     chars = Preme.Layers.evaluate_all(st)
-
-    key = fn id ->
-      o = st.objects[id]
-
-      {Map.take(o, [
-         :owner_id,
-         :kind,
-         :tapped?,
-         :damage_marked,
-         :counters,
-         :face_down?
-       ]), Map.take(chars[id], [:abilities | @object_fields])}
-    end
-
-    groups =
-      ids
-      |> Enum.group_by(fn id ->
-        attachments =
-          for i <- st.zones[:battlefield], st.objects[i].attached_to == id, do: key.(i)
-
-        {key.(id), Enum.sort(attachments)}
-      end)
-      |> Map.values()
+    groups = combat_groups_with_chars(st, ids, chars, store)
 
     # Compute each conditional from the full original plans. For exchangeable
     # groups the likelihood of a prefix is a ratio of falling factorials.
