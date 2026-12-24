@@ -32,6 +32,40 @@ defmodule PremeMl.NativeNNPipelineTest do
     {store, [{"synthetic-mirror", %{a: deck, b: deck}}]}
   end
 
+  @tag :real_arena
+  @tag :tmp_dir
+  test "promotion arena scores the candidate and sums both seats on each deal", %{tmp_dir: dir} do
+    {store, matchups} = synthetic_suite()
+    opts = [pairs: 5, base_seed: 88_075_000, max_turns: 45, max_concurrency: 1]
+    rt = Trainer.init_bundle(preset: :tiny, seed: 73) |> Runtime.compile()
+    result = ExpertIteration.play_match(store, matchups, rt, :teacher, opts)
+    assert result.losses == 10
+
+    expected =
+      for seed <- 88_075_001..88_075_005, do: %{id: "synthetic-mirror", seed: seed, points: 0.0}
+
+    assert Enum.sort_by(result.pair_scores, & &1.seed) == expected
+
+    teacher = Native.seat(:teacher)
+    mirror = Match.mirror_arena(store, matchups, teacher, teacher, [ledger_dir: dir] ++ opts)
+
+    games =
+      for line <- File.stream!(Path.join(dir, "attempts.jsonl")),
+          %{"event" => "completed", "result" => game} <- [Jason.decode!(line)],
+          into: %{},
+          do: {{game["seed"], game["side"]}, game["pts"]}
+
+    assert length(mirror.pair_scores) == 5
+
+    for %{seed: seed, points: points} <- mirror.pair_scores do
+      assert points == Map.fetch!(games, {seed, "a"}) + Map.fetch!(games, {seed, "b"})
+    end
+
+    assert Enum.any?(mirror.pair_scores, fn %{seed: seed, points: points} ->
+             points == 1.0 and games[{seed, "a"}] != games[{seed, "b"}]
+           end)
+  end
+
   test "TeacherBridge.split_for_deal keeps identical (matchup_id, seed) deals together and populates both splits" do
     splits =
       for seed <- 1..200 do

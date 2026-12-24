@@ -165,7 +165,9 @@ defmodule PremeMl.NativeNN.Match do
         {next, sum + next}
       end)
 
-    tail / Integer.pow(2, n)
+    # Scale both integers before float conversion. 2^1024 would overflow.
+    shift = max(n - 1023, 0)
+    Bitwise.bsr(tail, shift) / Integer.pow(2, n - shift)
   end
 
   # --- Search-Capable Session + Auto Driver ---

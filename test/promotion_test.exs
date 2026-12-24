@@ -28,6 +28,13 @@ defmodule PremeMl.PromotionTest do
     assert Match.exact_sign_p(3, 1) == 10 / 16
   end
 
+  test "large sign tests scale the exact binomial sum before division" do
+    assert_in_delta Match.one_sided_sign_p(600, 424), 2.105661787006681e-8, 1.0e-20
+    assert_in_delta Match.exact_sign_p(600, 424), 4.211323574013362e-8, 1.0e-20
+    assert_in_delta Match.one_sided_sign_p(1000, 1000), 0.5089195055729272, 1.0e-15
+    assert Match.exact_sign_p(1000, 1000) == 1.0
+  end
+
   test "one failure anywhere vetoes a clean win" do
     good = matches(100)
     assert decide(good, 100).promoted?

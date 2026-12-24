@@ -868,7 +868,8 @@ defmodule PremeMl.NativeNN.ExpertIteration do
     end
   end
 
-  defp play_match(store, matchups, left, right, opts) do
+  @doc false
+  def play_match(store, matchups, left, right, opts) do
     opponent = if right == :teacher, do: Native.seat(:teacher), else: Runtime.seat(right)
     Match.mirror_arena(store, matchups, Runtime.seat(left), opponent, opts)
   end
