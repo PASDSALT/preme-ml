@@ -445,7 +445,7 @@ defmodule PremeMl.RowVerifier do
     board!(rq.state, st, a.player_id, store)
     equal!(:step_subcount, row.step_subcount, count)
     equal!(:teacher, row.teacher, :local)
-    equal!(:source, rq.source, source)
+    equal!(:source, rq.source, if(is_map_key(rq.state.nodes, source), do: source))
     equal!(:assigned, rq.assigned, assigned)
 
     tolerance =

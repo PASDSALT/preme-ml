@@ -1,7 +1,7 @@
 defmodule PremeMl.FixedGames do
   alias Preme.{CardStore, CardDefinition, TargetSpec}
 
-  def setup do
+  def setup(creature_abilities \\ []) do
     {a, b, setup} = PremeAgents.Demo.setup()
     {:ok, zero} = Preme.ManaCost.parse("{0}")
 
@@ -60,7 +60,14 @@ defmodule PremeMl.FixedGames do
                 supported?: true
               }
             else
-              %{c | mana_value: 0, mana_cost: zero, power: 5, toughness: 2}
+              %{
+                c
+                | mana_value: 0,
+                  mana_cost: zero,
+                  power: 5,
+                  toughness: 2,
+                  abilities: creature_abilities
+              }
             end
         end
       end
@@ -127,6 +134,47 @@ end
 defmodule PremeMl.RowCheckTest do
   use ExUnit.Case
   alias PremeMl.{FixedGames, RecordingGate, RowCheck}
+
+  defp target_game(suite) do
+    {:ok, replay, d} = FixedGames.game(suite, 1)
+    decks = Map.new(d.decks, fn {p, cards} -> {p, Enum.map(cards, & &1.name)} end)
+    bundle = Map.put(d, :deck_names, decks)
+    result = PremeMl.NativeNN.TeacherBridge.build_game!(replay, suite)
+    {bundle, replay, elem(suite, 1)[:card_store], result.train_rows ++ result.val_rows}
+  end
+
+  test "a dies trigger asks for a target without exposing its departed source" do
+    trigger = %{
+      id: {:line, 1},
+      line: 1,
+      kind: :triggered,
+      event: :dies,
+      filter: :self,
+      targets: [%Preme.TargetSpec{id: :t1, filter: :player, count: 1}],
+      effect: {:deal_damage, {:slot, :t1}, 1}
+    }
+
+    {bundle, replay, store, rows} = target_game(FixedGames.setup([trigger]))
+    assert Enum.any?(rows, &(&1.request.kind == :choose_targets and is_nil(&1.request.source)))
+    assert :ok = RowCheck.check!(bundle, replay, store, rows)
+  end
+
+  test "a visible target prompt source cannot be omitted" do
+    {bundle, replay, store, rows} = target_game(FixedGames.setup())
+
+    i =
+      Enum.find_index(rows, fn %{request: rq} ->
+        rq.kind == :choose_targets and is_map_key(rq.state.nodes, rq.source)
+      end)
+
+    assert is_integer(i)
+    changed = List.update_at(rows, i, &put_in(&1.request.source, nil))
+
+    assert_raise RuntimeError, ~r/wrong source/, fn ->
+      RowCheck.check!(bundle, replay, store, changed)
+    end
+  end
+
   @tag :tmp_dir
   test "every row kind is independently checked before dataset admission", %{tmp_dir: dir} do
     suite = FixedGames.setup()
