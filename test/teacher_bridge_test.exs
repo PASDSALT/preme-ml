@@ -7,7 +7,7 @@ defmodule PremeMl.TeacherBridgeTest do
   alias PremeAgents.Decks.Deck
   alias PremeAgents.Replay
   alias PremeMl.NativeNN.TeacherBridge
-  alias PremeMl.RecordingGate
+  alias PremeMl.{RecordingGate, RowVerifier}
 
   defp aggressive_scorer(req) do
     answers =
@@ -174,18 +174,188 @@ defmodule PremeMl.TeacherBridgeTest do
       })
 
     assert :ok = RecordingGate.certify_fixture(path, bundle, setup[:card_store], replay)
-    {path, replay, {[{"bears", deck, deck}], setup}, diag.card_store_digest}
+    {path, bundle, replay, {[{"bears", deck, deck}], setup}, diag.card_store_digest}
   end
 
   @tag :tmp_dir
-  test "per-seat replay settings survive recording", %{tmp_dir: dir} do
-    for opts <- [[temperature: 0.25], [combat_math?: false], [debias_margin: 1.1]] do
-      {path, replay, setup, _} = record_clean_game(dir, opts)
+  test "per-seat replay settings including explicit false options survive recording, bridge, and row verification",
+       %{tmp_dir: dir} do
+    for opts <- [
+          [temperature: 0.25],
+          [combat_math?: false],
+          [anti_vote_split?: false],
+          [debias_margin: 1.1]
+        ] do
+      {path, bundle_path, replay, {_, setup} = suite, _} = record_clean_game(dir, opts)
       assert Map.take(replay.decision_options["seat1"], Keyword.keys(opts)) == Map.new(opts)
       assert replay.decision_options["seat1"] != replay.decision_options["seat2"]
-      result = TeacherBridge.build_fixture(path, setup)
+      result = TeacherBridge.build_fixture(path, suite)
       assert result.status == :complete
+      bundle = bundle_path |> File.read!() |> :erlang.binary_to_term()
+      rows = result.train_rows ++ result.val_rows
+      assert :ok = RowVerifier.check!(bundle, replay, setup[:card_store], rows)
     end
+  end
+
+  @tag :tmp_dir
+  test "explicit false anti_vote_split? changes tied selection and verifies end to end, while smart_pass?: false is refused",
+       %{tmp_dir: dir} do
+    {land, bears, _entries, deck, _zero_cost} = synthetic_bear_suite()
+    store = CardStore.new([land | bears])
+    pool = Pool.from_supported(store)
+    setup = [card_store: store, pool: pool]
+    suite = {[{"bears", deck, deck}], setup}
+
+    # On priority offers with >=3 options including Pass, split non-pass mass so pass (0.36)
+    # wins raw argmax (anti_vote_split?: false) while anti_vote_split?: true picks best_other (0.34).
+    tied_pass_scorer = fn req ->
+      answers =
+        Map.new(req.questions, fn {qk, q} ->
+          ans =
+            case {q["type"], req.kind} do
+              {"choice", :priority} ->
+                c = q["criteria"]
+                ks = c |> Map.keys() |> Enum.sort()
+                pass_k = Enum.find(ks, &String.starts_with?(c[&1], "Pass"))
+
+                if pass_k != nil and length(ks) >= 3 do
+                  [best_other | rest] = Enum.reject(ks, &(&1 == pass_k))
+                  rest_each = if rest == [], do: 0.0, else: 0.30 / length(rest)
+
+                  probs =
+                    Map.new(ks, fn
+                      ^pass_k -> {pass_k, 0.36}
+                      ^best_other -> {best_other, 0.34}
+                      k -> {k, rest_each}
+                    end)
+
+                  %{"probabilities" => probs}
+                else
+                  pick = Enum.find(ks, &String.starts_with?(c[&1], "Cast")) || hd(ks)
+                  %{"probabilities" => Map.new(ks, &{&1, if(&1 == pick, do: 1.0, else: 0.0)})}
+                end
+
+              {"choice", _} ->
+                c = q["criteria"]
+                ks = c |> Map.keys() |> Enum.sort()
+
+                pick =
+                  Enum.find(ks, &String.starts_with?(c[&1], "Play first")) ||
+                    Enum.find(ks, &String.starts_with?(c[&1], "Attack")) ||
+                    Enum.find(ks, &String.starts_with?(c[&1], "Do not block")) ||
+                    hd(ks)
+
+                %{"probabilities" => Map.new(ks, &{&1, if(&1 == pick, do: 1.0, else: 0.0)})}
+
+              {"noul", _} ->
+                %{"noul" => 1.0}
+
+              {"score", _} ->
+                %{"score" => 3.0}
+            end
+
+          {qk, ans}
+        end)
+
+      {:ok, answers}
+    end
+
+    # Record identical seed with anti_vote_split?: false vs true on seat1.
+    {:ok, r_false, d_false} =
+      PremeAgents.record_with_diagnostics(
+        deck,
+        deck,
+        [
+          id: "avs-false-g1",
+          matchup_id: "bears",
+          seed: 7,
+          max_turns: 30,
+          max_steps: 1500,
+          seat1_backend: :local,
+          seat1_client_opts: [local_scorer: tied_pass_scorer, anti_vote_split?: false],
+          seat2_backend: :heuristic
+        ] ++ setup
+      )
+
+    {:ok, r_true, _d_true} =
+      PremeAgents.record_with_diagnostics(
+        deck,
+        deck,
+        [
+          id: "avs-true-g1",
+          matchup_id: "bears",
+          seed: 7,
+          max_turns: 30,
+          max_steps: 1500,
+          seat1_backend: :local,
+          seat1_client_opts: [local_scorer: tied_pass_scorer, anti_vote_split?: true],
+          seat2_backend: :heuristic
+        ] ++ setup
+      )
+
+    assert r_false.result.outcome == "win"
+    assert r_false.decision_options["seat1"].anti_vote_split? == false
+    assert r_true.decision_options["seat1"].anti_vote_split? == true
+
+    # Confirm explicit anti_vote_split?: false actually changed at least one priority action.
+    s1_prio = fn r ->
+      for %{decision: d} <- r.beats,
+          is_map(d),
+          d.player_id == "seat1",
+          d.kind == :priority,
+          do: d.applied_action
+    end
+
+    assert s1_prio.(r_false) != s1_prio.(r_true)
+
+    path = Path.join([dir, "replays", "avs-false-g1.json.gz"])
+    File.mkdir_p!(Path.dirname(path))
+    {:ok, _} = Replay.save!(r_false, path)
+
+    bundle_path =
+      Reproducer.save_bundle(Path.join(dir, "repro-avs"), d_false.decks, d_false, %{
+        game_id: r_false.id,
+        matchup_id: r_false.matchup_id,
+        discovery_source: :game_first,
+        card_store_digest: d_false.card_store_digest,
+        replay_sha256: RecordingGate.fingerprint(File.read!(path)),
+        provenance: d_false.provenance
+      })
+
+    assert :ok = RecordingGate.certify_fixture(path, bundle_path, store, r_false)
+    {:ok, loaded} = RecordingGate.load_fixture(path)
+    assert loaded.decision_options["seat1"].anti_vote_split? == false
+
+    out = TeacherBridge.build_fixture(path, suite)
+    assert out.status == :complete
+    rows = out.train_rows ++ out.val_rows
+    assert rows != []
+    bundle = bundle_path |> File.read!() |> :erlang.binary_to_term()
+    assert :ok = RowVerifier.check!(bundle, loaded, store, rows)
+
+    # Explicit recorder-level smart_pass?: false is flagged as unrecorded and refused by TeacherBridge.
+    {:ok, r_no_sp} =
+      PremeAgents.record(
+        deck,
+        deck,
+        [
+          id: "sp-false-g1",
+          matchup_id: "bears",
+          seed: 7,
+          max_turns: 30,
+          max_steps: 1500,
+          smart_pass?: false,
+          seat1_backend: :local,
+          seat1_client_opts: [local_scorer: &aggressive_scorer/1],
+          seat2_backend: :heuristic
+        ] ++ setup
+      )
+
+    assert {"recorder", :smart_pass?} in r_no_sp.unrecorded_options
+    sp_path = write_verified_replay(dir, "sp_false", r_no_sp, CardStore.snapshot_digest(store))
+    sp_out = TeacherBridge.build_fixture(sp_path, suite)
+    assert sp_out.status == {:unrecorded_option, "recorder", :smart_pass?}
+    assert sp_out.train_rows == [] and sp_out.val_rows == []
   end
 
   test "temperature replay preserves the entire recorded distribution" do
@@ -230,7 +400,7 @@ defmodule PremeMl.TeacherBridgeTest do
   @tag :tmp_dir
   test "accepts matching replay and rejects every mismatch kind with zero rows and visible reason",
        %{tmp_dir: dir} do
-    {clean_path, replay, suite, digest} = record_clean_game(dir)
+    {clean_path, _bundle_path, replay, suite, digest} = record_clean_game(dir)
 
     unknown = %{replay | seed: 31_000_001, matchup_id: "unknown"}
     p = write_verified_replay(dir, "unknown", unknown, digest)
@@ -563,7 +733,7 @@ defmodule PremeMl.TeacherBridgeTest do
       assert out.train_rows ++ out.val_rows == []
     end
 
-    # --- :fallback during replay (modal2 triggers DecisionClient fallback_with_trace) ---
+    # --- successful choose-two modal behavior (D7 handles multi-mode via ask_choice with 0 fallbacks) ---
     modal_deck =
       synthetic_card_deck(
         "modal",
@@ -571,10 +741,10 @@ defmodule PremeMl.TeacherBridgeTest do
         [%{card: modal2.name, count: 4}, %{card: land.name, count: 36} | bear_entries]
       )
 
-    {:ok, modal_replay} =
+    {modal_replay, modal_diag} =
       Enum.find_value(1..20, fn seed ->
-        {:ok, r} =
-          PremeAgents.record(
+        {:ok, r, dg} =
+          PremeAgents.record_with_diagnostics(
             modal_deck,
             bear_deck,
             [
@@ -590,18 +760,265 @@ defmodule PremeMl.TeacherBridgeTest do
             ] ++ setup
           )
 
-        if r.result.outcome == "win" and r.result.seat_stats["seat1"].fallbacks > 0 do
-          {:ok, r}
+        has_choose_two? =
+          Enum.any?(r.beats, fn b ->
+            d = b.decision
+            is_map(d) and d.kind == :modes and d.fallback? == false and d.prompt_requests != []
+          end)
+
+        if r.result.outcome == "win" and
+             r.result.seat_stats["seat1"].fallbacks == 0 and
+             r.result.seat_stats["seat2"].fallbacks == 0 and
+             has_choose_two? do
+          {r, dg}
         end
       end)
 
-    modal_path = write_verified_replay(dir, "modal_fallback", modal_replay, digest)
+    assert modal_replay != nil
+    modal_path = Path.join([dir, "replays", "#{modal_replay.id}.json.gz"])
+    File.mkdir_p!(Path.dirname(modal_path))
+    {:ok, _} = Replay.save!(modal_replay, modal_path)
+
+    modal_bundle_path =
+      Reproducer.save_bundle(Path.join(dir, "repro-modal"), modal_diag.decks, modal_diag, %{
+        game_id: modal_replay.id,
+        matchup_id: modal_replay.matchup_id,
+        discovery_source: :game_first,
+        card_store_digest: modal_diag.card_store_digest,
+        replay_sha256: RecordingGate.fingerprint(File.read!(modal_path)),
+        provenance: modal_diag.provenance
+      })
+
+    assert :ok = RecordingGate.certify_fixture(modal_path, modal_bundle_path, store, modal_replay)
 
     modal_out =
       TeacherBridge.build_fixture(modal_path, {[{"modal-match", modal_deck, bear_deck}], setup})
 
-    assert modal_out.train_rows == [] and modal_out.val_rows == []
-    assert modal_out.status == :fallback
+    assert modal_out.status == :complete
+    assert Map.get(modal_out.stats.skipped, {:unsupported_kind, :modes}, 0) >= 1
+    modal_rows = modal_out.train_rows ++ modal_out.val_rows
+    assert modal_rows != []
+    modal_bundle = modal_bundle_path |> File.read!() |> :erlang.binary_to_term()
+    assert :ok = RowVerifier.check!(modal_bundle, modal_replay, store, modal_rows)
+
+    # --- genuine D7 limited-search fallbacks (14-only incomplete singleton and 30-only empty menu cancel) ---
+    free_alt = %{id: {:line, 1}, line: 1, kind: :alternative_cost, cost: [{:mana, %{}}]}
+
+    giant_battery = %CardDefinition{
+      oracle_id: "tb-ls-battery",
+      name: "Giant Battery",
+      layout: "normal",
+      types: [:artifact],
+      mana_value: 0,
+      mana_cost: zero_cost,
+      abilities: [
+        %{
+          id: {:line, 1},
+          line: 1,
+          kind: :activated,
+          mana_ability?: true,
+          source_zones: [:battlefield],
+          cost: [:tap],
+          effect: {:add_mana, :C, 30},
+          text: "{T}: Add 30 {C}."
+        }
+      ],
+      supported?: true
+    }
+
+    mv14_free = %CardDefinition{
+      oracle_id: "tb-ls-mv14",
+      name: "Free Fourteen Target",
+      layout: "normal",
+      types: [:creature],
+      subtypes: ["Relic"],
+      mana_value: 14,
+      mana_cost: %{generic: 14},
+      power: 1,
+      toughness: 1,
+      abilities: [free_alt],
+      supported?: true
+    }
+
+    mv30_free = %CardDefinition{
+      oracle_id: "tb-ls-mv30",
+      name: "Free Thirty Target",
+      layout: "normal",
+      types: [:creature],
+      subtypes: ["Relic"],
+      mana_value: 30,
+      mana_cost: %{generic: 30},
+      power: 1,
+      toughness: 1,
+      abilities: [free_alt],
+      supported?: true
+    }
+
+    exact_mv_blast = %CardDefinition{
+      oracle_id: "tb-ls-blast",
+      name: "Exact MV Blast",
+      layout: "normal",
+      types: [:sorcery],
+      mana_value: 0,
+      mana_cost: %{X: 1},
+      abilities: [
+        %{
+          id: {:line, 1},
+          line: 1,
+          kind: :spell,
+          targets: [
+            %TargetSpec{
+              id: :t1,
+              filter: {:and, [{:type, :creature}, {:subtype, "Relic"}, {:mana_value_eq, :x}]},
+              count: 1
+            }
+          ],
+          effect: {:destroy, {:slot, :t1}}
+        }
+      ],
+      supported?: true
+    }
+
+    ls_store = CardStore.new([land, giant_battery, mv14_free, mv30_free, exact_mv_blast | bears])
+    ls_pool = Pool.from_supported(ls_store)
+    ls_setup = [card_store: ls_store, pool: ls_pool]
+
+    for {case_tag, target_card, expected_reason, expect_cancel?} <- [
+          {"ls14", mv14_free, "limited_search_incomplete_singleton", false},
+          {"ls30", mv30_free, "limited_search_empty_menu_cancel", true}
+        ] do
+      ls_deck =
+        synthetic_card_deck(
+          case_tag,
+          case_tag,
+          [
+            %{card: giant_battery.name, count: 4},
+            %{card: exact_mv_blast.name, count: 4},
+            %{card: target_card.name, count: 4},
+            %{card: land.name, count: 28} | bear_entries
+          ]
+        )
+
+      ls_scorer = fn req ->
+        answers =
+          Map.new(req.questions, fn {qk, q} ->
+            ans =
+              case q["type"] do
+                "choice" ->
+                  crit = q["criteria"]
+                  ks = crit |> Map.keys() |> Enum.sort()
+                  bf_names = MapSet.new(req.proj.battlefield, & &1.name)
+
+                  pick =
+                    cond do
+                      req.kind == :priority ->
+                        Enum.find(
+                          ks,
+                          &(crit[&1] =~ "Giant Battery" and
+                              not MapSet.member?(bf_names, "Giant Battery"))
+                        ) ||
+                          Enum.find(
+                            ks,
+                            &(crit[&1] =~ target_card.name and
+                                not MapSet.member?(bf_names, target_card.name))
+                          ) ||
+                          if(
+                            MapSet.member?(bf_names, "Giant Battery") and
+                              MapSet.member?(bf_names, target_card.name),
+                            do: Enum.find(ks, &(crit[&1] =~ "Exact MV Blast")),
+                            else: nil
+                          ) ||
+                          Enum.find(ks, &String.starts_with?(crit[&1], "Cast")) ||
+                          Enum.find(ks, &String.starts_with?(crit[&1], "Pass")) ||
+                          hd(ks)
+
+                      true ->
+                        Enum.find(
+                          ks,
+                          &(crit[&1] =~ ~r/Play first|Attack|Do not block|Free/i)
+                        ) || hd(ks)
+                    end
+
+                  %{"probabilities" => Map.new(ks, &{&1, if(&1 == pick, do: 1.0, else: 0.0)})}
+
+                "noul" ->
+                  %{"noul" => 1.0}
+
+                "score" ->
+                  %{"score" => 3.0}
+              end
+
+            {qk, ans}
+          end)
+
+        {:ok, answers}
+      end
+
+      {ls_replay, ls_diag, x_beat} =
+        Enum.find_value(1..40, fn seed ->
+          {:ok, r, dg} =
+            PremeAgents.record_with_diagnostics(
+              ls_deck,
+              bear_deck,
+              [
+                id: "#{case_tag}-g#{seed}",
+                matchup_id: "#{case_tag}-match",
+                seed: seed,
+                max_turns: 40,
+                max_steps: 1500,
+                seat1_backend: :local,
+                seat1_client_opts: [local_scorer: ls_scorer],
+                seat2_backend: :heuristic
+              ] ++ ls_setup
+            )
+
+          xb =
+            Enum.find(r.beats, fn b ->
+              is_map(b.decision) and b.decision.kind == :choose_x and
+                b.decision.fallback? == true and
+                is_binary(b.decision.fallback_reason) and
+                String.contains?(b.decision.fallback_reason, expected_reason)
+            end)
+
+          if r.result.outcome == "win" and xb != nil, do: {r, dg, xb}
+        end)
+
+      assert ls_replay != nil, "expected decisive game hitting #{expected_reason}"
+      assert ls_replay.result.seat_stats["seat1"].fallbacks >= 1
+
+      if expect_cancel? do
+        assert match?({:respond, _, :cancel}, x_beat.decision.attempted_action)
+        assert match?({:respond, _, :cancel}, x_beat.decision.applied_action)
+        assert is_integer(x_beat.decision[:rolled_back_by])
+      end
+
+      ls_path = Path.join([dir, "replays", "#{ls_replay.id}.json.gz"])
+      File.mkdir_p!(Path.dirname(ls_path))
+      {:ok, _} = Replay.save!(ls_replay, ls_path)
+
+      ls_bundle_path =
+        Reproducer.save_bundle(Path.join(dir, "repro-#{case_tag}"), ls_diag.decks, ls_diag, %{
+          game_id: ls_replay.id,
+          matchup_id: ls_replay.matchup_id,
+          discovery_source: :game_first,
+          card_store_digest: ls_diag.card_store_digest,
+          replay_sha256: RecordingGate.fingerprint(File.read!(ls_path)),
+          provenance: ls_diag.provenance
+        })
+
+      # RecordingGate verifies attempt attribution & rollback markers on the authentic bundle,
+      # while TeacherBridge refuses the game cleanly as :fallback with zero emitted rows.
+      assert :ok = RecordingGate.certify_fixture(ls_path, ls_bundle_path, ls_store, ls_replay)
+
+      ls_out =
+        TeacherBridge.build_fixture(
+          ls_path,
+          {[{"#{case_tag}-match", ls_deck, bear_deck}], ls_setup}
+        )
+
+      assert ls_out.train_rows == [] and ls_out.val_rows == []
+      assert ls_out.status == :fallback
+    end
 
     # --- :other (single "score" question when 1 creature is on battlefield for up-to-2 targets) ---
     up2_entries = Enum.map(up_to_twos, &%{card: &1.name, count: 4})
@@ -716,7 +1133,7 @@ defmodule PremeMl.TeacherBridgeTest do
   @tag :tmp_dir
   test "TeacherBridge counts every skipped decision with explicit reason",
        %{tmp_dir: dir} do
-    {_clean_path, replay, suite, digest} = record_clean_game(dir)
+    {_clean_path, _bundle_path, replay, suite, digest} = record_clean_game(dir)
 
     # Mark one priority decision as rolled_back, another as substituted, and strip prob from one mulligan
     m_replay =

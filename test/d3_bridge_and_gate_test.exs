@@ -9,11 +9,38 @@ defmodule PremeMl.D3BridgeAndGateTest do
   alias PremeMl.{RecordingGate}
   alias PremeMl.NativeNN.TeacherBridge
 
-  test "production revision allowlists are exact and distinct" do
+  test "production revision allowlists are exact, paired, and fail closed on mixed or unknown revisions" do
+    p9 = "0066cfe81338ca49f0c827964665d5373c7aa50b"
+    d7 = "ebfc7764b54188cdb6f6fc7d543c74e40f80f581"
+    p6 = "3278bf9082d850bebc86ecd7774ebfe9dd800f2e"
+    d6 = "6c6f3777160bae4eb7ed0798bef1f12e64463450"
+
+    assert RecordingGate.approved_revision_pairs() == [{p9, d7}, {p6, d6}]
+
     assert RecordingGate.production_revisions() == %{
-             preme: ["3278bf9082d850bebc86ecd7774ebfe9dd800f2e"],
-             preme_agents: ["6c6f3777160bae4eb7ed0798bef1f12e64463450"]
+             preme: [p9, p6],
+             preme_agents: [d7, d6]
            }
+
+    for {preme_rev, agents_rev} <- [{p9, d7}, {p6, d6}] do
+      assert :ok =
+               RecordingGate.check_provenance(%{
+                 preme_rev: preme_rev,
+                 preme_dirty?: false,
+                 preme_agents_rev: agents_rev,
+                 preme_agents_dirty?: false
+               })
+    end
+
+    for {preme_rev, agents_rev} <- [{p9, d6}, {p6, d7}] do
+      assert {:error, {:unapproved_revision_pair, ^preme_rev, ^agents_rev}} =
+               RecordingGate.check_provenance(%{
+                 preme_rev: preme_rev,
+                 preme_dirty?: false,
+                 preme_agents_rev: agents_rev,
+                 preme_agents_dirty?: false
+               })
+    end
   end
 
   test "yes and keep probabilities follow native action order for each viewer" do
@@ -828,6 +855,8 @@ defmodule PremeMl.D3BridgeAndGateTest do
     assert {:error, {:diverged, 1, _, _}} = RecordingGate.certify_fixture(path, bad_path, store)
     assert :ok = RecordingGate.certify_fixture(path, bundle_path, store)
 
+    [{p9, d7}, {p6, d6}] = RecordingGate.approved_revision_pairs()
+
     cert_cases = [
       {:missing_provenance,
        put_in(orig_bundle, [:meta], Map.delete(orig_bundle.meta, :provenance))},
@@ -845,7 +874,15 @@ defmodule PremeMl.D3BridgeAndGateTest do
          orig_bundle,
          [:meta, :provenance, :preme_agents_rev],
          "1111111111111111111111111111111111111111"
-       )}
+       )},
+      {{:unapproved_revision_pair, p6, d7},
+       orig_bundle
+       |> put_in([:meta, :provenance, :preme_rev], p6)
+       |> put_in([:meta, :provenance, :preme_agents_rev], d7)},
+      {{:unapproved_revision_pair, p9, d6},
+       orig_bundle
+       |> put_in([:meta, :provenance, :preme_rev], p9)
+       |> put_in([:meta, :provenance, :preme_agents_rev], d6)}
     ]
 
     for {expected_err, bad_bundle} <- cert_cases do
@@ -869,7 +906,28 @@ defmodule PremeMl.D3BridgeAndGateTest do
     assert {:error, :provenance_mismatch} =
              RecordingGate.certify_fixture(mismatch_path, bundle_path, store)
 
-    # 3. Receipt-level load/2 rejections (old versions, missing/dirty/unapproved provenance)
+    # 3. Historical P6/D6 receipts remain verifiable, while mixed and unknown revisions fail closed
+    hist_p6_d6_path = Path.join(dir, "historical_p6_d6.json.gz")
+
+    hist_replay =
+      replay
+      |> put_in([:provenance, :preme_rev], p6)
+      |> put_in([:provenance, :preme_agents_rev], d6)
+      |> put_in([:provenance, :build_check], :verified)
+
+    write_receipt!(hist_p6_d6_path, hist_replay, RecordingGate.approved_store(), %{
+      "build_check" => "verified",
+      "provenance" => %{
+        "preme_rev" => p6,
+        "preme_dirty" => false,
+        "preme_agents_rev" => d6,
+        "preme_agents_dirty" => false
+      }
+    })
+
+    assert {:ok, _} = RecordingGate.load(hist_p6_d6_path)
+
+    # 4. Receipt-level load rejections (old versions, missing/dirty/mixed/unknown provenance)
     load_cases = [
       {{:outdated_verification, 1}, %{"version" => 1}},
       {{:outdated_verification, 2}, %{"version" => 2}},
@@ -880,7 +938,25 @@ defmodule PremeMl.D3BridgeAndGateTest do
       {{:unapproved_preme_revision, "deadbeef"},
        %{"provenance" => Map.put(receipt["provenance"], "preme_rev", "deadbeef")}},
       {{:unapproved_preme_agents_revision, "cafebabe"},
-       %{"provenance" => Map.put(receipt["provenance"], "preme_agents_rev", "cafebabe")}}
+       %{"provenance" => Map.put(receipt["provenance"], "preme_agents_rev", "cafebabe")}},
+      {{:unapproved_revision_pair, p6, d7},
+       %{
+         "provenance" => %{
+           "preme_rev" => p6,
+           "preme_dirty" => false,
+           "preme_agents_rev" => d7,
+           "preme_agents_dirty" => false
+         }
+       }},
+      {{:unapproved_revision_pair, p9, d6},
+       %{
+         "provenance" => %{
+           "preme_rev" => p9,
+           "preme_dirty" => false,
+           "preme_agents_rev" => d6,
+           "preme_agents_dirty" => false
+         }
+       }}
     ]
 
     for {expected_err, overrides} <- load_cases do

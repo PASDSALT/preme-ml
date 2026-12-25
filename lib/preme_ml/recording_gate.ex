@@ -5,10 +5,13 @@ defmodule PremeMl.RecordingGate do
   and records the exact `preme` and `preme-agents` provenance that created it.
   Receipts are local cache entries, not authentication for third-party recordings.
 
-  Approved revisions are kept in one place (`@approved_preme_revs` and
-  `@approved_preme_agents_revs`). Recordings without a provenance stamp, made from
-  a dirty checkout, from an unapproved revision, or carrying an older receipt
-  version are refused with an explicit reason.
+  Approved revision combinations are kept in one place
+  (`@approved_revision_pairs`), pairing each reviewed `preme` commit with its
+  matched `preme-agents` commit so mixed combinations fail closed while
+  preserving verification of historical reviewed receipts. Recordings without a
+  provenance stamp, made from a dirty checkout, from an unknown or mismatched
+  revision combination, or carrying an older receipt version are refused with an
+  explicit reason.
   """
   alias Preme.Playtest.Reproducer
   alias PremeAgents.Replay
@@ -16,19 +19,25 @@ defmodule PremeMl.RecordingGate do
   @receipt_version 4
   @approved_store "ef77a58e336043c0a82953f881eaa0c99259bc58cbaa39b76682483c3f279eff"
 
-  # Single source of truth for revisions admitted to training datasets.
-  @approved_preme_revs [
-    "3278bf9082d850bebc86ecd7774ebfe9dd800f2e"
+  # Single source of truth for reviewed (preme, preme_agents) revision combinations
+  # admitted to training datasets. Pairs are checked jointly so mixed combinations
+  # across releases fail closed while historical P6/D6 receipts remain verifiable.
+  @approved_revision_pairs [
+    # Reviewed P9 / D7 pair
+    {"0066cfe81338ca49f0c827964665d5373c7aa50b", "ebfc7764b54188cdb6f6fc7d543c74e40f80f581"},
+    # Historical P6 / D6 pair
+    {"3278bf9082d850bebc86ecd7774ebfe9dd800f2e", "6c6f3777160bae4eb7ed0798bef1f12e64463450"}
   ]
 
-  @approved_preme_agents_revs [
-    "6c6f3777160bae4eb7ed0798bef1f12e64463450"
-  ]
+  @approved_preme_revs Enum.map(@approved_revision_pairs, &elem(&1, 0))
+  @approved_preme_agents_revs Enum.map(@approved_revision_pairs, &elem(&1, 1))
 
   @spec receipt_version() :: pos_integer()
   def receipt_version, do: @receipt_version
 
   def approved_store, do: @approved_store
+
+  def approved_revision_pairs, do: @approved_revision_pairs
 
   def production_revisions do
     %{
@@ -148,11 +157,14 @@ defmodule PremeMl.RecordingGate do
       agents_dirty? ->
         {:error, :dirty_preme_agents}
 
-      preme_rev not in production_revisions().preme ->
+      preme_rev not in @approved_preme_revs ->
         {:error, {:unapproved_preme_revision, preme_rev}}
 
-      agents_rev not in production_revisions().preme_agents ->
+      agents_rev not in @approved_preme_agents_revs ->
         {:error, {:unapproved_preme_agents_revision, agents_rev}}
+
+      {preme_rev, agents_rev} not in @approved_revision_pairs ->
+        {:error, {:unapproved_revision_pair, preme_rev, agents_rev}}
 
       true ->
         :ok

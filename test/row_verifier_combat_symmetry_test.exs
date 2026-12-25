@@ -22,7 +22,7 @@ defmodule PremeMl.RowVerifierCombatSymmetryTest do
 
   alias Preme.{CardDefinition, CardStore, ContinuousEffect, Engine, ManaCost, Projection}
   alias Preme.Deck.Pool
-  alias PremeAgents.ActionDedup
+  alias PremeAgents.{ActionDedup, CoordinatedDecision}
   alias PremeAgents.Decks.Deck
   alias PremeMl.{RecordingGate, RowCheck, RowVerifier}
   alias PremeMl.Native.State
@@ -217,12 +217,28 @@ defmodule PremeMl.RowVerifierCombatSymmetryTest do
   defp producer_groups(state, player_id, ids) do
     proj = Projection.for_player(state, player_id)
     by_id = Preme.Playtest.StateFormatter.index_objects(proj)
-    attached = ActionDedup.attachments_by_host(proj)
+    ctx = ActionDedup.equivalence_context(proj, combat_individuals?: false)
 
     ids
-    |> Enum.group_by(&ActionDedup.object_equivalence_key(Map.get(by_id, &1), &1, attached))
+    |> Enum.group_by(&ActionDedup.object_equivalence_key(Map.get(by_id, &1), &1, ctx))
     |> Map.values()
     |> canonical_groups()
+  end
+
+  defp producer_attack_plan_count(state, player_id, ids) do
+    proj = Projection.for_player(state, player_id)
+    opp = Enum.find(Map.keys(proj.players), &(&1 != player_id))
+
+    pretty = fn
+      %{name: n}, _ -> n
+      {:player, p}, _ -> p
+      other, _ -> inspect(other)
+    end
+
+    {:joint, plans} =
+      CoordinatedDecision.plan_attackers(proj, ids, [{:player, opp}], pretty, [])
+
+    length(plans)
   end
 
   defp native_groups(state, player_id, ids, store) do
@@ -488,12 +504,8 @@ defmodule PremeMl.RowVerifierCombatSymmetryTest do
 
     assert canonical_groups(RowVerifier.combat_groups(st_new, [v1, v2], store_new)) == [[v1, v2]]
     assert native_groups(st_new, "seat1", [v1, v2], store_new) == [[v1, v2]]
-
-    # Documented producer/native difference: Projection preserves grant-source `id` on non-redundant
-    # granted abilities, so ActionDedup splits [v1] and [v2] and emits all 4 plans (causing both
-    # TeacherBridge and RowVerifier to fall back cleanly to singleton plans when both {v1} and {v2}
-    # are offered).
-    assert producer_groups(st_new, "seat1", [v1, v2]) == [[v1], [v2]]
+    assert producer_groups(st_new, "seat1", [v1, v2]) == [[v1, v2]]
+    assert producer_attack_plan_count(st_new, "seat1", [v1, v2]) == 3
   end
 
   test "summoning sickness distinguishes otherwise identical blockers in producer, native, and RowVerifier" do
@@ -655,6 +667,8 @@ defmodule PremeMl.RowVerifierCombatSymmetryTest do
     store2 = store_from_state(st_both)
 
     assert canonical_groups(RowVerifier.combat_groups(st_both, [c1, c2], store2)) == [[c1, c2]]
+    assert producer_groups(st_both, "seat1", [c1, c2]) == [[c1, c2]]
+    assert producer_attack_plan_count(st_both, "seat1", [c1, c2]) == 3
     assert native_groups(st_both, "seat1", [c1, c2], store2) == [[c1, c2]]
 
     # 3. Same-named Equipment with differing live state (charge counters on one, zero on the other)
@@ -690,13 +704,12 @@ defmodule PremeMl.RowVerifierCombatSymmetryTest do
 
     store3 = store_from_state(st_eq)
 
-    # RowVerifier and Native both preserve the meaningful live counter distinction.
+    # RowVerifier, Producer (equivalence_context / CoordinatedDecision), and Native all preserve
+    # the meaningful live counter distinction on attached Charge Blades.
     assert canonical_groups(RowVerifier.combat_groups(st_eq, [d1, d2], store3)) == [[d1], [d2]]
+    assert producer_groups(st_eq, "seat1", [d1, d2]) == [[d1], [d2]]
+    assert producer_attack_plan_count(st_eq, "seat1", [d1, d2]) == 4
     assert native_groups(st_eq, "seat1", [d1, d2], store3) == [[d1], [d2]]
-
-    # Documented producer/native disagreement: ActionDedup.attachments_by_host keeps only attachment
-    # names, so Producer merges d1 and d2 even though eq1 has 2 charge counters and eq2 has 0.
-    assert producer_groups(st_eq, "seat1", [d1, d2]) == [[d1, d2]]
   end
 
   test "genuine ability differences (printed, granted keyword, and granted non-mana activated ability) keep candidates distinct" do
@@ -806,6 +819,7 @@ defmodule PremeMl.RowVerifierCombatSymmetryTest do
     # RowVerifier and Producer both keep b1 and b2 distinct.
     assert canonical_groups(RowVerifier.combat_groups(st_ab, [b1, b2], store_b)) == [[b1], [b2]]
     assert producer_groups(st_ab, "seat1", [b1, b2]) == [[b1], [b2]]
+    assert producer_attack_plan_count(st_ab, "seat1", [b1, b2]) == 4
     # Documented native blind spot: Native.State drops non-mana granted abilities, so native
     # grouping merges b1 and b2 (relying on Producer offering all 4 plans in live play).
     assert native_groups(st_ab, "seat1", [b1, b2], store_b) == [[b1, b2]]

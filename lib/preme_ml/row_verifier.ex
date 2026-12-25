@@ -93,7 +93,8 @@ defmodule PremeMl.RowVerifier do
 
   defp eligible?(d) do
     d.backend == :local and Map.has_key?(@kinds, d.kind) and d.sub_decisions == [] and
-      not d.substituted? and is_nil(d[:recovery]) and length(d.prompt_requests) == 1 and
+      not Map.get(d, :fallback?, false) and not d.substituted? and is_nil(d[:recovery]) and
+      length(d.prompt_requests) == 1 and
       (d.metric == :yes_no or (d.metric == :probability and map_size(d.choice_probabilities) > 1))
   end
 

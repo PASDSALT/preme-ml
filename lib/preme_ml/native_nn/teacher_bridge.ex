@@ -225,6 +225,12 @@ defmodule PremeMl.NativeNN.TeacherBridge do
       end
       |> Enum.with_index()
 
+    recorded_fallback? =
+      Enum.any?(indexed_decisions, fn {d, _} ->
+        Map.get(d, :fallback?, false) == true or
+          Enum.any?(Map.get(d, :sub_decisions, []), &(Map.get(&1, :fallback?, false) == true))
+      end)
+
     total_decs = length(indexed_decisions)
 
     {unprompted_outcomes_rev, ds_rev} =
@@ -363,7 +369,7 @@ defmodule PremeMl.NativeNN.TeacherBridge do
                   mismatch = Process.get(ref_mismatch) ->
                     mismatch
 
-                  total_fallbacks(out) > 0 ->
+                  total_fallbacks(out) > 0 or recorded_fallback? ->
                     :fallback
 
                   Process.get(ref_ds) == [] and out.winner_player_id == winner ->
