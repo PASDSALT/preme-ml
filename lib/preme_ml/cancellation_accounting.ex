@@ -1,0 +1,217 @@
+defmodule PremeMl.CancellationAccounting do
+  @moduledoc """
+  Reconciles raw cancellations and decision evidence. Call alongside engine replay,
+  which authenticates the rollback sets, prompts and retry links. This does not
+  authorize revisions or certify a recording.
+  """
+
+  def verify(bundle, replay) do
+    prov = get_in(bundle, [:meta, :provenance])
+
+    historical =
+      is_map(prov) and prov == replay[:provenance] and
+        PremeMl.RecordingGate.historical_pair?({prov[:preme_rev], prov[:preme_agents_rev]})
+
+    attempts = bundle.attempts
+
+    events =
+      Enum.filter(attempts, &(&1.source == :auto_cancel or match?({:cancelled, _}, &1.outcome)))
+
+    undone =
+      for %{outcome: {:cancelled, rb}} <- events,
+          i <- rb.rolled_back_attempts,
+          into: MapSet.new(),
+          do: i
+
+    ds = for %{decision: d} <- replay.beats, is_map(d), do: d
+    subs = for d <- ds, d.substituted?, do: d.id
+
+    unless historical do
+      check!(attempts, events, ds, subs, replay.result, bundle)
+    end
+
+    {:ok,
+     %{
+       historical?: historical,
+       undone: undone,
+       cancellations: Enum.map(events, &{&1.attempt_index, &1.decision_ref}),
+       rolled_back: for(d <- ds, d[:rolled_back_by], do: {d.id, d.rolled_back_by}),
+       substitutions: subs
+     }}
+  rescue
+    e in [KeyError, BadMapError, Protocol.UndefinedError, ArgumentError] ->
+      {:error, {:malformed_accounting, Exception.message(e)}}
+  catch
+    {:invalid, why} -> {:error, why}
+  end
+
+  defp ensure!(condition, reason) do
+    unless condition, do: throw({:invalid, reason})
+  end
+
+  defp check!(attempts, events, ds, subs, result, bundle) do
+    by_index =
+      Map.new(Enum.with_index(attempts, 1), fn {a, i} ->
+        ensure!(a.attempt_index === i, {:attempt_index, i})
+        {i, a}
+      end)
+
+    # Establish ownership from successful policy input inside the engine's
+    # undo set. A newer policy choice in that same announcement takes over.
+    rollbacks =
+      Enum.reduce(events, %{}, fn a, acc ->
+        i = a.attempt_index
+        ensure!(a.decision_ref != nil, {:unattributed_cancellation, i})
+
+        ensure!(
+          match?({:cancelled, %{rolled_back_attempts: _, root_attempt: _}}, a.outcome),
+          {:orphan_auto_cancel, i}
+        )
+
+        {:cancelled, rb} = a.outcome
+        ids = rb.rolled_back_attempts
+
+        ensure!(
+          is_list(ids) and ids != [] and ids == Enum.sort(Enum.uniq(ids)) and
+            hd(ids) == rb.root_attempt and List.last(ids) < i,
+          {:rollback_membership, i}
+        )
+
+        members = Enum.map(ids, &Map.fetch!(by_index, &1))
+        ensure!(Enum.all?(members, &(&1.outcome == :ok)), {:rollback_membership, i})
+        inputs = Enum.filter(members, &(&1.source in [:policy, :fallback]))
+        owner = List.last(inputs)
+
+        ensure!(
+          owner && owner.decision_ref == a.decision_ref && owner.player_id == a.player_id,
+          {:wrong_owner, i, a.decision_ref}
+        )
+
+        ensure!(
+          a.action == {:respond, a.prompt_id, :cancel} and
+            a.source in [:auto_cancel, :auto_prompt],
+          {:cancel_action, i}
+        )
+
+        Enum.reduce(inputs, acc, fn input, m ->
+          ensure!(
+            !Map.has_key?(m, input.decision_ref),
+            {:duplicate_rollback, i, input.decision_ref}
+          )
+
+          Map.put(m, input.decision_ref, i)
+        end)
+      end)
+
+    groups = Enum.group_by(attempts, & &1.decision_ref)
+
+    for a <- Map.get(groups, nil, []) do
+      ensure!(
+        a.source in [:auto_pass, :auto_prompt, :auto_pay],
+        {:unattributed_attempt, a.attempt_index}
+      )
+    end
+
+    ids = Enum.map(ds, & &1.id)
+
+    ensure!(
+      length(ids) == result.decision_count and
+        Enum.sort(ids) == Enum.sort(Map.keys(groups) -- [nil]),
+      :decision_refs
+    )
+
+    for d <- ds do
+      group = Map.fetch!(groups, d.id)
+      first = hd(group)
+
+      ensure!(
+        is_integer(d.id) and d.id > 0 and first.source == :policy and
+          Enum.all?(group, &(&1.player_id == d.player_id)) and
+          Enum.all?(tl(group), &(&1.source in [:auto_prompt, :auto_pay, :auto_cancel, :fallback])),
+        {:decision_attempt, d.id}
+      )
+
+      ensure!(
+        first.action == d.attempted_action or
+          (first.action == :auto_pay_optional and
+             d.attempted_action == {:respond, first.prompt_id, true}),
+        {:proposal, d.id}
+      )
+
+      ensure!(d[:rolled_back_by] === rollbacks[d.id], {:rollback_flag, d.id, rollbacks[d.id]})
+      verify_execution!(d, group)
+    end
+
+    for summary <- [result, bundle, bundle[:meta] || %{}] do
+      ensure!(
+        Map.get(summary, :substitutions, length(subs)) === length(subs),
+        {:substitution_count, length(subs)}
+      )
+    end
+
+    ensure!(Map.has_key?(result, :substitutions), :missing_substitutions)
+  end
+
+  defp verify_execution!(d, group) do
+    cancellations = Enum.filter(group, &match?({:cancelled, _}, &1.outcome))
+    retries = Enum.filter(group, &(&1.source == :fallback and &1.outcome == :ok))
+    ensure!(length(cancellations) <= 1 and length(retries) <= 1, {:duplicate_recovery, d.id})
+    cancel = List.first(cancellations)
+    retry = List.first(retries)
+
+    errors =
+      for %{outcome: {:error, why}} = a <- group,
+          a.source != :auto_pay or cancel != nil,
+          do: %{attempt_index: a.attempt_index, attempted: a.action, reason: why}
+
+    applied = cancel || retry || hd(group)
+
+    ensure!(
+      d.applied_action == applied.action and (cancel != nil or applied.outcome == :ok),
+      {:applied_action, d.id}
+    )
+
+    if cancel || retry do
+      r = d.recovery
+
+      ensure!(
+        d.substituted? == true and is_map(r) and r.applied_action == applied.action and
+          Enum.map(r.rejections, &Map.take(&1, [:attempt_index, :attempted, :reason])) == errors,
+        {:recovery, d.id}
+      )
+
+      valid =
+        cond do
+          cancel && cancel.prompt_kind == :pay_mana ->
+            pay = Enum.take(errors, -2)
+
+            cancel.source == :auto_cancel and r.path == :pay_mana_cancel and
+              Enum.map(pay, & &1.attempted) == [:auto_pay_mana, :auto_pay_all_sources] and
+              r.reason == hd(pay).reason and cancel == List.last(group)
+
+          cancel ->
+            r.path == :auto_prompt_cancel and cancel == List.last(group) and
+              if cancel.prompt_kind == :choose_hybrid,
+                do: r.reason == :no_payable_hybrid,
+                else: r.reason == :unpayable_prompt
+
+          true ->
+            expected =
+              cond do
+                retry.action == :pass_priority -> :priority_pass_fallback
+                hd(group).action == :auto_pay_optional -> :optional_cost_fallback
+                true -> :prompt_fallback
+              end
+
+            errors != [] and r.reason == hd(errors).reason and r.path == expected
+        end
+
+      ensure!(valid, {:recovery_path, d.id})
+    else
+      ensure!(
+        d.substituted? == false and d.recovery == nil and errors == [],
+        {:unexpected_recovery, d.id}
+      )
+    end
+  end
+end

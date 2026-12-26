@@ -22,12 +22,15 @@ defmodule PremeMl.RecordingGate do
   # Single source of truth for reviewed (preme, preme_agents) revision combinations
   # admitted to training datasets. Pairs are checked jointly so mixed combinations
   # across releases fail closed while historical P6/D6 receipts remain verifiable.
-  @approved_revision_pairs [
+  @historical_pairs [
     # Reviewed P9 / D7 pair
     {"0066cfe81338ca49f0c827964665d5373c7aa50b", "ebfc7764b54188cdb6f6fc7d543c74e40f80f581"},
     # Historical P6 / D6 pair
     {"3278bf9082d850bebc86ecd7774ebfe9dd800f2e", "6c6f3777160bae4eb7ed0798bef1f12e64463450"}
   ]
+
+  @approved_revision_pairs @historical_pairs
+  def historical_pair?(pair), do: pair in @historical_pairs
 
   @approved_preme_revs Enum.map(@approved_revision_pairs, &elem(&1, 0))
   @approved_preme_agents_revs Enum.map(@approved_revision_pairs, &elem(&1, 1))
@@ -269,7 +272,7 @@ defmodule PremeMl.RecordingGate do
              :length
            ),
          :ok <- require_match(b.meta[:replay_sha256] == fingerprint(bytes), :changed_replay),
-         :ok <- align(r, b.attempts),
+         :ok <- check_alignment(b, r),
          {:clean, steps} when steps == b.steps <- Reproducer.verify_bundle(bundle_path, store) do
       case {b.status, b.outcome, r.result.outcome, r.result.winner_player_id} do
         {:finished, {:win, w}, "win", w} when is_binary(w) ->
@@ -290,6 +293,11 @@ defmodule PremeMl.RecordingGate do
     end
   rescue
     e -> {:error, {:invalid_recording, e.__struct__, Exception.message(e)}}
+  end
+
+  @doc false
+  def check_alignment(b, r) do
+    with {:ok, _} <- PremeMl.CancellationAccounting.verify(b, r), do: align(r, b.attempts)
   end
 
   defp align(r, attempts) do

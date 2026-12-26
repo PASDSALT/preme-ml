@@ -16,6 +16,12 @@ defmodule PremeMl.RowVerifier do
     mulligan_bottom: :mulligan_bottom
   }
   def check!(bundle, replay, store, rows) do
+    accounting =
+      case PremeMl.CancellationAccounting.verify(bundle, replay) do
+        {:ok, result} -> result
+        {:error, reason} -> raise "invalid cancellation accounting: #{inspect(reason)}"
+      end
+
     decks =
       Map.new(bundle.deck_names, fn {p, names} ->
         {p,
@@ -33,12 +39,7 @@ defmodule PremeMl.RowVerifier do
 
     decisions = Map.new(for %{decision: d} <- replay.beats, is_map(d), do: {d.id, d})
 
-    undone =
-      for %{outcome: {:cancelled, %{rolled_back_attempts: ids}}} <- bundle.attempts,
-          i <- ids,
-          into: MapSet.new(),
-          do: i
-
+    undone = accounting.undone
     {:win, winner} = bundle.outcome
 
     {final, _, unvisited, left} =
@@ -46,7 +47,26 @@ defmodule PremeMl.RowVerifier do
         {st, session, ds, left} = acc
         opts = [card_store: store] ++ Keyword.take(Map.to_list(a), [:manland_exclude_oid])
         {res, rec, session} = Session.run(session, st, a.player_id, a.action, opts)
-        unless rec.outcome == a.outcome, do: raise("attempt diverged at #{a.attempt_index}")
+
+        unless rec.outcome == a.outcome and
+                 (accounting.historical? or
+                    Map.take(rec, [
+                      :attempt_index,
+                      :prompt_kind,
+                      :prompt_id,
+                      :recovery_of,
+                      :step_before,
+                      :step_after
+                    ]) ==
+                      Map.take(a, [
+                        :attempt_index,
+                        :prompt_kind,
+                        :prompt_id,
+                        :recovery_of,
+                        :step_before,
+                        :step_after
+                      ])), do: raise("attempt diverged at #{a.attempt_index}")
+
         {d, ds} = Map.pop(ds, a.decision_ref)
 
         left =
