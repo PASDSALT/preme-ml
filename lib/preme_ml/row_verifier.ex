@@ -1,8 +1,7 @@
 defmodule PremeMl.RowVerifier do
   @moduledoc "Reconstructs expected labels and visible inputs from raw engine attempts."
-  alias Preme.Playtest.{Attempt, Session}
+  alias PremeMl.CancellationAccounting
 
-  @attempt_fields ~w(attempt_index prompt_kind prompt_id recovery_of step_before step_after outcome)a
   @kinds %{
     priority: :priority,
     targets: :choose_targets,
@@ -18,24 +17,9 @@ defmodule PremeMl.RowVerifier do
   }
   def check!(bundle, replay, store, rows) do
     accounting =
-      case PremeMl.CancellationAccounting.verify(bundle, replay) do
+      case CancellationAccounting.verify(bundle, replay) do
         {:ok, result} -> result
         {:error, reason} -> raise "invalid cancellation accounting: #{inspect(reason)}"
-      end
-
-    decks =
-      Map.new(bundle.deck_names, fn {p, names} ->
-        {p,
-         Enum.map(names, fn name ->
-           {:ok, c} = Preme.CardStore.fetch_by_name(store, name)
-           c
-         end)}
-      end)
-
-    state =
-      case Attempt.new_game(store, decks, bundle.turn_order, bundle.seed) do
-        {:awaiting_input, _, _, s, _} -> s
-        {:ok, s, _} -> s
       end
 
     decisions = Map.new(for %{decision: d} <- replay.beats, is_map(d), do: {d.id, d})
@@ -43,54 +27,40 @@ defmodule PremeMl.RowVerifier do
     undone = accounting.undone
     {:win, winner} = bundle.outcome
 
-    {final, _, unvisited, left} =
-      Enum.reduce(bundle.attempts, {state, Session.new(), decisions, rows}, fn a, acc ->
-        {st, session, ds, left} = acc
-        opts = [card_store: store] ++ Keyword.take(Map.to_list(a), [:manland_exclude_oid])
-        {res, rec, session} = Session.run(session, st, a.player_id, a.action, opts)
+    visit = fn a, st, {ds, left} ->
+      {d, ds} = Map.pop(ds, a.decision_ref)
 
-        fields = if accounting.historical?, do: [:outcome], else: @attempt_fields
+      left =
+        if d && eligible?(d) && !MapSet.member?(undone, a.attempt_index) do
+          answer =
+            case a.action do
+              {:respond, _, x} -> x
+              :auto_pay_optional -> true
+              x -> x
+            end
 
-        unless Map.take(rec, fields) == Map.take(a, fields) do
-          raise "attempt diverged at #{a.attempt_index}"
+          expected =
+            labels(@kinds[d.kind], hd(d.prompt_requests), answer, st, a.player_id, store)
+
+          Enum.reduce(expected, left, fn label, rest ->
+            case rest do
+              [row | tail] ->
+                verify_row!(row, label, st, a, winner, length(expected), store)
+                tail
+
+              [] ->
+                raise "missing row at decision #{d.id}"
+            end
+          end)
+        else
+          left
         end
 
-        {d, ds} = Map.pop(ds, a.decision_ref)
+      {ds, left}
+    end
 
-        left =
-          if d && eligible?(d) && !MapSet.member?(undone, a.attempt_index) do
-            answer =
-              case a.action do
-                {:respond, _, x} -> x
-                :auto_pay_optional -> true
-                x -> x
-              end
-
-            expected =
-              labels(@kinds[d.kind], hd(d.prompt_requests), answer, st, a.player_id, store)
-
-            Enum.reduce(expected, left, fn label, rest ->
-              case rest do
-                [row | tail] ->
-                  verify_row!(row, label, st, a, winner, length(expected), store)
-                  tail
-
-                [] ->
-                  raise "missing row at decision #{d.id}"
-              end
-            end)
-          else
-            left
-          end
-
-        next =
-          case res do
-            {:ok, s, _} -> s
-            _ -> st
-          end
-
-        {next, session, ds, left}
-      end)
+    {final, {unvisited, left}} =
+      CancellationAccounting.replay!(bundle, store, accounting, {decisions, rows}, visit)
 
     unless final.outcome == bundle.outcome and left == [] and
              not Enum.any?(Map.values(unvisited), &eligible?/1),

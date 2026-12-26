@@ -272,7 +272,7 @@ defmodule PremeMl.RecordingGate do
              :length
            ),
          :ok <- require_match(b.meta[:replay_sha256] == fingerprint(bytes), :changed_replay),
-         :ok <- check_alignment(b, r),
+         :ok <- check_alignment(b, r, store),
          {:clean, steps} when steps == b.steps <- Reproducer.verify_bundle(bundle_path, store) do
       case {b.status, b.outcome, r.result.outcome, r.result.winner_player_id} do
         {:finished, {:win, w}, "win", w} when is_binary(w) ->
@@ -296,8 +296,16 @@ defmodule PremeMl.RecordingGate do
   end
 
   @doc false
-  def check_alignment(b, r) do
-    with {:ok, _} <- PremeMl.CancellationAccounting.verify(b, r), do: align(r, b.attempts)
+  def check_alignment(b, r, store) do
+    with {:ok, accounting} <- PremeMl.CancellationAccounting.verify(b, r) do
+      if accounting.historical? do
+        align(r, b.attempts)
+      else
+        PremeMl.CancellationAccounting.replay!(b, store, accounting, nil, fn _, _, _ -> nil end)
+
+        :ok
+      end
+    end
   end
 
   defp align(r, attempts) do

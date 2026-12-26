@@ -5,6 +5,82 @@ defmodule PremeMl.CancellationAccounting do
   authorize revisions or certify a recording.
   """
 
+  alias Preme.Playtest.{Attempt, Session}
+  alias Preme.Prompt.StackContext
+
+  @attempt_fields ~w(attempt_index prompt_kind prompt_id recovery_of step_before step_after outcome)a
+
+  @doc """
+  Replay with PREME's own open announcement frames. The callback sees the
+  state before each attempt so independent label checks use this same pass.
+  """
+  def replay!(bundle, store, accounting, initial, visit) do
+    decks =
+      Map.new(bundle.deck_names, fn {p, names} ->
+        {p,
+         Enum.map(names, fn name ->
+           {:ok, c} = Preme.CardStore.fetch_by_name(store, name)
+           c
+         end)}
+      end)
+
+    state =
+      case Attempt.new_game(store, decks, bundle.turn_order, bundle.seed) do
+        {:awaiting_input, _, _, s, _} -> s
+        {:ok, s, _} -> s
+      end
+
+    fields = if accounting.historical?, do: [:outcome], else: @attempt_fields
+
+    start = {state, Session.new(), %{}, initial}
+
+    {final, _, _, acc} =
+      Enum.reduce(bundle.attempts, start, fn a, {st, session, inputs, acc} ->
+        unless accounting.historical?, do: check_owner!(a, st, session, inputs)
+        opts = [card_store: store] ++ Keyword.take(Map.to_list(a), [:manland_exclude_oid])
+        {res, rec, session} = Session.run(session, st, a.player_id, a.action, opts)
+
+        unless Map.take(rec, fields) == Map.take(a, fields) do
+          raise "attempt diverged at #{a.attempt_index}"
+        end
+
+        inputs =
+          if a.source in [:policy, :fallback] and rec.outcome == :ok,
+            do: Map.put(inputs, rec.attempt_index, a),
+            else: inputs
+
+        next =
+          case res do
+            {:ok, s, _} -> s
+            _ -> st
+          end
+
+        {next, session, inputs, visit.(a, st, acc)}
+      end)
+
+    {final, acc}
+  end
+
+  defp check_owner!(%{source: source} = a, st, session, inputs)
+       when source in [:auto_cancel, :auto_prompt, :auto_pay] do
+    expected =
+      with %{player_id: pid} = prompt <- st.pending_prompt,
+           true <- pid == a.player_id and StackContext.announcement_open?(prompt),
+           [%{action_id: action, ids: ids} | _] when action not in [nil, :none] <- session.frames,
+           true <- StackContext.action_id(prompt) == action,
+           %{player_id: ^pid, decision_ref: ref} <- Enum.find_value(ids, &inputs[&1]) do
+        ref
+      else
+        _ -> nil
+      end
+
+    unless a.decision_ref === expected do
+      raise "automatic attempt #{a.attempt_index} expected owner #{inspect(expected)}, got #{inspect(a.decision_ref)}"
+    end
+  end
+
+  defp check_owner!(_, _, _, _), do: :ok
+
   def verify(bundle, replay) do
     prov = get_in(bundle, [:meta, :provenance])
 
@@ -172,7 +248,7 @@ defmodule PremeMl.CancellationAccounting do
   # A retry link is engine evidence, independent of the replay's recovery.
   defp check_links!(attempts) do
     Enum.reduce(attempts, nil, fn a, previous ->
-      failed = previous && match?({:error, _}, previous.outcome)
+      failed = match?(%{outcome: {:error, _}}, previous)
 
       ensure!(
         a.recovery_of === if(failed, do: previous.attempt_index),
@@ -195,9 +271,16 @@ defmodule PremeMl.CancellationAccounting do
           ensure!(
             a.prompt_kind == :pay_mana and
               ((a.action == :auto_pay_mana and !failed) or
-                 (a.action == :auto_pay_all_sources and !!failed and
+                 (a.action == :auto_pay_all_sources and failed and
                     previous.action == :auto_pay_mana)),
             {:payment_attempt, a.attempt_index}
+          )
+
+        :auto_prompt ->
+          ensure!(
+            not is_nil(a.prompt_kind) and match?({:respond, _, _}, a.action) and
+              elem(a.action, 1) == a.prompt_id,
+            {:automatic_prompt, a.attempt_index}
           )
 
         :auto_pass ->
