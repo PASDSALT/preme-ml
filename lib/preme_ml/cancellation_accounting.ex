@@ -80,6 +80,22 @@ defmodule PremeMl.CancellationAccounting do
         members = Enum.map(ids, &Map.fetch!(by_index, &1))
         ensure!(Enum.all?(members, &(&1.outcome == :ok)), {:rollback_membership, i})
         inputs = Enum.filter(members, &(&1.source in [:policy, :fallback]))
+        # Every automatic step inside the same rollback frame must agree
+        # with the policy input that owns that portion of the announcement.
+        Enum.reduce(members, nil, fn step, active ->
+          if step.source in [:policy, :fallback] do
+            step
+          else
+            ensure!(
+              active && step.source in [:auto_prompt, :auto_pay] &&
+                step.decision_ref == active.decision_ref && step.player_id == active.player_id,
+              {:continuation, step.attempt_index}
+            )
+
+            active
+          end
+        end)
+
         owner = List.last(inputs)
 
         ensure!(
@@ -103,6 +119,7 @@ defmodule PremeMl.CancellationAccounting do
         end)
       end)
 
+    check_links!(attempts)
     groups = Enum.group_by(attempts, & &1.decision_ref)
 
     for a <- Map.get(groups, nil, []) do
@@ -152,6 +169,51 @@ defmodule PremeMl.CancellationAccounting do
     ensure!(Map.has_key?(result, :substitutions), :missing_substitutions)
   end
 
+  # A retry link is engine evidence, independent of the replay's recovery.
+  defp check_links!(attempts) do
+    Enum.reduce(attempts, nil, fn a, previous ->
+      failed = previous && match?({:error, _}, previous.outcome)
+
+      ensure!(
+        a.recovery_of === if(failed, do: previous.attempt_index),
+        {:retry_link, a.attempt_index}
+      )
+
+      if failed do
+        ensure!(
+          a.decision_ref == previous.decision_ref and a.player_id == previous.player_id and
+            a.prompt_id == previous.prompt_id,
+          {:retry_owner, a.attempt_index}
+        )
+      end
+
+      case a.source do
+        :fallback ->
+          ensure!(failed, {:orphan_fallback, a.attempt_index})
+
+        :auto_pay ->
+          ensure!(
+            a.prompt_kind == :pay_mana and
+              ((a.action == :auto_pay_mana and !failed) or
+                 (a.action == :auto_pay_all_sources and !!failed and
+                    previous.action == :auto_pay_mana)),
+            {:payment_attempt, a.attempt_index}
+          )
+
+        :auto_pass ->
+          ensure!(
+            is_nil(a.decision_ref) and a.action == :pass_priority,
+            {:automatic_pass, a.attempt_index}
+          )
+
+        _ ->
+          :ok
+      end
+
+      a
+    end)
+  end
+
   defp verify_execution!(d, group) do
     cancellations = Enum.filter(group, &match?({:cancelled, _}, &1.outcome))
     retries = Enum.filter(group, &(&1.source == :fallback and &1.outcome == :ok))
@@ -161,7 +223,9 @@ defmodule PremeMl.CancellationAccounting do
 
     errors =
       for %{outcome: {:error, why}} = a <- group,
-          a.source != :auto_pay or cancel != nil,
+          a.source != :auto_pay or
+            (not is_nil(cancel) and cancel.prompt_kind == :pay_mana and
+               a.prompt_id == cancel.prompt_id),
           do: %{attempt_index: a.attempt_index, attempted: a.action, reason: why}
 
     applied = cancel || retry || hd(group)
@@ -185,15 +249,26 @@ defmodule PremeMl.CancellationAccounting do
           cancel && cancel.prompt_kind == :pay_mana ->
             pay = Enum.take(errors, -2)
 
-            cancel.source == :auto_cancel and r.path == :pay_mana_cancel and
+            cancel.source == :auto_cancel and cancel.recovery_of != nil and
+              r.path == :pay_mana_cancel and
               Enum.map(pay, & &1.attempted) == [:auto_pay_mana, :auto_pay_all_sources] and
               r.reason == hd(pay).reason and cancel == List.last(group)
 
           cancel ->
             r.path == :auto_prompt_cancel and cancel == List.last(group) and
-              if cancel.prompt_kind == :choose_hybrid,
-                do: r.reason == :no_payable_hybrid,
-                else: r.reason == :unpayable_prompt
+              case {cancel.source, cancel.prompt_kind} do
+                {:auto_cancel, :choose_hybrid} ->
+                  r.reason == :no_payable_hybrid
+
+                {:auto_cancel, kind} when kind in [:choose_x, :choose_squad] ->
+                  r.reason == :proven_impossible
+
+                {:auto_prompt, _} ->
+                  r.reason == :unpayable_prompt
+
+                _ ->
+                  false
+              end
 
           true ->
             expected =

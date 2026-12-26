@@ -2,6 +2,7 @@ defmodule PremeMl.RowVerifier do
   @moduledoc "Reconstructs expected labels and visible inputs from raw engine attempts."
   alias Preme.Playtest.{Attempt, Session}
 
+  @attempt_fields ~w(attempt_index prompt_kind prompt_id recovery_of step_before step_after outcome)a
   @kinds %{
     priority: :priority,
     targets: :choose_targets,
@@ -48,24 +49,11 @@ defmodule PremeMl.RowVerifier do
         opts = [card_store: store] ++ Keyword.take(Map.to_list(a), [:manland_exclude_oid])
         {res, rec, session} = Session.run(session, st, a.player_id, a.action, opts)
 
-        unless rec.outcome == a.outcome and
-                 (accounting.historical? or
-                    Map.take(rec, [
-                      :attempt_index,
-                      :prompt_kind,
-                      :prompt_id,
-                      :recovery_of,
-                      :step_before,
-                      :step_after
-                    ]) ==
-                      Map.take(a, [
-                        :attempt_index,
-                        :prompt_kind,
-                        :prompt_id,
-                        :recovery_of,
-                        :step_before,
-                        :step_after
-                      ])), do: raise("attempt diverged at #{a.attempt_index}")
+        fields = if accounting.historical?, do: [:outcome], else: @attempt_fields
+
+        unless Map.take(rec, fields) == Map.take(a, fields) do
+          raise "attempt diverged at #{a.attempt_index}"
+        end
 
         {d, ds} = Map.pop(ds, a.decision_ref)
 
